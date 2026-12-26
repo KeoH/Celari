@@ -45,6 +45,9 @@ pub struct GpuRenderer {
     read_cursor: usize,
     in_flight_count: usize,
     aa_config: AaConfig,
+    atlas_epoch: u64,
+    atlas_has_backing_texture: bool,
+    image_uploaded_epoch: HashMap<u64, u64>,
 }
 
 impl GpuRenderer {
@@ -99,6 +102,9 @@ impl GpuRenderer {
             read_cursor: 0,
             in_flight_count: 0,
             aa_config: AaConfig::Area,
+            atlas_epoch: 0,
+            atlas_has_backing_texture: false,
+            image_uploaded_epoch: HashMap::new(),
         })
     }
 
@@ -258,6 +264,7 @@ impl GpuRenderer {
             swatches,
             &view_options,
         );
+        self.sync_vello_image_atlas();
 
         let params = RenderParams {
             base_color: vello::peniko::Color::TRANSPARENT,
@@ -302,6 +309,7 @@ impl GpuRenderer {
             None,
             options,
         );
+        self.sync_vello_image_atlas();
 
         let params = RenderParams {
             base_color: vello::peniko::Color::TRANSPARENT,
@@ -448,6 +456,41 @@ impl GpuRenderer {
         self.in_flight_count -= 1;
 
         Ok(out)
+    }
+
+    /// Works around a `vello 0.12` image-atlas bug: when a frame has zero `resources.patches`
+    /// (e.g., all bitmap layers are hidden or switched to outline mode), `Resolver::resolve`
+    /// returns `Images::default()` (`0×0`), causing `Renderer` to free the persistent GPU image
+    /// atlas and replace it with a `1×1` placeholder without marking cached images dirty.
+    /// When images reappear on a later frame, Vello allocates a blank atlas and skips uploading
+    /// them unless we mark each previously uploaded blob dirty.
+    fn sync_vello_image_atlas(&mut self) {
+        use vello::low_level::vello_encoding::Patch;
+
+        let patches = &self.scene.encoding().resources.patches;
+        if patches.is_empty() {
+            if self.atlas_has_backing_texture {
+                self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
+                if self.atlas_epoch == 0 {
+                    self.atlas_epoch = 1;
+                }
+                self.atlas_has_backing_texture = false;
+            }
+            return;
+        }
+
+        self.atlas_has_backing_texture = true;
+        for patch in patches {
+            if let Patch::Image { image, .. } = patch {
+                let blob_id = image.data.id();
+                if self.atlas_epoch > 0
+                    && self.image_uploaded_epoch.get(&blob_id).copied() != Some(self.atlas_epoch)
+                {
+                    self.renderer.mark_override_image_dirty(image);
+                }
+                self.image_uploaded_epoch.insert(blob_id, self.atlas_epoch);
+            }
+        }
     }
 }
 

@@ -620,3 +620,160 @@ fn gpu_renderer_if_available_verifies_ring_readback_and_texture_view() {
     gpu.render_to_texture_view(&ext_view, 64, 64, &scene, None, None, &opts)
         .unwrap();
 }
+
+#[test]
+fn cpu_renders_guide_bitmap_in_editor_and_excludes_it_in_export() {
+    let bg_id = BitmapAssetId::new();
+    let guide_id = BitmapAssetId::new();
+    let mut bitmaps = HashMap::new();
+    // 4x4 opaque red background and 4x4 opaque blue guide.
+    bitmaps.insert(
+        bg_id,
+        image_data_from_rgba8(4, 4, [255, 0, 0, 255].repeat(16)),
+    );
+    bitmaps.insert(
+        guide_id,
+        image_data_from_rgba8(4, 4, [0, 0, 255, 255].repeat(16)),
+    );
+
+    let mut scene = empty_scene(16, 16, ColorRgba8::WHITE);
+    scene.layers = vec![
+        EvaluatedLayer {
+            layer_id: LayerId::new(),
+            name: "Background".to_string(),
+            kind: LayerKind::Normal,
+            visible: true,
+            outline_mode: false,
+            outline_color: ColorRgba8::BLACK,
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+            drawables: vec![EvaluatedDrawable::Bitmap {
+                element_id: None,
+                asset_id: bg_id,
+                transform: Affine::scale(4.0),
+                color_effect: ColorEffect::default(),
+                blend_mode: BlendMode::Normal,
+            }],
+        },
+        EvaluatedLayer {
+            layer_id: LayerId::new(),
+            name: "Guide".to_string(),
+            kind: LayerKind::Guide,
+            visible: true,
+            outline_mode: false,
+            outline_color: ColorRgba8::BLACK,
+            blend_mode: BlendMode::Normal,
+            opacity: 0.4,
+            drawables: vec![EvaluatedDrawable::Bitmap {
+                element_id: None,
+                asset_id: guide_id,
+                transform: Affine::scale(4.0),
+                color_effect: ColorEffect::default(),
+                blend_mode: BlendMode::Normal,
+            }],
+        },
+    ];
+
+    let mut cpu = CpuRenderer::new(16, 16).unwrap();
+
+    // Editor mode includes guide blended at 40% over red background.
+    let editor_out = cpu
+        .render_to_premul_rgba8(
+            &scene,
+            None,
+            Some(&bitmaps),
+            &StageRenderOptions::editor_default(),
+        )
+        .unwrap();
+    let editor_px = pixel_at(&editor_out, 16, 8, 8);
+    assert!(
+        editor_px[2] > 60 && editor_px[0] < 200,
+        "expected semi-transparent blue guide blended over red bg in editor mode, got {editor_px:?}"
+    );
+
+    // Export mode excludes guide layer completely; pure red background remains.
+    let export_out = cpu
+        .render_to_premul_rgba8(
+            &scene,
+            None,
+            Some(&bitmaps),
+            &StageRenderOptions::export(false),
+        )
+        .unwrap();
+    let export_px = pixel_at(&export_out, 16, 8, 8);
+    assert_eq!(
+        export_px,
+        [255, 0, 0, 255],
+        "expected pure red background with guide excluded in export mode"
+    );
+}
+
+#[test]
+fn gpu_renderer_restores_bitmap_after_outline_and_visibility_toggles() {
+    let Ok(mut gpu) = GpuRenderer::new_headless_blocking(64, 64) else {
+        eprintln!("skipping GPU regression test: no wgpu adapter available");
+        return;
+    };
+
+    let bg_id = BitmapAssetId::new();
+    let mut bitmaps = HashMap::new();
+    bitmaps.insert(
+        bg_id,
+        image_data_from_rgba8(8, 8, [255, 0, 0, 255].repeat(64)),
+    );
+
+    let layer_id = LayerId::new();
+    let make_scene = |visible: bool, outline_mode: bool| {
+        let mut scene = empty_scene(64, 64, ColorRgba8::WHITE);
+        scene.layers = vec![EvaluatedLayer {
+            layer_id,
+            name: "Background".to_string(),
+            kind: LayerKind::Normal,
+            visible,
+            outline_mode,
+            outline_color: ColorRgba8::BLACK,
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+            drawables: vec![EvaluatedDrawable::Bitmap {
+                element_id: None,
+                asset_id: bg_id,
+                transform: Affine::scale(8.0),
+                color_effect: ColorEffect::default(),
+                blend_mode: BlendMode::Normal,
+            }],
+        }];
+        scene
+    };
+
+    let opts = StageRenderOptions::editor_default();
+
+    // Frame 1: visible & normal -> red center
+    let f1 = gpu
+        .render_to_rgba8(&make_scene(true, false), None, Some(&bitmaps), &opts)
+        .unwrap();
+    assert_eq!(pixel_at(&f1, 64, 32, 32), [255, 0, 0, 255], "frame 1 should show red bitmap");
+
+    // Frame 2: outline mode on -> white background center
+    let f2 = gpu
+        .render_to_rgba8(&make_scene(true, true), None, Some(&bitmaps), &opts)
+        .unwrap();
+    assert_eq!(pixel_at(&f2, 64, 32, 32), [255, 255, 255, 255], "frame 2 outline mode should hide bitmap fill");
+
+    // Frame 3: outline mode off -> red bitmap MUST reappear
+    let f3 = gpu
+        .render_to_rgba8(&make_scene(true, false), None, Some(&bitmaps), &opts)
+        .unwrap();
+    assert_eq!(pixel_at(&f3, 64, 32, 32), [255, 0, 0, 255], "frame 3 should restore red bitmap after outline mode off");
+
+    // Frame 4: hidden -> white background center
+    let f4 = gpu
+        .render_to_rgba8(&make_scene(false, false), None, Some(&bitmaps), &opts)
+        .unwrap();
+    assert_eq!(pixel_at(&f4, 64, 32, 32), [255, 255, 255, 255], "frame 4 hidden should hide bitmap");
+
+    // Frame 5: visible again -> red bitmap MUST reappear
+    let f5 = gpu
+        .render_to_rgba8(&make_scene(true, false), None, Some(&bitmaps), &opts)
+        .unwrap();
+    assert_eq!(pixel_at(&f5, 64, 32, 32), [255, 0, 0, 255], "frame 5 should restore red bitmap after visibility restored");
+}

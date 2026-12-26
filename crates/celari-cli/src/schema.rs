@@ -76,7 +76,7 @@ pub fn build_schema() -> Value {
             { "op": "add_layer", "params": ["scene?", "symbol?", "name", "kind? (normal|guide|mask|masked|folder|audio)", "mask_layer?", "parent_folder?", "index?", "visible?", "locked?", "opacity?", "blend_mode?", "as?"] },
             { "op": "remove_layer", "params": ["scene?", "symbol?", "layer"] },
             { "op": "reorder_layer", "params": ["scene?", "symbol?", "layer", "to_index"] },
-            { "op": "set_layer_state", "params": ["scene?", "symbol?", "layer", "visible?", "locked?", "outline_mode?", "name?", "opacity?", "blend_mode?"] },
+            { "op": "set_layer_state", "params": ["scene?", "symbol?", "layer", "visible?", "locked?", "outline_mode?", "name?", "opacity?", "blend_mode?", "kind? (normal|guide|mask|folder|audio)"] },
             { "op": "insert_keyframe", "params": ["scene?", "symbol?", "layer", "frame"] },
             { "op": "insert_blank_keyframe", "params": ["scene?", "symbol?", "layer", "frame"] },
             { "op": "insert_frames", "params": ["scene?", "symbol?", "layer", "frame (or at_frame)", "count?"] },

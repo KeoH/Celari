@@ -9,6 +9,7 @@ use celari_model::project::{ColorRgba8, FrameRate, Project, ProjectMetadata, Sta
 use celari_timeline::evaluate_scene;
 use egui::{Color32, CornerRadius, RichText, Stroke, Ui, vec2};
 
+use crate::i18n::Language;
 use crate::theme::{ThemeTokens, color32_to_rgba8, format_hex_rgb, rgba8_to_color32};
 
 /// Preset category tabs inside the Document Settings modal.
@@ -23,6 +24,7 @@ pub enum DocumentPresetCategory {
 #[derive(Debug, Clone, Copy)]
 pub struct DocumentPreset {
     pub name: &'static str,
+    pub name_es: &'static str,
     pub subtitle: &'static str,
     pub width: u32,
     pub height: u32,
@@ -30,9 +32,16 @@ pub struct DocumentPreset {
     pub transparent_bg: bool,
 }
 
+impl DocumentPreset {
+    pub const fn display_name(&self, lang: Language) -> &'static str {
+        lang.t(self.name, self.name_es)
+    }
+}
+
 pub const ANIMATION_PRESETS: &[DocumentPreset] = &[
     DocumentPreset {
         name: "Full HD 1080p",
+        name_es: "Full HD 1080p",
         subtitle: "1920×1080 · 16:9 · 24 fps",
         width: 1920,
         height: 1080,
@@ -41,6 +50,7 @@ pub const ANIMATION_PRESETS: &[DocumentPreset] = &[
     },
     DocumentPreset {
         name: "HD 720p",
+        name_es: "HD 720p",
         subtitle: "1280×720 · 16:9 · 24 fps",
         width: 1280,
         height: 720,
@@ -49,6 +59,7 @@ pub const ANIMATION_PRESETS: &[DocumentPreset] = &[
     },
     DocumentPreset {
         name: "4K UHD",
+        name_es: "4K UHD",
         subtitle: "3840×2160 · 16:9 · 24 fps",
         width: 3840,
         height: 2160,
@@ -56,7 +67,8 @@ pub const ANIMATION_PRESETS: &[DocumentPreset] = &[
         transparent_bg: false,
     },
     DocumentPreset {
-        name: "Cine Scope",
+        name: "Cinema Scope",
+        name_es: "Cine Scope",
         subtitle: "1920×804 · 2.39:1 · 24 fps",
         width: 1920,
         height: 804,
@@ -64,7 +76,8 @@ pub const ANIMATION_PRESETS: &[DocumentPreset] = &[
         transparent_bg: false,
     },
     DocumentPreset {
-        name: "TV Clásico 4:3",
+        name: "Classic TV 4:3",
+        name_es: "TV Clásico 4:3",
         subtitle: "1440×1080 · 4:3 · 24 fps",
         width: 1440,
         height: 1080,
@@ -73,6 +86,7 @@ pub const ANIMATION_PRESETS: &[DocumentPreset] = &[
     },
     DocumentPreset {
         name: "Vertical / Reels",
+        name_es: "Vertical / Reels",
         subtitle: "1080×1920 · 9:16 · 30 fps",
         width: 1080,
         height: 1920,
@@ -80,7 +94,8 @@ pub const ANIMATION_PRESETS: &[DocumentPreset] = &[
         transparent_bg: false,
     },
     DocumentPreset {
-        name: "Cuadrado Social",
+        name: "Social Square",
+        name_es: "Cuadrado Social",
         subtitle: "1080×1080 · 1:1 · 30 fps",
         width: 1080,
         height: 1080,
@@ -88,7 +103,8 @@ pub const ANIMATION_PRESETS: &[DocumentPreset] = &[
         transparent_bg: false,
     },
     DocumentPreset {
-        name: "Flash Clásico",
+        name: "Classic Flash",
+        name_es: "Flash Clásico",
         subtitle: "550×400 · 11:8 · 12 fps",
         width: 550,
         height: 400,
@@ -100,6 +116,7 @@ pub const ANIMATION_PRESETS: &[DocumentPreset] = &[
 pub const GAME_PRESETS: &[DocumentPreset] = &[
     DocumentPreset {
         name: "Sprite 64×64",
+        name_es: "Sprite 64×64",
         subtitle: "1:1 · Transp. · 12 fps",
         width: 64,
         height: 64,
@@ -108,6 +125,7 @@ pub const GAME_PRESETS: &[DocumentPreset] = &[
     },
     DocumentPreset {
         name: "Sprite 128×128",
+        name_es: "Sprite 128×128",
         subtitle: "1:1 · Transp. · 12 fps",
         width: 128,
         height: 128,
@@ -116,6 +134,7 @@ pub const GAME_PRESETS: &[DocumentPreset] = &[
     },
     DocumentPreset {
         name: "Sprite 256×256",
+        name_es: "Sprite 256×256",
         subtitle: "1:1 · Transp. · 12 fps",
         width: 256,
         height: 256,
@@ -123,7 +142,8 @@ pub const GAME_PRESETS: &[DocumentPreset] = &[
         transparent_bg: true,
     },
     DocumentPreset {
-        name: "Personaje 512×512",
+        name: "Character 512×512",
+        name_es: "Personaje 512×512",
         subtitle: "1:1 · Transp. · 24 fps",
         width: 512,
         height: 512,
@@ -131,7 +151,8 @@ pub const GAME_PRESETS: &[DocumentPreset] = &[
         transparent_bg: true,
     },
     DocumentPreset {
-        name: "Personaje HD 1024",
+        name: "HD Character 1024",
+        name_es: "Personaje HD 1024",
         subtitle: "1024×1024 · Transp. · 30 fps",
         width: 1024,
         height: 1024,
@@ -140,6 +161,7 @@ pub const GAME_PRESETS: &[DocumentPreset] = &[
     },
     DocumentPreset {
         name: "UI / HUD 1280×720",
+        name_es: "UI / HUD 1280×720",
         subtitle: "16:9 · Transp. · 60 fps",
         width: 1280,
         height: 720,
@@ -148,7 +170,15 @@ pub const GAME_PRESETS: &[DocumentPreset] = &[
     },
 ];
 
-/// Payload returned when the user clicks "Aplicar" in [`DocumentSettingsDialog`].
+/// Mode controlling whether [`DocumentSettingsDialog`] edits an existing project or creates a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DocumentDialogMode {
+    #[default]
+    EditExisting,
+    CreateNew,
+}
+
+/// Payload returned when the user confirms [`DocumentSettingsDialog`].
 #[derive(Debug, Clone)]
 pub struct DocumentSettingsApply {
     pub settings: StageSettings,
@@ -156,12 +186,14 @@ pub struct DocumentSettingsApply {
     pub anchor: StageResizeAnchor,
     pub scale_content: bool,
     pub clip_to_stage: bool,
+    pub is_new_project: bool,
 }
 
-/// Interactive state for the `Propiedades del documento` (`Ctrl+J`) dialog.
+/// Interactive state for the `Propiedades del documento` (`Ctrl+J`) and `Nuevo proyecto` dialogs.
 #[derive(Debug, Clone)]
 pub struct DocumentSettingsDialog {
     pub open: bool,
+    pub mode: DocumentDialogMode,
     pub preset_category: DocumentPresetCategory,
     pub width: u32,
     pub height: u32,
@@ -194,6 +226,7 @@ impl DocumentSettingsDialog {
     pub fn new() -> Self {
         Self {
             open: false,
+            mode: DocumentDialogMode::EditExisting,
             preset_category: DocumentPresetCategory::Animacion,
             width: 1920,
             height: 1080,
@@ -217,9 +250,31 @@ impl DocumentSettingsDialog {
         }
     }
 
+    /// Resets the dialog to fresh defaults and opens it in "New Project" mode.
+    pub fn open_for_new_project(&mut self, lang: Language) {
+        self.open = true;
+        self.mode = DocumentDialogMode::CreateNew;
+        self.preset_category = DocumentPresetCategory::Animacion;
+        self.last_opaque_bg = ColorRgba8::WHITE;
+        self.apply_preset(&ANIMATION_PRESETS[0]);
+        self.orig_width = self.width;
+        self.orig_height = self.height;
+        self.lock_aspect = true;
+        self.audio_sample_rate = 48_000;
+        self.clip_to_stage = false;
+        self.anchor = StageResizeAnchor::Center;
+        self.scale_content = false;
+        self.title = lang.t("Untitled Project", "Proyecto sin título").to_string();
+        self.author.clear();
+        self.description.clear();
+        self.orig_created_at.clear();
+        self.orig_modified_at.clear();
+    }
+
     /// Snapshots the current project settings and opens the dialog.
     pub fn open_for_project(&mut self, project: &Project, clip_to_stage: bool) {
         self.open = true;
+        self.mode = DocumentDialogMode::EditExisting;
         self.width = project.settings.width.max(16);
         self.height = project.settings.height.max(16);
         self.orig_width = self.width;
@@ -283,6 +338,7 @@ impl DocumentSettingsDialog {
         &mut self,
         ctx: &egui::Context,
         tokens: &ThemeTokens,
+        lang: Language,
         project: &Project,
         scene_idx: usize,
         current_frame: u32,
@@ -293,8 +349,15 @@ impl DocumentSettingsDialog {
 
         let mut open = self.open;
         let mut applied: Option<DocumentSettingsApply> = None;
+        let is_new = self.mode == DocumentDialogMode::CreateNew;
+        let window_title = if is_new {
+            lang.t("New Project", "Nuevo proyecto")
+        } else {
+            lang.t("Document Properties", "Propiedades del documento")
+        };
 
-        egui::Window::new("Propiedades del documento")
+        egui::Window::new(window_title)
+            .id(egui::Id::NULL.with("celari_document_settings_window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -308,35 +371,37 @@ impl DocumentSettingsDialog {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         // 1. Presets rápidos (Animación Profesional / Videojuegos)
-                        self.show_presets_section(ui, tokens);
+                        self.show_presets_section(ui, tokens, lang);
 
                         ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(6.0);
 
                         // 2. Dimensiones y relación de aspecto
-                        self.show_dimensions_section(ui, tokens, project, scene_idx, current_frame);
+                        self.show_dimensions_section(ui, tokens, lang, project, scene_idx, current_frame);
 
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(6.0);
+                        if !is_new {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
 
-                        // 3. Comportamiento al redimensionar (Anchor 3x3 + Escalar contenido)
-                        self.show_resize_behavior_section(ui, tokens);
+                            // 3. Comportamiento al redimensionar (Anchor 3x3 + Escalar contenido)
+                            self.show_resize_behavior_section(ui, tokens, lang);
+                        }
 
                         ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(6.0);
 
                         // 4. Tiempo, Audio y Fondo
-                        self.show_timing_and_background_section(ui, tokens);
+                        self.show_timing_and_background_section(ui, tokens, lang);
 
                         ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(6.0);
 
                         // 5. Metadatos e información del proyecto
-                        self.show_metadata_section(ui, tokens, project);
+                        self.show_metadata_section(ui, tokens, lang, project);
                     });
 
                 ui.add_space(8.0);
@@ -345,12 +410,17 @@ impl DocumentSettingsDialog {
 
                 // Bottom action bar
                 ui.horizontal(|ui| {
-                    if ui.button("Restablecer (1920×1080)").clicked() {
+                    if ui.button(lang.t("Reset (1920×1080)", "Restablecer (1920×1080)")).clicked() {
                         self.apply_preset(&ANIMATION_PRESETS[0]);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let confirm_label = if is_new {
+                            lang.t("Create Project", "Crear proyecto")
+                        } else {
+                            lang.t("Apply", "Aplicar")
+                        };
                         let apply_btn = egui::Button::new(
-                            RichText::new("Aplicar").strong().color(Color32::WHITE),
+                            RichText::new(confirm_label).strong().color(Color32::WHITE),
                         )
                         .fill(tokens.accent);
                         if ui.add(apply_btn).clicked() {
@@ -384,10 +454,11 @@ impl DocumentSettingsDialog {
                                 anchor: self.anchor,
                                 scale_content: self.scale_content,
                                 clip_to_stage: self.clip_to_stage,
+                                is_new_project: is_new,
                             });
                             self.open = false;
                         }
-                        if ui.button("Cancelar").clicked() {
+                        if ui.button(lang.t("Cancel", "Cancelar")).clicked() {
                             self.open = false;
                         }
                     });
@@ -398,10 +469,10 @@ impl DocumentSettingsDialog {
         applied
     }
 
-    fn show_presets_section(&mut self, ui: &mut Ui, tokens: &ThemeTokens) {
+    fn show_presets_section(&mut self, ui: &mut Ui, tokens: &ThemeTokens, lang: Language) {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Perfiles rápidos")
+                RichText::new(lang.t("Quick Presets", "Perfiles rápidos"))
                     .strong()
                     .size(12.5)
                     .color(tokens.text_primary),
@@ -410,12 +481,12 @@ impl DocumentSettingsDialog {
                 ui.selectable_value(
                     &mut self.preset_category,
                     DocumentPresetCategory::Videojuegos,
-                    "Videojuegos / Sprites",
+                    lang.t("Games / Sprites", "Videojuegos / Sprites"),
                 );
                 ui.selectable_value(
                     &mut self.preset_category,
                     DocumentPresetCategory::Animacion,
-                    "Animación / Video",
+                    lang.t("Animation / Video", "Animación / Video"),
                 );
             });
         });
@@ -445,7 +516,7 @@ impl DocumentSettingsDialog {
                         Stroke::new(1.0, tokens.divider_color())
                     };
                     let btn = egui::Button::new(
-                        RichText::new(format!("{}\n{}", preset.name, preset.subtitle))
+                        RichText::new(format!("{}\n{}", preset.display_name(lang), preset.subtitle))
                             .size(11.0)
                             .color(tokens.text_primary),
                     )
@@ -468,13 +539,14 @@ impl DocumentSettingsDialog {
         &mut self,
         ui: &mut Ui,
         tokens: &ThemeTokens,
+        lang: Language,
         project: &Project,
         scene_idx: usize,
         current_frame: u32,
     ) {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Dimensiones y relación de aspecto")
+                RichText::new(lang.t("Dimensions & Aspect Ratio", "Dimensiones y relación de aspecto"))
                     .strong()
                     .size(12.5)
                     .color(tokens.text_primary),
@@ -494,13 +566,13 @@ impl DocumentSettingsDialog {
             let prev_w = self.width;
             let prev_h = self.height;
 
-            ui.label("Ancho:");
+            ui.label(lang.t("Width:", "Ancho:"));
             let w_resp = ui.add(
                 egui::DragValue::new(&mut self.width)
                     .range(16..=7680)
                     .suffix(" px"),
             );
-            ui.label("Alto:");
+            ui.label(lang.t("Height:", "Alto:"));
             let h_resp = ui.add(
                 egui::DragValue::new(&mut self.height)
                     .range(16..=4320)
@@ -520,13 +592,13 @@ impl DocumentSettingsDialog {
             }
 
             let lock_label = if self.lock_aspect {
-                "Bloquear proporción"
+                lang.t("Lock aspect", "Bloquear proporción")
             } else {
-                "Proporción libre"
+                lang.t("Free aspect", "Proporción libre")
             };
             if ui
                 .selectable_label(self.lock_aspect, lock_label)
-                .on_hover_text("Mantiene la relación de aspecto al cambiar Ancho o Alto")
+                .on_hover_text(lang.t("Keep aspect ratio when changing Width or Height", "Mantiene la relación de aspecto al cambiar Ancho o Alto"))
                 .clicked()
             {
                 self.lock_aspect = !self.lock_aspect;
@@ -537,7 +609,7 @@ impl DocumentSettingsDialog {
 
             if ui
                 .button("↔")
-                .on_hover_text("Intercambiar ancho y alto (horizontal / vertical)")
+                .on_hover_text(lang.t("Swap width and height (landscape / portrait)", "Intercambiar ancho y alto (horizontal / vertical)"))
                 .clicked()
             {
                 std::mem::swap(&mut self.width, &mut self.height);
@@ -548,7 +620,7 @@ impl DocumentSettingsDialog {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Relación:")
+                RichText::new(lang.t("Ratio:", "Relación:"))
                     .size(11.5)
                     .color(tokens.text_secondary),
             );
@@ -564,29 +636,32 @@ impl DocumentSettingsDialog {
                 }
             }
 
-            ui.separator();
+            if self.mode == DocumentDialogMode::EditExisting {
+                ui.separator();
 
-            if ui
-                .small_button("Ajustar a contenido")
-                .on_hover_text(
-                    "Calcula el tamaño mínimo para encajar el arte del fotograma actual (Match: Contents)",
-                )
-                .clicked()
-            {
-                if let Some((fit_w, fit_h)) = compute_scene_content_size(project, scene_idx, current_frame) {
-                    self.width = fit_w.clamp(16, 7680);
-                    self.height = fit_h.clamp(16, 4320);
-                    self.locked_ratio = f64::from(self.width) / f64::from(self.height.max(1));
+                if ui
+                    .small_button(lang.t("Match Contents", "Ajustar a contenido"))
+                    .on_hover_text(lang.t(
+                        "Computes the minimum size to fit artwork on the current frame (Match: Contents)",
+                        "Calcula el tamaño mínimo para encajar el arte del fotograma actual (Match: Contents)",
+                    ))
+                    .clicked()
+                {
+                    if let Some((fit_w, fit_h)) = compute_scene_content_size(project, scene_idx, current_frame) {
+                        self.width = fit_w.clamp(16, 7680);
+                        self.height = fit_h.clamp(16, 4320);
+                        self.locked_ratio = f64::from(self.width) / f64::from(self.height.max(1));
+                    }
                 }
             }
         });
     }
 
-    fn show_resize_behavior_section(&mut self, ui: &mut Ui, tokens: &ThemeTokens) {
+    fn show_resize_behavior_section(&mut self, ui: &mut Ui, tokens: &ThemeTokens, lang: Language) {
         let dims_changed = self.width != self.orig_width || self.height != self.orig_height;
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Al redimensionar el lienzo")
+                RichText::new(lang.t("When Resizing Canvas", "Al redimensionar el lienzo"))
                     .strong()
                     .size(12.5)
                     .color(tokens.text_primary),
@@ -603,7 +678,7 @@ impl DocumentSettingsDialog {
                 );
             } else {
                 ui.label(
-                    RichText::new("(sin cambios de tamaño)")
+                    RichText::new(lang.t("(no size change)", "(sin cambios de tamaño)"))
                         .size(11.0)
                         .color(tokens.text_muted),
                 );
@@ -616,7 +691,7 @@ impl DocumentSettingsDialog {
             ui.add_enabled_ui(!self.scale_content, |ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("Punto de anclaje:")
+                        RichText::new(lang.t("Anchor point:", "Punto de anclaje:"))
                             .size(11.0)
                             .color(tokens.text_secondary),
                     );
@@ -662,12 +737,18 @@ impl DocumentSettingsDialog {
             ui.add_space(12.0);
 
             ui.vertical(|ui| {
-                ui.checkbox(&mut self.scale_content, "Escalar contenido con el escenario");
+                ui.checkbox(&mut self.scale_content, lang.t("Scale content with stage", "Escalar contenido con el escenario"));
                 ui.label(
                     RichText::new(if self.scale_content {
-                        "Escala y reposiciona proporcionalmente todos los elementos y cámaras de todas las escenas."
+                        lang.t(
+                            "Proportionally scales and repositions all elements and cameras across all scenes.",
+                            "Escala y reposiciona proporcionalmente todos los elementos y cámaras de todas las escenas.",
+                        )
                     } else {
-                        "Mantiene el tamaño original del arte y expande o recorta el lienzo desde el punto de anclaje."
+                        lang.t(
+                            "Keeps original artwork size and expands or crops the canvas from the anchor point.",
+                            "Mantiene el tamaño original del arte y expande o recorta el lienzo desde el punto de anclaje.",
+                        )
                     })
                     .size(11.0)
                     .color(tokens.text_secondary),
@@ -676,9 +757,9 @@ impl DocumentSettingsDialog {
         });
     }
 
-    fn show_timing_and_background_section(&mut self, ui: &mut Ui, tokens: &ThemeTokens) {
+    fn show_timing_and_background_section(&mut self, ui: &mut Ui, tokens: &ThemeTokens, lang: Language) {
         ui.label(
-            RichText::new("Tiempo, fondo y visualización")
+            RichText::new(lang.t("Timing, Background & Display", "Tiempo, fondo y visualización"))
                 .strong()
                 .size(12.5)
                 .color(tokens.text_primary),
@@ -715,7 +796,7 @@ impl DocumentSettingsDialog {
 
         // Background + Transparency + Audio sample rate
         ui.horizontal(|ui| {
-            ui.label("Color de fondo:");
+            ui.label(lang.t("Background color:", "Color de fondo:"));
             ui.add_enabled_ui(!self.transparent_bg, |ui| {
                 let mut c32 = rgba8_to_color32(self.background_color);
                 if ui.color_edit_button_srgba(&mut c32).changed() {
@@ -727,7 +808,7 @@ impl DocumentSettingsDialog {
                 }
                 ui.label(
                     RichText::new(if self.transparent_bg {
-                        "Transparente".to_string()
+                        lang.t("Transparent", "Transparente").to_string()
                     } else {
                         format_hex_rgb(c32)
                     })
@@ -739,8 +820,8 @@ impl DocumentSettingsDialog {
 
             ui.add_space(6.0);
             if ui
-                .checkbox(&mut self.transparent_bg, "Fondo transparente")
-                .on_hover_text("Ideal para sprites de videojuegos y exportación con canal alfa")
+                .checkbox(&mut self.transparent_bg, lang.t("Transparent background", "Fondo transparente"))
+                .on_hover_text(lang.t("Ideal for game sprites and alpha-channel export", "Ideal para sprites de videojuegos y exportación con canal alfa"))
                 .changed()
             {
                 if self.transparent_bg {
@@ -763,11 +844,12 @@ impl DocumentSettingsDialog {
         ui.horizontal(|ui| {
             ui.checkbox(
                 &mut self.clip_to_stage,
-                "Recortar contenido fuera del escenario",
+                lang.t("Clip content outside stage", "Recortar contenido fuera del escenario"),
             )
-            .on_hover_text(
+            .on_hover_text(lang.t(
+                "Hides artwork extending into the outer gray pasteboard area in the editor",
                 "Oculta en el editor el arte que sobresale al área gris exterior (pasteboard)",
-            );
+            ));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.selectable_value(&mut self.audio_sample_rate, 48_000, "48 kHz");
@@ -781,9 +863,9 @@ impl DocumentSettingsDialog {
         });
     }
 
-    fn show_metadata_section(&mut self, ui: &mut Ui, tokens: &ThemeTokens, project: &Project) {
+    fn show_metadata_section(&mut self, ui: &mut Ui, tokens: &ThemeTokens, lang: Language, project: &Project) {
         ui.label(
-            RichText::new("Metadatos e información del proyecto")
+            RichText::new(lang.t("Project Metadata & Info", "Metadatos e información del proyecto"))
                 .strong()
                 .size(12.5)
                 .color(tokens.text_primary),
@@ -794,45 +876,57 @@ impl DocumentSettingsDialog {
             .num_columns(2)
             .spacing(vec2(8.0, 5.0))
             .show(ui, |ui| {
-                ui.label("Título:");
+                ui.label(lang.t("Title:", "Título:"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.title)
                         .desired_width(400.0)
-                        .hint_text("Nombre del proyecto o episodio"),
+                        .hint_text(lang.t("Project or episode name", "Nombre del proyecto o episodio")),
                 );
                 ui.end_row();
 
-                ui.label("Autor:");
+                ui.label(lang.t("Author:", "Autor:"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.author)
                         .desired_width(400.0)
-                        .hint_text("Estudio o animador"),
+                        .hint_text(lang.t("Studio or animator", "Estudio o animador")),
                 );
                 ui.end_row();
 
-                ui.label("Descripción:");
+                ui.label(lang.t("Description:", "Descripción:"));
                 ui.add(
                     egui::TextEdit::multiline(&mut self.description)
                         .desired_width(400.0)
                         .desired_rows(2)
-                        .hint_text("Notas de producción, capítulo, personaje o exportación"),
+                        .hint_text(lang.t("Production notes, chapter, character, or export notes", "Notas de producción, capítulo, personaje o exportación")),
                 );
                 ui.end_row();
             });
 
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(format!(
-                "Escenas: {}  ·  Símbolos: {}  ·  Muestras: {}  ·  Imágenes: {}  ·  Audio: {}",
-                project.scenes.len(),
-                project.library.symbols.len(),
-                project.library.swatches.len(),
-                project.library.bitmap_assets.len(),
-                project.library.audio_assets.len(),
-            ))
-            .size(11.0)
-            .color(tokens.text_muted),
-        );
+        if self.mode == DocumentDialogMode::EditExisting {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(match lang {
+                    Language::English => format!(
+                        "Scenes: {}  ·  Symbols: {}  ·  Swatches: {}  ·  Images: {}  ·  Audio: {}",
+                        project.scenes.len(),
+                        project.library.symbols.len(),
+                        project.library.swatches.len(),
+                        project.library.bitmap_assets.len(),
+                        project.library.audio_assets.len(),
+                    ),
+                    Language::Spanish => format!(
+                        "Escenas: {}  ·  Símbolos: {}  ·  Muestras: {}  ·  Imágenes: {}  ·  Audio: {}",
+                        project.scenes.len(),
+                        project.library.symbols.len(),
+                        project.library.swatches.len(),
+                        project.library.bitmap_assets.len(),
+                        project.library.audio_assets.len(),
+                    ),
+                })
+                .size(11.0)
+                .color(tokens.text_muted),
+            );
+        }
     }
 }
 

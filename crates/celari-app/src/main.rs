@@ -33,11 +33,33 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let initial_project_path: Option<PathBuf> = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .map(PathBuf::from);
+
     let slot_for_app = Arc::clone(&recovery_slot);
     eframe::run_native(
         "celari",
         native_options,
-        Box::new(move |cc| Ok(Box::new(CelariApp::new(cc, Some(slot_for_app))))),
+        Box::new(move |cc| {
+            let mut app = CelariApp::new(cc, Some(slot_for_app));
+            if let Some(path) = initial_project_path
+                && let Err(err) = app.load_from_path(&path)
+            {
+                let message = format!(
+                    "{}: {err}",
+                    app.language.t("Failed to open", "Error al abrir")
+                );
+                app.welcome_state.error = Some(celari_app::welcome::WelcomeError {
+                    message: message.clone(),
+                    failed_path: None,
+                });
+                app.status_message = Some(message);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 

@@ -430,3 +430,34 @@ fn mcp_stdio_end_to_end_session() {
         "expected PNG base64 header"
     );
 }
+
+#[test]
+fn set_layer_state_toggles_guide_and_normal() {
+    let mut project = celari_model::Project::new_default();
+    let mut assets = celari_model::AssetStore::new();
+    let ops_to_guide: BatchRequest = serde_json::from_value(serde_json::json!({
+        "ops": [
+            { "op": "set_layer_state", "layer": "Layer 1", "kind": "guide", "opacity": 0.4 }
+        ]
+    }))
+    .unwrap();
+    apply_batch(&mut project, &mut assets, &ops_to_guide, false).unwrap();
+    assert_eq!(
+        project.scenes[0].timeline.layers[0].kind,
+        celari_model::timeline::LayerKind::Guide
+    );
+    assert!((project.scenes[0].timeline.layers[0].opacity - 0.4).abs() < 1e-5);
+
+    let ops_to_normal: BatchRequest = serde_json::from_value(serde_json::json!({
+        "ops": [
+            { "op": "set_layer_state", "layer": "Layer 1", "kind": "normal", "opacity": 1.0 }
+        ]
+    }))
+    .unwrap();
+    apply_batch(&mut project, &mut assets, &ops_to_normal, false).unwrap();
+    assert_eq!(
+        project.scenes[0].timeline.layers[0].kind,
+        celari_model::timeline::LayerKind::Normal
+    );
+    assert!((project.scenes[0].timeline.layers[0].opacity - 1.0).abs() < 1e-5);
+}

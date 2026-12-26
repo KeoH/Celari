@@ -1,19 +1,20 @@
 use std::time::Instant;
 
 use celari_model::{
-    ColorRgba8, ColorRef, ElementId, FillRule, FillStyle, PlanarShapeGraph, SerializableBezPath,
-    StrokeStyle, Transform2D, VectorGroup, VectorShape,
+    ColorRgba8, ColorRef, ElementId, FillRule, FillStyle, PathElement, PlanarShapeGraph,
+    SerializableBezPath, StrokeStyle, Transform2D, VectorGroup, VectorShape,
 };
 use kurbo::{BezPath, PathEl, Point, Rect, Shape, Vec2};
 use proptest::prelude::*;
 
 use celari_vector::{
-    BrushConfig, BrushSample, CurveDragOptions, EraserMode, EraserStroke, GapCloseSize,
-    MarqueeMode, Phase3BPlanarFloodFillStub, PlanarFloodFill, SpatialIndex, StabilizerConfig,
-    StrokeStabilizer, VectorError, apply_paint_bucket, closest_segment_on_path,
+    BrushConfig, BrushSample, CurveDragOptions, EndpointEnd, EraserMode, EraserStroke,
+    GapCloseSize, MarqueeMode, Phase3BPlanarFloodFillStub, PlanarFloodFill, SpatialIndex,
+    StabilizerConfig, StrokeStabilizer, VectorError, apply_paint_bucket, closest_segment_on_path,
     deform_path_segment, ellipse_in_rect, erase_circle_from_groups, erase_stroke_from_groups,
-    eval_segment_at, expand_brush_stroke, find_fill_target, fit_polyline_to_bezpath, line_path,
-    oval_path, rect_path, rounded_rect_path, stabilize_and_fit,
+    eval_segment_at, expand_brush_stroke, find_fill_target, fit_polyline_to_bezpath,
+    join_open_vector_groups, line_path, oval_path, rect_path, reverse_open_path,
+    rounded_rect_path, stabilize_and_fit, weld_open_paths,
 };
 
 fn assert_all_finite(path: &BezPath) {
@@ -633,4 +634,347 @@ fn paint_bucket_flood_fills_multi_stroke_enclosed_region_and_bridges_gaps() {
 
     // Clicking outside the box returns None.
     assert!(resolve_paint_bucket(&groups, Point::new(50.0, 50.0), GapCloseSize::Large).is_none());
+}
+
+fn contains_even_odd(path: &BezPath, pt: Point) -> bool {
+    kurbo::Shape::winding(path, pt) % 2 != 0
+}
+
+#[test]
+fn paint_bucket_does_not_create_spurious_bridges_on_interior_detail_strokes() {
+    use celari_vector::{GapCloseSize, PaintBucketAction, resolve_paint_bucket};
+
+    // Enclosed face outline (200x200 box from 100..300) built from 4 separate strokes.
+    let mut paths = vec![
+        line_path(Point::new(100.0, 100.0), Point::new(300.0, 100.0)).unwrap(),
+        line_path(Point::new(300.0, 100.0), Point::new(300.0, 300.0)).unwrap(),
+        line_path(Point::new(300.0, 300.0), Point::new(100.0, 300.0)).unwrap(),
+        line_path(Point::new(100.0, 300.0), Point::new(100.0, 100.0)).unwrap(),
+        // Floating interior "ear fold" stroke starting on the wall at (140, 200) and ending
+        // 15px from the left wall at (115, 190) — well within GapCloseSize::Small (18px)!
+        line_path(Point::new(140.0, 200.0), Point::new(115.0, 190.0)).unwrap(),
+        // Closed eye outline inside the face.
+        rect_path(Rect::new(230.0, 150.0, 270.0, 210.0), 0.0).unwrap(),
+        // Floating "eyebrow" stroke whose tip at (220, 145) is ~11px from the eye outline.
+        line_path(Point::new(190.0, 130.0), Point::new(220.0, 145.0)).unwrap(),
+    ];
+    let groups: Vec<VectorGroup> = paths
+        .drain(..)
+        .map(|p| VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![make_shape(p, None, Some(black_stroke(3.0)))],
+            transform: Transform2D::IDENTITY,
+        })
+        .collect();
+
+    match resolve_paint_bucket(&groups, Point::new(180.0, 180.0), GapCloseSize::Medium) {
+        Some(PaintBucketAction::CreateFillRegion { world_path, .. }) => {
+            // Both sides of the floating ear fold stroke must be filled (no spurious bridge slit).
+            assert!(
+                contains_even_odd(&world_path, Point::new(110.0, 180.0)),
+                "above ear fold tip should be filled"
+            );
+            assert!(
+                contains_even_odd(&world_path, Point::new(110.0, 205.0)),
+                "below ear fold tip should be filled"
+            );
+            // Area between eyebrow tip and closed eye must be filled (no trapped triangle).
+            assert!(
+                contains_even_odd(&world_path, Point::new(225.0, 155.0)),
+                "region between eyebrow tip and eye should be filled"
+            );
+            // Closed eye hole interior must remain UNFILLED.
+            assert!(
+                !contains_even_odd(&world_path, Point::new(250.0, 180.0)),
+                "closed eye interior must remain unfilled"
+            );
+            // Tight snapping to outer centerline: 1.5px inside wall must be filled.
+            assert!(
+                contains_even_odd(&world_path, Point::new(101.5, 150.0)),
+                "fill should extend tightly to outer stroke centerline"
+            );
+        }
+        other => panic!("expected CreateFillRegion, got {other:?}"),
+    }
+}
+
+#[test]
+fn paint_bucket_prunes_spurious_interior_bridges_when_real_outer_gap_exists() {
+    use celari_vector::{GapCloseSize, PaintBucketAction, resolve_paint_bucket};
+
+    // Enclosed contour WITH a real 12px outer gap at top-right corner, PLUS a floating
+    // interior stroke ending 12px from the left wall.
+    let paths = vec![
+        line_path(Point::new(100.0, 100.0), Point::new(288.0, 100.0)).unwrap(),
+        line_path(Point::new(300.0, 100.0), Point::new(300.0, 300.0)).unwrap(),
+        line_path(Point::new(300.0, 300.0), Point::new(100.0, 300.0)).unwrap(),
+        line_path(Point::new(100.0, 300.0), Point::new(100.0, 100.0)).unwrap(),
+        // Floating interior detail line 12px away from left wall.
+        line_path(Point::new(150.0, 200.0), Point::new(112.0, 200.0)).unwrap(),
+    ];
+    let groups: Vec<VectorGroup> = paths
+        .into_iter()
+        .map(|p| VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![make_shape(p, None, Some(black_stroke(3.0)))],
+            transform: Transform2D::IDENTITY,
+        })
+        .collect();
+
+    // Without gap closing, the outer 12px gap leaks -> None.
+    assert!(resolve_paint_bucket(&groups, Point::new(180.0, 180.0), GapCloseSize::None).is_none());
+
+    // With Small gap closing, outer gap is bridged while the unnecessary interior bridge is pruned.
+    match resolve_paint_bucket(&groups, Point::new(180.0, 180.0), GapCloseSize::Small) {
+        Some(PaintBucketAction::CreateFillRegion { world_path, .. }) => {
+            assert!(
+                contains_even_odd(&world_path, Point::new(106.0, 190.0)),
+                "above floating interior line should be filled"
+            );
+            assert!(
+                contains_even_odd(&world_path, Point::new(106.0, 210.0)),
+                "below floating interior line should be filled"
+            );
+            assert!(
+                contains_even_odd(&world_path, Point::new(130.0, 200.0)),
+                "floating interior stroke should be absorbed underneath without a hollow slit"
+            );
+        }
+        other => panic!("expected CreateFillRegion, got {other:?}"),
+    }
+}
+
+#[test]
+fn path_join_reverse_preserves_lines_quads_and_cubics() {
+    use kurbo::ParamCurve;
+
+    let path = SerializableBezPath::new(vec![
+        PathElement::MoveTo([0.0, 0.0]),
+        PathElement::LineTo([10.0, 0.0]),
+        PathElement::QuadTo([20.0, 15.0], [30.0, 0.0]),
+        PathElement::CurveTo([35.0, -12.0], [45.0, 20.0], [50.0, 0.0]),
+    ]);
+    let rev = reverse_open_path(&path).expect("reverse open path");
+    let k_orig = path.to_kurbo();
+    let k_rev = rev.to_kurbo();
+    let orig_segs: Vec<_> = k_orig.segments().collect();
+    let rev_segs: Vec<_> = k_rev.segments().collect();
+    assert_eq!(orig_segs.len(), rev_segs.len());
+    for (i, seg) in orig_segs.iter().enumerate() {
+        let rseg = rev_segs[rev_segs.len() - 1 - i];
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let p1 = seg.eval(t);
+            let p2 = rseg.eval(1.0 - t);
+            assert!(
+                p1.distance(p2) < 1e-9,
+                "mismatch on seg {i} t={t}: {p1:?} vs {p2:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn path_join_weld_all_endpoint_combinations_and_auto_close() {
+    let seg_a = SerializableBezPath::new(vec![
+        PathElement::MoveTo([0.0, 0.0]),
+        PathElement::LineTo([100.0, 0.0]),
+    ]);
+    let seg_b = SerializableBezPath::new(vec![
+        PathElement::MoveTo([100.0, 0.0]),
+        PathElement::LineTo([50.0, 80.0]),
+    ]);
+    for (end_a, end_b, a, b, weld_pt) in [
+        (
+            EndpointEnd::End,
+            EndpointEnd::Start,
+            seg_a.clone(),
+            seg_b.clone(),
+            Point::new(100.0, 0.0),
+        ),
+        (
+            EndpointEnd::Start,
+            EndpointEnd::Start,
+            reverse_open_path(&seg_a).unwrap(),
+            seg_b.clone(),
+            Point::new(100.0, 0.0),
+        ),
+        (
+            EndpointEnd::End,
+            EndpointEnd::End,
+            seg_a.clone(),
+            reverse_open_path(&seg_b).unwrap(),
+            Point::new(100.0, 0.0),
+        ),
+        (
+            EndpointEnd::Start,
+            EndpointEnd::End,
+            reverse_open_path(&seg_a).unwrap(),
+            reverse_open_path(&seg_b).unwrap(),
+            Point::new(100.0, 0.0),
+        ),
+    ] {
+        let (merged, closed) =
+            weld_open_paths(&a, end_a, &b, end_b, weld_pt, 5.0).expect("weld pair");
+        assert!(!closed);
+        assert_eq!(merged.elements.len(), 3);
+        let seg_c = SerializableBezPath::new(vec![
+            PathElement::MoveTo([50.0, 80.0]),
+            PathElement::LineTo([0.0, 0.0]),
+        ]);
+        let (tri, tri_closed) = weld_open_paths(
+            &merged,
+            EndpointEnd::End,
+            &seg_c,
+            EndpointEnd::Start,
+            Point::new(50.0, 80.0),
+            5.0,
+        )
+        .expect("close triangle");
+        assert!(tri_closed);
+        assert_eq!(tri.elements.len(), 4);
+        assert!(matches!(tri.elements[0], PathElement::MoveTo(_)));
+        assert!(matches!(tri.elements[1], PathElement::LineTo(_)));
+        assert!(matches!(tri.elements[2], PathElement::LineTo(_)));
+        assert!(matches!(tri.elements[3], PathElement::ClosePath));
+    }
+}
+
+#[test]
+fn path_join_groups_square_lens_multi_triangle_and_fallback() {
+    let fill = FillStyle::Solid(ColorRef::Literal(ColorRgba8::new(0x11, 0x99, 0x55, 255)));
+
+    // 1. Scrambled, reversed square lines with small corner gaps and a non-identity transform
+    let square_groups = vec![
+        VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![make_shape(
+                line_path(Point::new(102.0, 99.0), Point::new(0.0, 101.0)).unwrap(),
+                None,
+                Some(black_stroke(2.0)),
+            )],
+            transform: Transform2D::IDENTITY,
+        },
+        VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![make_shape(
+                line_path(Point::new(0.0, 0.0), Point::new(100.0, 1.0)).unwrap(),
+                None,
+                Some(black_stroke(2.0)),
+            )],
+            transform: Transform2D {
+                x: 0.0,
+                y: 0.0,
+                ..Transform2D::IDENTITY
+            },
+        },
+        VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![make_shape(
+                line_path(Point::new(-10.0, 100.0), Point::new(-10.0, 2.0)).unwrap(),
+                None,
+                Some(black_stroke(2.0)),
+            )],
+            transform: Transform2D {
+                x: 10.0,
+                y: 0.0,
+                ..Transform2D::IDENTITY
+            },
+        },
+        VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![make_shape(
+                line_path(Point::new(101.0, 0.0), Point::new(99.0, 100.0)).unwrap(),
+                None,
+                Some(black_stroke(2.0)),
+            )],
+            transform: Transform2D::IDENTITY,
+        },
+    ];
+    let rep = join_open_vector_groups(&square_groups, 10.0, false, Some(fill.clone()))
+        .expect("join square");
+    assert_eq!(rep.groups.len(), 1);
+    assert_eq!(rep.closed_count, 1);
+    let sq_shape = &rep.groups[0].shapes[0];
+    assert_eq!(sq_shape.path.elements.len(), 5);
+    assert!(matches!(sq_shape.path.elements.last(), Some(PathElement::ClosePath)));
+    assert_eq!(sq_shape.fill, Some(fill.clone()));
+
+    // 2. Two curved segments forming a closed lens
+    let lens_groups = vec![
+        VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![VectorShape {
+                id: ElementId::new(),
+                path: SerializableBezPath::new(vec![
+                    PathElement::MoveTo([0.0, 0.0]),
+                    PathElement::CurveTo([30.0, -40.0], [70.0, -40.0], [100.0, 0.0]),
+                ]),
+                fill: None,
+                stroke: Some(black_stroke(2.0)),
+                fill_rule: FillRule::NonZero,
+            }],
+            transform: Transform2D::IDENTITY,
+        },
+        VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![VectorShape {
+                id: ElementId::new(),
+                path: SerializableBezPath::new(vec![
+                    PathElement::MoveTo([0.0, 0.0]),
+                    PathElement::CurveTo([30.0, 40.0], [70.0, 40.0], [100.0, 0.0]),
+                ]),
+                fill: None,
+                stroke: Some(black_stroke(2.0)),
+                fill_rule: FillRule::NonZero,
+            }],
+            transform: Transform2D::IDENTITY,
+        },
+    ];
+    let lens_rep = join_open_vector_groups(&lens_groups, 5.0, false, Some(fill.clone()))
+        .expect("join lens");
+    assert_eq!(lens_rep.groups.len(), 1);
+    assert_eq!(lens_rep.closed_count, 1);
+    let lens_els = &lens_rep.groups[0].shapes[0].path.elements;
+    assert_eq!(lens_els.len(), 4);
+    assert!(matches!(lens_els[1], PathElement::CurveTo(..)));
+    assert!(matches!(lens_els[2], PathElement::CurveTo(..)));
+    assert!(matches!(lens_els[3], PathElement::ClosePath));
+
+    // 3. Two separate triangles selected together -> two independent closed triangles
+    let make_line = |p0: Point, p1: Point| VectorGroup {
+        id: ElementId::new(),
+        shapes: vec![make_shape(
+            line_path(p0, p1).unwrap(),
+            None,
+            Some(black_stroke(2.0)),
+        )],
+        transform: Transform2D::IDENTITY,
+    };
+    let two_tris = vec![
+        make_line(Point::new(0.0, 0.0), Point::new(50.0, 0.0)),
+        make_line(Point::new(50.0, 0.0), Point::new(25.0, 40.0)),
+        make_line(Point::new(25.0, 40.0), Point::new(0.0, 0.0)),
+        make_line(Point::new(300.0, 0.0), Point::new(350.0, 0.0)),
+        make_line(Point::new(350.0, 0.0), Point::new(325.0, 40.0)),
+        make_line(Point::new(325.0, 40.0), Point::new(300.0, 0.0)),
+    ];
+    let tri_rep =
+        join_open_vector_groups(&two_tris, 8.0, false, Some(fill.clone())).expect("two triangles");
+    assert_eq!(tri_rep.groups.len(), 2);
+    assert_eq!(tri_rep.closed_count, 2);
+
+    // 4. Two far-apart lines with fallback_weld_closest_pair = true
+    let far_lines = vec![
+        make_line(Point::new(0.0, 0.0), Point::new(100.0, 0.0)),
+        make_line(Point::new(200.0, 0.0), Point::new(300.0, 0.0)),
+    ];
+    let far_rep =
+        join_open_vector_groups(&far_lines, 10.0, true, None).expect("fallback weld");
+    assert_eq!(far_rep.groups.len(), 1);
+    assert_eq!(far_rep.closed_count, 0);
+    assert_eq!(far_rep.groups[0].shapes[0].path.elements.len(), 3);
+    assert_eq!(
+        far_rep.groups[0].shapes[0].path.elements[1],
+        PathElement::LineTo([150.0, 0.0])
+    );
 }

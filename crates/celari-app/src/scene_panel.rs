@@ -6,6 +6,7 @@
 use celari_model::project::Project;
 use egui::{Color32, CornerRadius, RichText, Stroke, Ui, vec2};
 
+use crate::i18n::Language;
 use crate::theme::ThemeTokens;
 
 /// Action emitted by [`ScenePanel`] or the Scene Edit Bar for `CelariApp` to execute.
@@ -44,6 +45,7 @@ impl ScenePanel {
         &mut self,
         ctx: &egui::Context,
         tokens: &ThemeTokens,
+        lang: Language,
         project: &Project,
         active_scene_idx: usize,
     ) -> Option<ScenePanelAction> {
@@ -56,7 +58,8 @@ impl ScenePanel {
         let scene_count = project.scenes.len();
         let fps = project.settings.fps.as_f64().max(1.0);
 
-        egui::Window::new("Escenas")
+        egui::Window::new(lang.t("Scenes", "Escenas"))
+            .id(egui::Id::NULL.with("celari_scenes_window"))
             .open(&mut open)
             .collapsible(true)
             .resizable(true)
@@ -65,9 +68,12 @@ impl ScenePanel {
             .min_width(250.0)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("El orden de arriba a abajo define la secuencia de escenas. Todas comparten la misma Biblioteca.")
-                        .size(11.0)
-                        .color(tokens.text_secondary),
+                    RichText::new(lang.t(
+                        "Top-to-bottom order defines the scene sequence. All scenes share the same Library.",
+                        "El orden de arriba a abajo define la secuencia de escenas. Todas comparten la misma Biblioteca.",
+                    ))
+                    .size(11.0)
+                    .color(tokens.text_secondary),
                 );
                 ui.add_space(6.0);
 
@@ -157,7 +163,7 @@ impl ScenePanel {
                                                         idx + 1 < scene_count,
                                                         egui::Button::new("↓").small(),
                                                     )
-                                                    .on_hover_text("Mover escena abajo")
+                                                    .on_hover_text(lang.t("Move scene down", "Mover escena abajo"))
                                                     .clicked()
                                                 {
                                                     action = Some(ScenePanelAction::ReorderScene {
@@ -171,7 +177,7 @@ impl ScenePanel {
                                                         idx > 0,
                                                         egui::Button::new("↑").small(),
                                                     )
-                                                    .on_hover_text("Mover escena arriba")
+                                                    .on_hover_text(lang.t("Move scene up", "Mover escena arriba"))
                                                     .clicked()
                                                 {
                                                     action = Some(ScenePanelAction::ReorderScene {
@@ -182,7 +188,7 @@ impl ScenePanel {
                                                 // Rename
                                                 if ui
                                                     .small_button("✎")
-                                                    .on_hover_text("Renombrar escena")
+                                                    .on_hover_text(lang.t("Rename scene", "Renombrar escena"))
                                                     .clicked()
                                                 {
                                                     self.renaming_idx = Some(idx);
@@ -209,23 +215,23 @@ impl ScenePanel {
 
                 ui.horizontal(|ui| {
                     if ui
-                        .button("+ Nueva")
-                        .on_hover_text("Añadir una nueva escena al proyecto")
+                        .button(lang.t("+ New", "+ Nueva"))
+                        .on_hover_text(lang.t("Add a new scene to the project", "Añadir una nueva escena al proyecto"))
                         .clicked()
                     {
                         action = Some(ScenePanelAction::AddScene);
                     }
                     if ui
-                        .button("Duplicar")
-                        .on_hover_text("Duplicar la escena activa")
+                        .button(lang.t("Duplicate", "Duplicar"))
+                        .on_hover_text(lang.t("Duplicate the active scene", "Duplicar la escena activa"))
                         .clicked()
                     {
                         action = Some(ScenePanelAction::DuplicateScene(active_scene_idx));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(scene_count > 1, egui::Button::new("Eliminar"))
-                            .on_hover_text("Eliminar la escena activa (requiere al menos 2 escenas)")
+                            .add_enabled(scene_count > 1, egui::Button::new(lang.t("Delete", "Eliminar")))
+                            .on_hover_text(lang.t("Delete the active scene (requires at least 2 scenes)", "Eliminar la escena activa (requiere al menos 2 escenas)"))
                             .clicked()
                         {
                             action = Some(ScenePanelAction::DeleteScene(active_scene_idx));
@@ -243,6 +249,7 @@ impl ScenePanel {
         &mut self,
         ui: &mut Ui,
         tokens: &ThemeTokens,
+        lang: Language,
         project: &Project,
         active_scene_idx: usize,
     ) -> Option<ScenePanelAction> {
@@ -251,7 +258,7 @@ impl ScenePanel {
             .scenes
             .get(active_scene_idx)
             .map(|s| s.name.as_str())
-            .unwrap_or("Escena 1");
+            .unwrap_or_else(|| lang.t("Scene 1", "Escena 1"));
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -278,10 +285,10 @@ impl ScenePanel {
                         }
                     }
                     ui.separator();
-                    if ui.button("+ Nueva escena").clicked() {
+                    if ui.button(lang.t("+ New scene", "+ Nueva escena")).clicked() {
                         action = Some(ScenePanelAction::AddScene);
                     }
-                    if ui.button("Gestionar escenas... (Shift+F2)").clicked() {
+                    if ui.button(lang.t("Manage scenes... (Shift+F2)", "Gestionar escenas... (Shift+F2)")).clicked() {
                         self.open = true;
                     }
                 });
@@ -291,7 +298,7 @@ impl ScenePanel {
                     egui::Button::new(RichText::new("+").size(12.0))
                         .min_size(vec2(22.0, 22.0)),
                 )
-                .on_hover_text("Añadir nueva escena")
+                .on_hover_text(lang.t("Add new scene", "Añadir nueva escena"))
                 .clicked()
             {
                 action = Some(ScenePanelAction::AddScene);

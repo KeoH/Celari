@@ -372,6 +372,8 @@ pub enum Op {
         opacity: Option<f32>,
         #[serde(default)]
         blend_mode: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
     },
     InsertKeyframe {
         #[serde(default)]
@@ -1741,6 +1743,7 @@ fn apply_single_op(
             name,
             opacity,
             blend_mode,
+            kind,
         } => {
             let owner = resolve_timeline_owner(project, scene.as_ref(), symbol.as_deref(), aliases)?;
             let tl = timeline_mut(project, &owner)?;
@@ -1766,6 +1769,20 @@ fn apply_single_op(
             }
             if let Some(bm) = blend_mode {
                 l.blend_mode = parse_blend_mode(Some(bm.as_str()))?;
+            }
+            if let Some(k) = kind {
+                l.kind = match k.to_ascii_lowercase().as_str() {
+                    "normal" => LayerKind::Normal,
+                    "guide" => LayerKind::Guide,
+                    "mask" => LayerKind::Mask,
+                    "folder" => LayerKind::Folder,
+                    "audio" => LayerKind::Audio,
+                    other => {
+                        return Err(CliError::InvalidArgs(format!(
+                            "unknown layer kind '{other}' (expected normal|guide|mask|folder|audio)"
+                        )));
+                    }
+                };
             }
             Ok(())
         }

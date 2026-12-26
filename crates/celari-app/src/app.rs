@@ -15,9 +15,10 @@ use celari_model::elements::{
     PathElement, SymbolInstance, SymbolPlayback, Transform2D,
 };
 use celari_model::eval_types::OnionSkinConfig;
-use celari_model::ids::{AudioAssetId, BitmapAssetId, ExternalLibraryId, SymbolId};
+use celari_model::ids::{AudioAssetId, BitmapAssetId, ElementId, ExternalLibraryId, SymbolId};
 use celari_model::project::{
-    AudioAssetMeta, BitmapAssetMeta, BlendMode, ExternalLibraryRef, Project,
+    AudioAssetMeta, BitmapAssetMeta, BlendMode, ExternalLibraryRef, Project, ProjectMetadata,
+    StageSettings,
 };
 use celari_model::timeline::{Keyframe, KeyframeContent, Layer, LayerKind};
 use celari_model::{
@@ -31,7 +32,8 @@ use celari_model::{
     UpdateShapeStyleCommand, load_project, make_relative_library_path, resolve_library_path,
     save_library_master, save_project,
 };
-use celari_render::image_data_from_rgba8;
+use celari_render::image_data_from_dynamic_image;
+use celari_vector::{can_close_open_subpath, join_open_vector_groups, open_subpath_endpoints};
 use egui::{
     Color32, CornerRadius, CursorIcon, Rect, ResizeDirection, RichText, Sense, Stroke, Ui,
     ViewportCommand, pos2, vec2,
@@ -41,6 +43,7 @@ use peniko::ImageData;
 
 use crate::document_dialog::DocumentSettingsDialog;
 use crate::export_dialog::ExportDialog;
+use crate::i18n::{AppPreferences, Language, load_preferences, save_preferences};
 use crate::icons::{
     paint_celari_brand_mark, paint_panel_bottom_icon, paint_panel_left_icon,
     paint_panel_right_icon, paint_redo_icon, paint_settings_icon, paint_tool_vector_icon,
@@ -50,12 +53,17 @@ use crate::icons::{
 use crate::inspector::{
     InspectorPanel, LibraryDragItem, LibraryViewSource, LoadedExternalLibrary,
 };
+use crate::recent_projects::RecentProjectsStore;
 use crate::scene_panel::{ScenePanel, ScenePanelAction};
 use crate::shortcuts::{ShortcutAction, ToolKind, collect_frame_shortcuts};
 use crate::stage::{StageContextAction, StageViewport};
 use crate::theme::{ThemeMode, ThemeTokens};
 use crate::timeline_ui::TimelinePanel;
 use crate::tools::ToolController;
+use crate::welcome::{
+    WelcomeError, WelcomeScreenState, build_demo_project, scan_recovery_snapshot,
+    show_welcome_screen,
+};
 
 /// Shared snapshot updated for crash-recovery saving inside the panic hook.
 pub type RecoverySlot = Arc<Mutex<Option<(Project, AssetStore)>>>;
@@ -67,8 +75,324 @@ pub enum DockTab {
     Timeline,
 }
 
+/// Default world-space endpoint snapping tolerance used when joining open paths.
+pub const DEFAULT_JOIN_TOLERANCE_WORLD: f64 = 20.0;
+
+/// Returns `true` if `selected_ids` contains 2+ open single-subpath shapes or a single open
+/// shape whose endpoints are close enough to self-close.
+pub fn can_join_selection(
+    elements: &[DisplayElement],
+    selected_ids: &[ElementId],
+    tolerance: f64,
+) -> bool {
+    let mut open_count = 0usize;
+    let mut has_self_closable = false;
+    for el in elements {
+        if !selected_ids.contains(&el.id()) {
+            continue;
+        }
+        let DisplayElement::VectorObject(g) = el else {
+            continue;
+        };
+        let affine = g.transform.to_affine();
+        for shape in &g.shapes {
+            if let Some(ep) = open_subpath_endpoints(&shape.path, affine) {
+                open_count += 1;
+                if can_close_open_subpath(&shape.path) && ep.start.distance(ep.end) <= tolerance {
+                    has_self_closable = true;
+                }
+            }
+        }
+    }
+    open_count >= 2 || has_self_closable
+}
+
+/// Joins open single-subpath vector shapes among `selected_ids` on `layer_idx` as an undoable
+/// command. Updates `selected_ids` to the resulting merged groups on success and returns
+/// `(welds_performed, closed_count)`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_join_selected_paths(
+    project: &mut Project,
+    history: &mut CommandHistory,
+    scene_idx: usize,
+    layer_idx: usize,
+    current_frame: u32,
+    selected_ids: &mut Vec<ElementId>,
+    fill_on_close: Option<FillStyle>,
+    tolerance: f64,
+) -> Option<(usize, usize)> {
+    if selected_ids.is_empty() {
+        return None;
+    }
+    let scene = project.scenes.get(scene_idx)?;
+    let layer = scene.timeline.layers.get(layer_idx)?;
+    if layer.locked {
+        return None;
+    }
+    let elements = layer
+        .keyframe_at(current_frame)
+        .and_then(|(_, kf)| kf.content.as_vector())?;
+
+    let mut selected_groups = Vec::new();
+    let mut first_insert_pos: Option<usize> = None;
+    let mut non_vector_selected = Vec::new();
+    for (idx, el) in elements.iter().enumerate() {
+        if !selected_ids.contains(&el.id()) {
+            continue;
+        }
+        match el {
+            DisplayElement::VectorObject(g) => {
+                if first_insert_pos.is_none() {
+                    first_insert_pos = Some(idx);
+                }
+                selected_groups.push(g.clone());
+            }
+            _ => non_vector_selected.push(el.id()),
+        }
+    }
+    let insert_pos = first_insert_pos?;
+    let report = join_open_vector_groups(&selected_groups, tolerance, true, fill_on_close)?;
+
+    let mut new_elements = Vec::with_capacity(elements.len());
+    let mut inserted = false;
+    for (idx, el) in elements.iter().enumerate() {
+        if !inserted && idx == insert_pos {
+            new_elements.extend(
+                report
+                    .groups
+                    .iter()
+                    .cloned()
+                    .map(DisplayElement::VectorObject),
+            );
+            inserted = true;
+        }
+        if selected_ids.contains(&el.id()) && matches!(el, DisplayElement::VectorObject(_)) {
+            continue;
+        }
+        new_elements.push(el.clone());
+    }
+    if !inserted {
+        new_elements.extend(
+            report
+                .groups
+                .iter()
+                .cloned()
+                .map(DisplayElement::VectorObject),
+        );
+    }
+
+    let cmd = ReplaceKeyframeElementsCommand::new(scene.id, layer.id, current_frame, new_elements);
+    history.execute(Box::new(cmd), project).ok()?;
+
+    let mut next_selected = report.merged_group_ids;
+    next_selected.extend(non_vector_selected);
+    if !next_selected.is_empty() {
+        *selected_ids = next_selected;
+    }
+    Some((report.welds_performed, report.closed_count))
+}
+
+/// Direction for intra-layer Z-order arrangement of selected elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrangeDirection {
+    BringToFront,
+    BringForward,
+    SendBackward,
+    SendToBack,
+}
+
+/// Returns `(can_move_forward, can_move_backward)` for `selected_ids` within `elements`.
+pub fn selection_arrange_bounds(
+    elements: &[DisplayElement],
+    selected_ids: &[ElementId],
+) -> (bool, bool) {
+    if selected_ids.is_empty() || elements.len() < 2 {
+        return (false, false);
+    }
+    let can_move_forward = elements
+        .windows(2)
+        .any(|w| selected_ids.contains(&w[0].id()) && !selected_ids.contains(&w[1].id()));
+    let can_move_backward = elements
+        .windows(2)
+        .any(|w| !selected_ids.contains(&w[0].id()) && selected_ids.contains(&w[1].id()));
+    (can_move_forward, can_move_backward)
+}
+
+/// Computes the reordered element vector for `dir`, returning `None` if no change occurs.
+pub fn compute_arranged_elements(
+    elements: &[DisplayElement],
+    selected_ids: &[ElementId],
+    dir: ArrangeDirection,
+) -> Option<Vec<DisplayElement>> {
+    if selected_ids.is_empty() || elements.len() < 2 {
+        return None;
+    }
+    let reordered = match dir {
+        ArrangeDirection::BringToFront => {
+            let (selected, mut rest): (Vec<_>, Vec<_>) = elements
+                .iter()
+                .cloned()
+                .partition(|e| selected_ids.contains(&e.id()));
+            rest.extend(selected);
+            rest
+        }
+        ArrangeDirection::SendToBack => {
+            let (mut selected, rest): (Vec<_>, Vec<_>) = elements
+                .iter()
+                .cloned()
+                .partition(|e| selected_ids.contains(&e.id()));
+            selected.extend(rest);
+            selected
+        }
+        ArrangeDirection::BringForward => {
+            let mut v = elements.to_vec();
+            for i in (0..v.len() - 1).rev() {
+                if selected_ids.contains(&v[i].id()) && !selected_ids.contains(&v[i + 1].id()) {
+                    v.swap(i, i + 1);
+                }
+            }
+            v
+        }
+        ArrangeDirection::SendBackward => {
+            let mut v = elements.to_vec();
+            for i in 1..v.len() {
+                if selected_ids.contains(&v[i].id()) && !selected_ids.contains(&v[i - 1].id()) {
+                    v.swap(i - 1, i);
+                }
+            }
+            v
+        }
+    };
+    if elements
+        .iter()
+        .map(DisplayElement::id)
+        .eq(reordered.iter().map(DisplayElement::id))
+    {
+        return None;
+    }
+    Some(reordered)
+}
+
+/// Reorders `selected_ids` within the active keyframe on `layer_idx` as an undoable command.
+/// Returns `true` if the layer order changed.
+pub fn apply_arrange_selection(
+    project: &mut Project,
+    history: &mut CommandHistory,
+    scene_idx: usize,
+    layer_idx: usize,
+    current_frame: u32,
+    selected_ids: &[ElementId],
+    dir: ArrangeDirection,
+) -> bool {
+    let Some(scene) = project.scenes.get(scene_idx) else {
+        return false;
+    };
+    let Some(layer) = scene.timeline.layers.get(layer_idx) else {
+        return false;
+    };
+    if layer.locked {
+        return false;
+    }
+    let Some(els) = layer
+        .keyframe_at(current_frame)
+        .and_then(|(_, kf)| kf.content.as_vector())
+    else {
+        return false;
+    };
+    let Some(reordered) = compute_arranged_elements(els, selected_ids, dir) else {
+        return false;
+    };
+    let cmd =
+        ReplaceKeyframeElementsCommand::new(scene.id, layer.id, current_frame, reordered);
+    history.execute(Box::new(cmd), project).is_ok()
+}
+
+/// How an imported raster image is fitted onto the scene stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFitMode {
+    Contain,
+    Cover,
+    Stretch,
+    OriginalCentered,
+}
+
+/// Functional role for placing a raster image into a scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImagePlacementRole {
+    Background,
+    Guide,
+}
+
+/// Supported raster image extensions for import and drag-and-drop.
+pub(crate) const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ppm", "pnm",
+];
+
+/// Computes a `Transform2D` positioning and scaling a bitmap of `(img_w, img_h)` relative
+/// to a stage of `(stage_w, stage_h)` according to `mode`.
+pub fn compute_image_stage_transform(
+    img_w: u32,
+    img_h: u32,
+    stage_w: u32,
+    stage_h: u32,
+    mode: ImageFitMode,
+) -> Transform2D {
+    let iw = f64::from(img_w.max(1));
+    let ih = f64::from(img_h.max(1));
+    let sw = f64::from(stage_w.max(1));
+    let sh = f64::from(stage_h.max(1));
+
+    match mode {
+        ImageFitMode::Contain => {
+            let s = (sw / iw).min(sh / ih);
+            Transform2D {
+                x: (sw - iw * s) * 0.5,
+                y: (sh - ih * s) * 0.5,
+                scale_x: s,
+                scale_y: s,
+                ..Transform2D::IDENTITY
+            }
+        }
+        ImageFitMode::Cover => {
+            let s = (sw / iw).max(sh / ih);
+            Transform2D {
+                x: (sw - iw * s) * 0.5,
+                y: (sh - ih * s) * 0.5,
+                scale_x: s,
+                scale_y: s,
+                ..Transform2D::IDENTITY
+            }
+        }
+        ImageFitMode::Stretch => Transform2D {
+            x: 0.0,
+            y: 0.0,
+            scale_x: sw / iw,
+            scale_y: sh / ih,
+            ..Transform2D::IDENTITY
+        },
+        ImageFitMode::OriginalCentered => Transform2D {
+            x: (sw - iw) * 0.5,
+            y: (sh - ih) * 0.5,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            ..Transform2D::IDENTITY
+        },
+    }
+}
+
+/// Navigation action deferred behind the unsaved-changes confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingProjectTransition {
+    GoWelcome,
+    OpenNewProjectDialog,
+    OpenProjectDialog,
+    OpenRecentPath(PathBuf),
+    OpenDemoProject,
+}
+
 /// Complete Alpha 1 Celari desktop application state.
 pub struct CelariApp {
+    pub has_active_project: bool,
     pub project: Project,
     pub assets: AssetStore,
     pub history: CommandHistory,
@@ -78,6 +402,7 @@ pub struct CelariApp {
     pub is_playing: bool,
     pub onion_skin: OnionSkinConfig,
     pub theme_mode: ThemeMode,
+    pub language: Language,
     pub focus_mode: bool,
     pub show_toolbar: bool,
     pub show_timeline: bool,
@@ -99,13 +424,18 @@ pub struct CelariApp {
     pub dock_state: DockState<DockTab>,
     pub status_message: Option<String>,
     pub active_library_drag: Option<LibraryDragItem>,
+    pub pending_dropped_bitmap: Option<(BitmapAssetId, String)>,
+    pub recent_projects: RecentProjectsStore,
+    pub welcome_state: WelcomeScreenState,
+    pub pending_transition: Option<PendingProjectTransition>,
     recovery_slot: Option<RecoverySlot>,
     playback_wall_start: Option<(Instant, u32)>,
     theme_applied: Option<ThemeMode>,
+    persist_preferences: bool,
 }
 
 impl CelariApp {
-    /// Initializes `CelariApp` inside `eframe`, attaching GPU viewport rendering if available.
+    /// Initializes `CelariApp` inside `eframe`, starting on the Welcome / Recent Projects screen.
     pub fn new(cc: &eframe::CreationContext<'_>, recovery_slot: Option<RecoverySlot>) -> Self {
         let project = Project::new_default();
         let wgpu_state = cc.wgpu_render_state.as_ref();
@@ -113,18 +443,44 @@ impl CelariApp {
         let audio_engine = AudioEngine::start_or_headless(&project.settings);
 
         let mut app = Self::from_parts(project, AssetStore::new(), stage, audio_engine, recovery_slot);
+        let prefs = load_preferences();
+        app.language = prefs.language;
+        app.persist_preferences = true;
+        app.has_active_project = false;
+        app.recent_projects = RecentProjectsStore::load_default();
+        let recovery_dir = std::env::temp_dir().join("celari_recovery");
+        app.welcome_state.pending_recovery = scan_recovery_snapshot(&recovery_dir);
+        app.sync_recovery_snapshot();
         app.theme_mode.tokens().apply(&cc.egui_ctx);
         app.theme_applied = Some(app.theme_mode);
         app
     }
 
-    /// Creates a completely headless `CelariApp` without a display server or GPU window
-    /// (used for `--smoke-test` and unit/integration tests).
+    /// Creates a completely headless `CelariApp` with an active default project
+    /// (used for `--smoke-test`, screenshot capture, and editor unit/integration tests).
     pub fn new_headless() -> Self {
         let project = Project::new_default();
         let stage = StageViewport::new(None, project.settings.width, project.settings.height);
         let audio_engine = AudioEngine::headless(&project.settings);
         Self::from_parts(project, AssetStore::new(), stage, audio_engine, None)
+    }
+
+    /// Creates a headless `CelariApp` starting on the Welcome screen (for UI/flow tests).
+    pub fn new_headless_welcome() -> Self {
+        let mut app = Self::new_headless();
+        app.has_active_project = false;
+        app.sync_recovery_snapshot();
+        app
+    }
+
+    /// Updates the active UI language and persists it when running in desktop GUI mode.
+    pub fn set_language(&mut self, language: Language) {
+        if self.language != language {
+            self.language = language;
+            if self.persist_preferences {
+                save_preferences(&AppPreferences { language });
+            }
+        }
     }
 
     fn from_parts(
@@ -140,6 +496,7 @@ impl CelariApp {
             .split_below(NodeIndex::root(), 0.72, vec![DockTab::Timeline]);
 
         let app = Self {
+            has_active_project: true,
             project,
             assets,
             history: CommandHistory::new(),
@@ -149,6 +506,7 @@ impl CelariApp {
             is_playing: false,
             onion_skin: OnionSkinConfig::default(),
             theme_mode: ThemeMode::GrafitoSuave,
+            language: Language::default(),
             focus_mode: false,
             show_toolbar: true,
             show_timeline: true,
@@ -170,9 +528,14 @@ impl CelariApp {
             dock_state,
             status_message: None,
             active_library_drag: None,
+            pending_dropped_bitmap: None,
+            recent_projects: RecentProjectsStore::new_in_memory(),
+            welcome_state: WelcomeScreenState::default(),
+            pending_transition: None,
             recovery_slot,
             playback_wall_start: None,
             theme_applied: None,
+            persist_preferences: false,
         };
         app.sync_recovery_snapshot();
         app
@@ -259,7 +622,7 @@ impl CelariApp {
             .unwrap_or(1)
     }
 
-    /// Dispatches a keyboard `ShortcutAction` cleanly (callable both in UI and headless tests).
+        /// Dispatches a keyboard `ShortcutAction` cleanly (callable both in UI and headless tests).
     pub fn handle_shortcut(&mut self, action: ShortcutAction) {
         match action {
             ShortcutAction::SelectTool(tool) => {
@@ -271,9 +634,41 @@ impl CelariApp {
                         self.current_frame,
                     );
                 }
+                if self.tools.has_active_polyline() && tool != ToolKind::Line {
+                    if self.tools.active_polyline_vertex_count() >= 2 {
+                        let _ = self.tools.finish_polyline(
+                            false,
+                            &mut self.project,
+                            &mut self.history,
+                            self.scene_idx,
+                            self.timeline_panel.active_layer_idx,
+                            self.current_frame,
+                        );
+                    } else {
+                        self.tools.cancel_polyline();
+                    }
+                }
                 self.tools.active_tool = tool;
             }
-            ShortcutAction::PlayPause => self.toggle_play(),
+            ShortcutAction::PlayPause => {
+                if self.tools.has_active_polyline() {
+                    if self.tools.active_polyline_vertex_count() >= 2 {
+                        let _ = self.tools.finish_polyline(
+                            false,
+                            &mut self.project,
+                            &mut self.history,
+                            self.scene_idx,
+                            self.timeline_panel.active_layer_idx,
+                            self.current_frame,
+                        );
+                        self.sync_recovery_snapshot();
+                    } else {
+                        self.tools.cancel_polyline();
+                    }
+                    return;
+                }
+                self.toggle_play();
+            }
             ShortcutAction::PrevFrame => {
                 if self.is_playing {
                     self.pause_playback();
@@ -327,7 +722,8 @@ impl CelariApp {
             ShortcutAction::ConvertToSymbol => {
                 if !self.tools.selected_ids.is_empty() {
                     let count = self.project.library.symbols.len() + 1;
-                    self.inspector_panel.symbol_name_buf = format!("Simbolo_{count}");
+                    self.inspector_panel.symbol_name_buf =
+                        format!("{}_{count}", self.language.t("Symbol", "Simbolo"));
                     self.inspector_panel.symbol_modal_open = true;
                 }
             }
@@ -364,7 +760,11 @@ impl CelariApp {
                     {
                         self.tools.selected_ids =
                             els[before_len..].iter().map(|e| e.id()).collect();
-                        self.status_message = Some("Selección duplicada".to_string());
+                        self.status_message = Some(
+                            self.language
+                                .t("Selection duplicated", "Selección duplicada")
+                                .to_string(),
+                        );
                     }
                 }
             }
@@ -380,10 +780,104 @@ impl CelariApp {
                     );
                     if self.history.execute(Box::new(cmd), &mut self.project).is_ok() {
                         self.tools.clear_selection();
-                        self.status_message =
-                            Some("Símbolo descompuesto en formas editables".to_string());
+                        self.status_message = Some(
+                            self.language
+                                .t(
+                                    "Symbol broken apart into editable shapes",
+                                    "Símbolo descompuesto en formas editables",
+                                )
+                                .to_string(),
+                        );
                     }
                 }
+            }
+            ShortcutAction::JoinPaths => {
+                let fill_on_close = self.tools.settings.build_fill();
+                match apply_join_selected_paths(
+                    &mut self.project,
+                    &mut self.history,
+                    self.scene_idx,
+                    self.timeline_panel.active_layer_idx,
+                    self.current_frame,
+                    &mut self.tools.selected_ids,
+                    fill_on_close,
+                    DEFAULT_JOIN_TOLERANCE_WORLD,
+                ) {
+                    Some((_, closed)) if closed > 0 => {
+                        self.status_message = Some(
+                            self.language
+                                .t(
+                                    "Paths joined and closed into a single shape",
+                                    "Trazos unidos y cerrados en una sola forma",
+                                )
+                                .to_string(),
+                        );
+                    }
+                    Some(_) => {
+                        self.status_message = Some(
+                            self.language
+                                .t(
+                                    "Vertices merged into a single path",
+                                    "Vértices fusionados en un solo trazo",
+                                )
+                                .to_string(),
+                        );
+                    }
+                    None => {
+                        self.status_message = Some(
+                            self.language
+                                .t(
+                                    "Select 2+ open paths (or an open path with close ends) to join",
+                                    "Selecciona 2 o más trazos abiertos (o uno con extremos cercanos) para unir",
+                                )
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            ShortcutAction::BringToFront => {
+                apply_arrange_selection(
+                    &mut self.project,
+                    &mut self.history,
+                    self.scene_idx,
+                    self.timeline_panel.active_layer_idx,
+                    self.current_frame,
+                    &self.tools.selected_ids,
+                    ArrangeDirection::BringToFront,
+                );
+            }
+            ShortcutAction::BringForward => {
+                apply_arrange_selection(
+                    &mut self.project,
+                    &mut self.history,
+                    self.scene_idx,
+                    self.timeline_panel.active_layer_idx,
+                    self.current_frame,
+                    &self.tools.selected_ids,
+                    ArrangeDirection::BringForward,
+                );
+            }
+            ShortcutAction::SendBackward => {
+                apply_arrange_selection(
+                    &mut self.project,
+                    &mut self.history,
+                    self.scene_idx,
+                    self.timeline_panel.active_layer_idx,
+                    self.current_frame,
+                    &self.tools.selected_ids,
+                    ArrangeDirection::SendBackward,
+                );
+            }
+            ShortcutAction::SendToBack => {
+                apply_arrange_selection(
+                    &mut self.project,
+                    &mut self.history,
+                    self.scene_idx,
+                    self.timeline_panel.active_layer_idx,
+                    self.current_frame,
+                    &self.tools.selected_ids,
+                    ArrangeDirection::SendToBack,
+                );
             }
             ShortcutAction::ToggleOnionSkin => {
                 self.onion_skin.enabled = !self.onion_skin.enabled;
@@ -415,10 +909,10 @@ impl CelariApp {
                 self.save_dialog_or_current();
             }
             ShortcutAction::OpenProject => {
-                self.open_project_dialog();
+                self.request_project_transition(PendingProjectTransition::OpenProjectDialog);
             }
             ShortcutAction::NewProject => {
-                self.new_project();
+                self.request_project_transition(PendingProjectTransition::OpenNewProjectDialog);
             }
             ShortcutAction::DocumentSettings => {
                 self.document_dialog
@@ -428,6 +922,10 @@ impl CelariApp {
                 self.scene_panel.toggle();
             }
             ShortcutAction::DeleteSelection => {
+                if self.tools.has_active_polyline() {
+                    self.tools.pop_polyline_vertex();
+                    return;
+                }
                 if let Some((sid, lid)) = self.active_scene_layer_ids() {
                     let ids = std::mem::take(&mut self.tools.selected_ids);
                     for id in ids {
@@ -459,6 +957,9 @@ impl CelariApp {
             StageContextAction::BreakApartSymbol => {
                 self.handle_shortcut(ShortcutAction::BreakApartSymbol);
             }
+            StageContextAction::JoinPaths => {
+                self.handle_shortcut(ShortcutAction::JoinPaths);
+            }
             StageContextAction::DeleteSelection => {
                 self.handle_shortcut(ShortcutAction::DeleteSelection);
             }
@@ -473,6 +974,12 @@ impl CelariApp {
             }
             StageContextAction::ToggleOnionSkin => {
                 self.handle_shortcut(ShortcutAction::ToggleOnionSkin);
+            }
+            StageContextAction::ImportBackgroundImage => {
+                self.import_bitmap_as_role_dialog(ImagePlacementRole::Background);
+            }
+            StageContextAction::ImportGuideImage => {
+                self.import_bitmap_as_role_dialog(ImagePlacementRole::Guide);
             }
             StageContextAction::OpenDocumentSettings => {
                 self.document_dialog
@@ -572,41 +1079,17 @@ impl CelariApp {
                     let _ = self.history.execute(Box::new(cmd), &mut self.project);
                 }
             }
-            StageContextAction::BringToFront | StageContextAction::SendToBack => {
-                let to_front = matches!(action, StageContextAction::BringToFront);
-                let Some((sid, lid)) = self.active_scene_layer_ids() else {
-                    return;
-                };
-                let layer_idx = self.timeline_panel.active_layer_idx;
-                let Some(els) = self
-                    .project
-                    .scenes
-                    .get(self.scene_idx)
-                    .and_then(|s| s.timeline.layers.get(layer_idx))
-                    .and_then(|l| l.keyframe_at(self.current_frame))
-                    .and_then(|(_, kf)| kf.content.as_vector())
-                    .map(|els| els.to_vec())
-                else {
-                    return;
-                };
-                let (selected, rest): (Vec<_>, Vec<_>) = els
-                    .into_iter()
-                    .partition(|e| self.tools.selected_ids.contains(&e.id()));
-                if selected.is_empty() || rest.is_empty() {
-                    return;
-                }
-                let reordered = if to_front {
-                    let mut v = rest;
-                    v.extend(selected);
-                    v
-                } else {
-                    let mut v = selected;
-                    v.extend(rest);
-                    v
-                };
-                let cmd =
-                    ReplaceKeyframeElementsCommand::new(sid, lid, self.current_frame, reordered);
-                let _ = self.history.execute(Box::new(cmd), &mut self.project);
+            StageContextAction::BringToFront => {
+                self.handle_shortcut(ShortcutAction::BringToFront);
+            }
+            StageContextAction::BringForward => {
+                self.handle_shortcut(ShortcutAction::BringForward);
+            }
+            StageContextAction::SendBackward => {
+                self.handle_shortcut(ShortcutAction::SendBackward);
+            }
+            StageContextAction::SendToBack => {
+                self.handle_shortcut(ShortcutAction::SendToBack);
             }
             StageContextAction::InstantiateSymbolAt {
                 symbol_id,
@@ -621,7 +1104,7 @@ impl CelariApp {
                     .symbols
                     .get(&symbol_id)
                     .map(|s| s.name.clone())
-                    .unwrap_or_else(|| "Símbolo".to_string());
+                    .unwrap_or_else(|| self.language.t("Symbol", "Símbolo").to_string());
                 let inst = SymbolInstance {
                     id: celari_model::ElementId::new(),
                     symbol_id,
@@ -645,7 +1128,10 @@ impl CelariApp {
                 if self.history.execute(Box::new(cmd), &mut self.project).is_ok() {
                     self.tools.select_only(inst_id);
                     self.tools.active_tool = ToolKind::Selection;
-                    self.status_message = Some(format!("Instancia de '{sym_name}' colocada"));
+                    self.status_message = Some(match self.language {
+                        Language::English => format!("Instance of '{sym_name}' placed"),
+                        Language::Spanish => format!("Instancia de '{sym_name}' colocada"),
+                    });
                 }
             }
         }
@@ -692,7 +1178,10 @@ impl CelariApp {
                 if self.history.execute(Box::new(cmd), &mut self.project).is_ok() {
                     self.tools.select_only(bmp_id);
                     self.tools.active_tool = ToolKind::Selection;
-                    self.status_message = Some(format!("Imagen '{name}' colocada en el escenario"));
+                    self.status_message = Some(match self.language {
+                        Language::English => format!("Image '{name}' placed on stage"),
+                        Language::Spanish => format!("Imagen '{name}' colocada en el escenario"),
+                    });
                 }
                 self.sync_recovery_snapshot();
             }
@@ -718,6 +1207,7 @@ impl CelariApp {
     /// Executes a Scene Manager / Edit Bar action (switch, add, duplicate, rename, reorder, delete).
     pub fn handle_scene_action(&mut self, action: ScenePanelAction) {
         self.pause_playback();
+        self.tools.cancel_polyline();
         self.tools.clear_selection();
 
         match action {
@@ -728,17 +1218,19 @@ impl CelariApp {
                     self.timeline_panel.active_layer_idx = 0;
                     self.sync_audio_tracks();
                     self.status_message = Some(format!(
-                        "Escena activa: {}",
+                        "{}: {}",
+                        self.language.t("Active scene", "Escena activa"),
                         self.project.scenes[idx].name
                     ));
                 }
             }
             ScenePanelAction::AddScene => {
                 let mut n = self.project.scenes.len() + 1;
-                let mut name = format!("Escena {n}");
+                let scene_word = self.language.t("Scene", "Escena");
+                let mut name = format!("{scene_word} {n}");
                 while self.project.scenes.iter().any(|s| s.name == name) {
                     n += 1;
-                    name = format!("Escena {n}");
+                    name = format!("{scene_word} {n}");
                 }
                 let insert_at = self.scene_idx + 1;
                 let cmd = AddSceneCommand::new(name.clone(), insert_at);
@@ -748,16 +1240,20 @@ impl CelariApp {
                     self.timeline_panel.active_layer_idx = 0;
                     self.sync_audio_tracks();
                     self.sync_recovery_snapshot();
-                    self.status_message = Some(format!("Escena '{name}' creada"));
+                    self.status_message = Some(match self.language {
+                        Language::English => format!("Scene '{name}' created"),
+                        Language::Spanish => format!("Escena '{name}' creada"),
+                    });
                 }
             }
             ScenePanelAction::DuplicateScene(src_idx) => {
                 if let Some(src) = self.project.scenes.get(src_idx) {
                     let base = src.name.clone();
-                    let mut copy_name = format!("{base} (copia)");
+                    let copy_word = self.language.t("copy", "copia");
+                    let mut copy_name = format!("{base} ({copy_word})");
                     let mut k = 2usize;
                     while self.project.scenes.iter().any(|s| s.name == copy_name) {
-                        copy_name = format!("{base} (copia {k})");
+                        copy_name = format!("{base} ({copy_word} {k})");
                         k += 1;
                     }
                     let cmd = DuplicateSceneCommand::new(src_idx, copy_name.clone());
@@ -767,13 +1263,20 @@ impl CelariApp {
                         self.timeline_panel.active_layer_idx = 0;
                         self.sync_audio_tracks();
                         self.sync_recovery_snapshot();
-                        self.status_message = Some(format!("Escena '{copy_name}' duplicada"));
+                        self.status_message = Some(match self.language {
+                            Language::English => format!("Scene '{copy_name}' duplicated"),
+                            Language::Spanish => format!("Escena '{copy_name}' duplicada"),
+                        });
                     }
                 }
             }
             ScenePanelAction::DeleteScene(idx) => {
                 if self.project.scenes.len() <= 1 {
-                    self.status_message = Some("No se puede eliminar la única escena".to_string());
+                    self.status_message = Some(
+                        self.language
+                            .t("Cannot delete the only scene", "No se puede eliminar la única escena")
+                            .to_string(),
+                    );
                     return;
                 }
                 let removed_name = self
@@ -791,14 +1294,20 @@ impl CelariApp {
                     self.clamp_active_scene_and_layer();
                     self.sync_audio_tracks();
                     self.sync_recovery_snapshot();
-                    self.status_message = Some(format!("Escena '{removed_name}' eliminada"));
+                    self.status_message = Some(match self.language {
+                        Language::English => format!("Scene '{removed_name}' deleted"),
+                        Language::Spanish => format!("Escena '{removed_name}' eliminada"),
+                    });
                 }
             }
             ScenePanelAction::RenameScene { index, new_name } => {
                 let cmd = RenameSceneCommand::new(index, new_name.clone());
                 if self.history.execute(Box::new(cmd), &mut self.project).is_ok() {
                     self.sync_recovery_snapshot();
-                    self.status_message = Some(format!("Escena renombrada a '{new_name}'"));
+                    self.status_message = Some(match self.language {
+                        Language::English => format!("Scene renamed to '{new_name}'"),
+                        Language::Spanish => format!("Escena renombrada a '{new_name}'"),
+                    });
                 }
             }
             ScenePanelAction::ReorderScene { from, to } => {
@@ -819,11 +1328,19 @@ impl CelariApp {
 
     pub fn open_external_library_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Biblioteca o Proyecto Celari", &["clrlib", "clr"])
+            .add_filter(
+                self.language
+                    .t("Celari Library or Project", "Biblioteca o Proyecto Celari"),
+                &["clrlib", "clr"],
+            )
             .pick_file()
         {
             if let Err(err) = self.open_external_library_from_path(&path) {
-                self.status_message = Some(format!("Error al abrir biblioteca externa: {err}"));
+                self.status_message = Some(format!(
+                    "{}: {err}",
+                    self.language
+                        .t("Failed to open external library", "Error al abrir biblioteca externa")
+                ));
             }
         }
     }
@@ -844,7 +1361,7 @@ impl CelariApp {
         } else {
             path.file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or("Biblioteca Maestra")
+                .unwrap_or_else(|| self.language.t("Master Library", "Biblioteca Maestra"))
                 .to_string()
         };
 
@@ -866,8 +1383,8 @@ impl CelariApp {
 
         let mut bitmaps = HashMap::new();
         for (&bmp_id, raw) in &master_assets.images {
-            if let Ok((w, h, rgba)) = decode_uncompressed_raster(raw) {
-                bitmaps.insert(bmp_id, image_data_from_rgba8(w, h, rgba));
+            if let Ok((_, _, img_data)) = decode_image_bytes(raw) {
+                bitmaps.insert(bmp_id, img_data);
             }
         }
 
@@ -889,28 +1406,42 @@ impl CelariApp {
 
         self.inspector_panel.active_tab = crate::inspector::InspectorTab::Biblioteca;
         self.inspector_panel.library_source = LibraryViewSource::External(lib_id);
-        self.status_message = Some(format!("Biblioteca externa '{name}' abierta"));
+        self.status_message = Some(match self.language {
+            Language::English => format!("External library '{name}' opened"),
+            Language::Spanish => format!("Biblioteca externa '{name}' abierta"),
+        });
         Ok(lib_id)
     }
 
     pub fn save_library_master_dialog(&mut self) {
         if let Some(mut path) = rfd::FileDialog::new()
-            .add_filter("Biblioteca Maestra Celari", &["clrlib"])
-            .set_file_name("biblioteca_maestra.clrlib")
+            .add_filter(
+                self.language
+                    .t("Celari Master Library", "Biblioteca Maestra Celari"),
+                &["clrlib"],
+            )
+            .set_file_name(self.language.t("master_library.clrlib", "biblioteca_maestra.clrlib"))
             .save_file()
         {
             if path.extension().is_none() {
                 path.set_extension("clrlib");
             }
             if let Err(err) = self.save_library_master_to_path(&path) {
-                self.status_message = Some(format!("Error al guardar biblioteca maestra: {err}"));
+                self.status_message = Some(format!(
+                    "{}: {err}",
+                    self.language
+                        .t("Failed to save master library", "Error al guardar biblioteca maestra")
+                ));
             }
         }
     }
 
     pub fn save_library_master_to_path(&mut self, path: &Path) -> Result<(), String> {
         save_library_master(path, &self.project, &self.assets).map_err(|e| e.to_string())?;
-        self.status_message = Some(format!("Biblioteca maestra guardada en {}", path.display()));
+        self.status_message = Some(match self.language {
+            Language::English => format!("Master library saved to {}", path.display()),
+            Language::Spanish => format!("Biblioteca maestra guardada en {}", path.display()),
+        });
         Ok(())
     }
 
@@ -926,7 +1457,11 @@ impl CelariApp {
             .external_libraries
             .iter()
             .find(|l| l.id == lib_id)
-            .ok_or_else(|| "Biblioteca externa no encontrada".to_string())?;
+            .ok_or_else(|| {
+                self.language
+                    .t("External library not found", "Biblioteca externa no encontrada")
+                    .to_string()
+            })?;
         let lib_ref = ExternalLibraryRef {
             id: ext.id,
             name: ext.name.clone(),
@@ -954,23 +1489,29 @@ impl CelariApp {
         for bmp_id in &report.imported_bitmap_ids {
             if let Some(raw) = master_images.get(bmp_id) {
                 self.assets.images.insert(*bmp_id, raw.clone());
-                if let Ok((w, h, rgba)) = decode_uncompressed_raster(raw) {
-                    self.bitmaps
-                        .insert(*bmp_id, image_data_from_rgba8(w, h, rgba));
+                if let Ok((_, _, img_data)) = decode_image_bytes(raw) {
+                    self.bitmaps.insert(*bmp_id, img_data);
                 }
             }
         }
 
         let local_sym_id = report
             .resolved_root_symbol_id
-            .ok_or_else(|| "No se pudo resolver el símbolo importado".to_string())?;
+            .ok_or_else(|| {
+                self.language
+                    .t(
+                        "Could not resolve imported symbol",
+                        "No se pudo resolver el símbolo importado",
+                    )
+                    .to_string()
+            })?;
         let sym_name = self
             .project
             .library
             .symbols
             .get(&local_sym_id)
             .map(|s| s.name.clone())
-            .unwrap_or_else(|| "Símbolo".to_string());
+            .unwrap_or_else(|| self.language.t("Symbol", "Símbolo").to_string());
 
         if instantiate && let Some((sid, lid)) = self.active_scene_layer_ids() {
             let inst = SymbolInstance {
@@ -1004,10 +1545,16 @@ impl CelariApp {
         }
 
         self.sync_recovery_snapshot();
-        self.status_message = Some(format!(
-            "Símbolo '{sym_name}' importado ({} símbolos, {} colores)",
-            report.symbols_imported_or_updated, report.swatches_imported_or_updated
-        ));
+        self.status_message = Some(match self.language {
+            Language::English => format!(
+                "Symbol '{sym_name}' imported ({} symbols, {} swatches)",
+                report.symbols_imported_or_updated, report.swatches_imported_or_updated
+            ),
+            Language::Spanish => format!(
+                "Símbolo '{sym_name}' importado ({} símbolos, {} colores)",
+                report.symbols_imported_or_updated, report.swatches_imported_or_updated
+            ),
+        });
         Ok(local_sym_id)
     }
 
@@ -1021,7 +1568,11 @@ impl CelariApp {
             .external_libraries
             .iter()
             .find(|l| l.id == lib_id)
-            .ok_or_else(|| "Biblioteca externa no encontrada".to_string())?;
+            .ok_or_else(|| {
+                self.language
+                    .t("External library not found", "Biblioteca externa no encontrada")
+                    .to_string()
+            })?;
         let lib_ref = ExternalLibraryRef {
             id: ext.id,
             name: ext.name.clone(),
@@ -1067,11 +1618,18 @@ impl CelariApp {
             };
             let resolved = resolve_library_path(self.project_path.as_deref(), &lib_ref.path);
             let (master_project, master_assets) = load_project(&resolved).map_err(|e| {
-                format!(
-                    "No se pudo leer la biblioteca maestra '{}' ({}): {e}",
-                    lib_ref.name,
-                    resolved.display()
-                )
+                match self.language {
+                    Language::English => format!(
+                        "Could not read master library '{}' ({}): {e}",
+                        lib_ref.name,
+                        resolved.display()
+                    ),
+                    Language::Spanish => format!(
+                        "No se pudo leer la biblioteca maestra '{}' ({}): {e}",
+                        lib_ref.name,
+                        resolved.display()
+                    ),
+                }
             })?;
 
             let mut cmd = SyncExternalLibraryCommand::new(
@@ -1089,9 +1647,8 @@ impl CelariApp {
             for bmp_id in &report.imported_bitmap_ids {
                 if let Some(raw) = master_assets.images.get(bmp_id) {
                     self.assets.images.insert(*bmp_id, raw.clone());
-                    if let Ok((w, h, rgba)) = decode_uncompressed_raster(raw) {
-                        self.bitmaps
-                            .insert(*bmp_id, image_data_from_rgba8(w, h, rgba));
+                    if let Ok((_, _, img_data)) = decode_image_bytes(raw) {
+                        self.bitmaps.insert(*bmp_id, img_data);
                     }
                 }
             }
@@ -1125,12 +1682,16 @@ impl CelariApp {
             .is_ok()
         {
             self.sync_recovery_snapshot();
-            self.status_message = Some(format!("Símbolo '{name}' desvinculado (ahora es local)"));
+            self.status_message = Some(match self.language {
+                Language::English => format!("Symbol '{name}' unlinked (now local)"),
+                Language::Spanish => format!("Símbolo '{name}' desvinculado (ahora es local)"),
+            });
         }
     }
 
     pub fn new_project(&mut self) {
         self.pause_playback();
+        self.has_active_project = true;
         self.project = Project::new_default();
         self.assets = AssetStore::new();
         self.history.clear();
@@ -1142,24 +1703,157 @@ impl CelariApp {
         self.audio_sources.clear();
         self.waveforms.clear();
         self.bitmaps.clear();
+        self.stage
+            .coords
+            .set_stage_size(self.project.settings.width, self.project.settings.height);
         self.stage.has_fitted_initially = false;
+        self.welcome_state.error = None;
         self.sync_audio_tracks();
         self.sync_recovery_snapshot();
-        self.status_message = Some("Nuevo proyecto creado".to_string());
+        self.status_message = Some(
+            self.language
+                .t("New project created", "Nuevo proyecto creado")
+                .to_string(),
+        );
+    }
+
+    /// Creates and activates a new project using the settings chosen in the New Project dialog.
+    pub fn create_project_with_settings(
+        &mut self,
+        settings: StageSettings,
+        metadata: ProjectMetadata,
+        clip_to_stage: bool,
+    ) {
+        self.pause_playback();
+        let mut project = Project::new_default();
+        project.settings = settings;
+        project.metadata = metadata;
+        self.has_active_project = true;
+        self.project = project;
+        self.assets = AssetStore::new();
+        self.history.clear();
+        self.project_path = None;
+        self.scene_idx = 0;
+        self.current_frame = 0;
+        self.timeline_panel.active_layer_idx = 0;
+        self.tools.clear_selection();
+        self.audio_sources.clear();
+        self.waveforms.clear();
+        self.bitmaps.clear();
+        self.stage.clip_to_stage = clip_to_stage;
+        self.stage
+            .coords
+            .set_stage_size(self.project.settings.width, self.project.settings.height);
+        self.stage.has_fitted_initially = false;
+        self.welcome_state.error = None;
+        self.sync_audio_tracks();
+        self.sync_recovery_snapshot();
+        self.status_message = Some(
+            self.language
+                .t("New project created", "Nuevo proyecto creado")
+                .to_string(),
+        );
+    }
+
+    /// Loads the built-in 24-frame bouncing-ball demo project into the editor.
+    pub fn open_demo_project(&mut self) {
+        self.pause_playback();
+        let project = build_demo_project(self.language);
+        self.has_active_project = true;
+        self.project = project;
+        self.assets = AssetStore::new();
+        self.history.clear();
+        self.project_path = None;
+        self.scene_idx = 0;
+        self.current_frame = 0;
+        self.timeline_panel.active_layer_idx = 0;
+        self.tools.clear_selection();
+        self.audio_sources.clear();
+        self.waveforms.clear();
+        self.bitmaps.clear();
+        self.stage
+            .coords
+            .set_stage_size(self.project.settings.width, self.project.settings.height);
+        self.stage.has_fitted_initially = false;
+        self.welcome_state.error = None;
+        self.sync_audio_tracks();
+        self.sync_recovery_snapshot();
+        self.status_message = Some(
+            self.language
+                .t("Demo project opened", "Proyecto demo abierto")
+                .to_string(),
+        );
+    }
+
+    /// Closes the current project and returns to the Welcome / Recent Projects screen.
+    pub fn close_project_to_welcome(&mut self) {
+        self.pause_playback();
+        self.has_active_project = false;
+        self.project_path = None;
+        self.history.clear();
+        self.scene_idx = 0;
+        self.current_frame = 0;
+        self.timeline_panel.active_layer_idx = 0;
+        self.tools.clear_selection();
+        self.scene_panel.open = false;
+        self.export_dialog.open = false;
+        self.active_library_drag = None;
+        self.pending_dropped_bitmap = None;
+        self.status_message = None;
+        self.sync_recovery_snapshot();
+    }
+
+    /// Requests a project navigation transition, prompting if there are unsaved changes.
+    pub fn request_project_transition(&mut self, transition: PendingProjectTransition) {
+        if self.has_active_project && self.history.is_dirty() {
+            self.pending_transition = Some(transition);
+        } else {
+            self.execute_project_transition(transition);
+        }
+    }
+
+    fn execute_project_transition(&mut self, transition: PendingProjectTransition) {
+        match transition {
+            PendingProjectTransition::GoWelcome => self.close_project_to_welcome(),
+            PendingProjectTransition::OpenNewProjectDialog => {
+                self.document_dialog.open_for_new_project(self.language);
+            }
+            PendingProjectTransition::OpenProjectDialog => self.open_project_dialog(),
+            PendingProjectTransition::OpenRecentPath(path) => {
+                if let Err(err) = self.load_from_path(&path) {
+                    let message = format!(
+                        "{}: {err}",
+                        self.language.t("Failed to open", "Error al abrir")
+                    );
+                    self.welcome_state.error = Some(WelcomeError {
+                        message: message.clone(),
+                        failed_path: Some(path),
+                    });
+                    self.status_message = Some(message);
+                }
+            }
+            PendingProjectTransition::OpenDemoProject => self.open_demo_project(),
+        }
     }
 
     pub fn save_to_path(&mut self, path: &Path) -> Result<(), String> {
         save_project(path, &self.project, &self.assets).map_err(|e| e.to_string())?;
         self.history.mark_saved();
         self.project_path = Some(path.to_path_buf());
+        self.recent_projects.record_project(path, &self.project);
         self.sync_recovery_snapshot();
-        self.status_message = Some(format!("Guardado en {}", path.display()));
+        self.status_message = Some(format!(
+            "{} {}",
+            self.language.t("Saved to", "Guardado en"),
+            path.display()
+        ));
         Ok(())
     }
 
     pub fn load_from_path(&mut self, path: &Path) -> Result<(), String> {
         self.pause_playback();
         let (project, assets) = load_project(path).map_err(|e| e.to_string())?;
+        self.has_active_project = true;
         self.project = project;
         self.assets = assets;
         self.history.clear();
@@ -1168,18 +1862,30 @@ impl CelariApp {
         self.current_frame = 0;
         self.timeline_panel.active_layer_idx = 0;
         self.tools.clear_selection();
+        self.stage
+            .coords
+            .set_stage_size(self.project.settings.width, self.project.settings.height);
         self.stage.has_fitted_initially = false;
+        self.welcome_state.error = None;
         self.rebuild_runtime_caches();
         self.sync_audio_tracks();
+        self.recent_projects.record_project(path, &self.project);
         self.sync_recovery_snapshot();
-        self.status_message = Some(format!("Abierto {}", path.display()));
+        self.status_message = Some(format!(
+            "{} {}",
+            self.language.t("Opened", "Abierto"),
+            path.display()
+        ));
         Ok(())
     }
 
     pub fn save_dialog_or_current(&mut self) {
         if let Some(path) = self.project_path.clone() {
             if let Err(err) = self.save_to_path(&path) {
-                self.status_message = Some(format!("Error al guardar: {err}"));
+                self.status_message = Some(format!(
+                    "{}: {err}",
+                    self.language.t("Failed to save", "Error al guardar")
+                ));
             }
         } else {
             self.save_as_dialog();
@@ -1188,9 +1894,9 @@ impl CelariApp {
 
     pub fn save_as_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Guardar proyecto Celari")
-            .add_filter("Proyecto Celari", &["clr"])
-            .set_file_name("proyecto.clr")
+            .set_title(self.language.t("Save Celari Project", "Guardar proyecto Celari"))
+            .add_filter(self.language.t("Celari Project", "Proyecto Celari"), &["clr"])
+            .set_file_name(self.language.t("project.clr", "proyecto.clr"))
             .save_file()
         {
             let target = if path.extension().is_none() {
@@ -1199,19 +1905,32 @@ impl CelariApp {
                 path
             };
             if let Err(err) = self.save_to_path(&target) {
-                self.status_message = Some(format!("Error al guardar: {err}"));
+                self.status_message = Some(format!(
+                    "{}: {err}",
+                    self.language.t("Failed to save", "Error al guardar")
+                ));
             }
         }
     }
 
     pub fn open_project_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Abrir proyecto Celari")
-            .add_filter("Proyecto Celari", &["clr"])
+            .set_title(self.language.t("Open Celari Project", "Abrir proyecto Celari"))
+            .add_filter(self.language.t("Celari Project", "Proyecto Celari"), &["clr"])
             .pick_file()
             && let Err(err) = self.load_from_path(&path)
         {
-            self.status_message = Some(format!("Error al abrir: {err}"));
+            let message = format!(
+                "{}: {err}",
+                self.language.t("Failed to open", "Error al abrir")
+            );
+            if !self.has_active_project {
+                self.welcome_state.error = Some(WelcomeError {
+                    message: message.clone(),
+                    failed_path: None,
+                });
+            }
+            self.status_message = Some(message);
         }
     }
 
@@ -1296,7 +2015,7 @@ impl CelariApp {
 
     pub fn import_audio_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Importar pista de audio")
+            .set_title(self.language.t("Import audio track", "Importar pista de audio"))
             .add_filter("Audio", &["wav", "mp3", "ogg", "flac"])
             .pick_file()
         {
@@ -1310,53 +2029,277 @@ impl CelariApp {
             match std::fs::read(&path) {
                 Ok(bytes) => match self.import_audio_bytes(name.clone(), ext.as_deref(), bytes) {
                     Ok(_) => {
-                        self.status_message = Some(format!("Audio importado: {name}"));
+                        self.status_message = Some(format!(
+                            "{}: {name}",
+                            self.language.t("Audio imported", "Audio importado")
+                        ));
                     }
                     Err(err) => {
-                        self.status_message = Some(format!("Error decodificando audio: {err}"));
+                        self.status_message = Some(format!(
+                            "{}: {err}",
+                            self.language.t("Failed to decode audio", "Error decodificando audio")
+                        ));
                     }
                 },
                 Err(err) => {
-                    self.status_message = Some(format!("Error leyendo archivo: {err}"));
+                    self.status_message = Some(format!(
+                        "{}: {err}",
+                        self.language.t("Failed to read file", "Error leyendo archivo")
+                    ));
                 }
             }
         }
     }
 
+    /// Decodes raw image bytes (PNG, JPEG, WebP, BMP, GIF, TIFF, PPM, etc.), embeds them in
+    /// the project library and `AssetStore`, and caches the decoded `ImageData`.
+    pub fn import_bitmap_bytes(
+        &mut self,
+        name: String,
+        ext: Option<&str>,
+        bytes: Vec<u8>,
+    ) -> Result<BitmapAssetId, String> {
+        let (w, h, img_data) = decode_image_bytes(&bytes)?;
+        let fmt = ext
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| "png".to_string());
+        let id = BitmapAssetId::new();
+        let meta = BitmapAssetMeta {
+            id,
+            name,
+            archive_path: format!("assets/images/{id}.{fmt}"),
+            format: fmt,
+            width: w,
+            height: h,
+            folder_id: None,
+        };
+        self.project.library.bitmap_assets.insert(id, meta);
+        self.assets.images.insert(id, bytes);
+        self.bitmaps.insert(id, img_data);
+        self.sync_recovery_snapshot();
+        Ok(id)
+    }
+
+    /// Places an imported library bitmap onto its own dedicated layer as either a scene
+    /// Background (`LayerKind::Normal`, Z-index 0, exported) or a drawing Guide
+    /// (`LayerKind::Guide`, semi-transparent, placed below the active drawing layer, excluded
+    /// from exports and onion skin).
+    pub fn place_bitmap_as_role(
+        &mut self,
+        asset_id: BitmapAssetId,
+        role: ImagePlacementRole,
+        fit: ImageFitMode,
+    ) -> Result<celari_model::LayerId, String> {
+        let meta = self
+            .project
+            .library
+            .bitmap_assets
+            .get(&asset_id)
+            .cloned()
+            .ok_or_else(|| {
+                self.language
+                    .t("Bitmap asset not found", "Imagen no encontrada en la biblioteca")
+                    .to_string()
+            })?;
+        let scene = self
+            .project
+            .scenes
+            .get(self.scene_idx)
+            .ok_or_else(|| self.language.t("No active scene", "Sin escena activa").to_string())?;
+        let scene_id = scene.id;
+        let total_frames = scene.timeline.total_frames().max(1);
+        let layer_count = scene.timeline.layers.len();
+
+        let transform = compute_image_stage_transform(
+            meta.width,
+            meta.height,
+            self.project.settings.width,
+            self.project.settings.height,
+            fit,
+        );
+
+        let stem = Path::new(&meta.name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&meta.name);
+
+        let (layer_name, layer_kind, opacity, insert_idx) = match role {
+            ImagePlacementRole::Background => (
+                format!("{}: {stem}", self.language.t("Background", "Fondo")),
+                LayerKind::Normal,
+                1.0,
+                0,
+            ),
+            ImagePlacementRole::Guide => (
+                format!("{}: {stem}", self.language.t("Guide", "Guía")),
+                LayerKind::Guide,
+                0.40,
+                self.timeline_panel.active_layer_idx.min(layer_count),
+            ),
+        };
+
+        let mut layer = Layer::new_empty(layer_name, layer_kind);
+        layer.opacity = opacity;
+        layer.locked = true;
+        layer.visible = true;
+        layer.keyframes.insert(
+            0,
+            Keyframe {
+                duration: total_frames,
+                content: KeyframeContent::Vector(vec![DisplayElement::BitmapInstance(
+                    BitmapInstance {
+                        id: celari_model::ElementId::new(),
+                        asset_id,
+                        transform,
+                        color_effect: ColorEffect::default(),
+                        blend_mode: BlendMode::Normal,
+                    },
+                )]),
+                tween: None,
+                label: None,
+            },
+        );
+        let new_layer_id = layer.id;
+
+        let cmd = AddLayerCommand::new(scene_id, layer, Some(insert_idx));
+        self.history
+            .execute(Box::new(cmd), &mut self.project)
+            .map_err(|e| e.to_string())?;
+
+        // Keep focus on the user's drawable layer so they can draw vectors immediately.
+        if insert_idx <= self.timeline_panel.active_layer_idx {
+            self.timeline_panel.active_layer_idx = self
+                .timeline_panel
+                .active_layer_idx
+                .saturating_add(1)
+                .min(self.project.scenes[self.scene_idx].timeline.layers.len().saturating_sub(1));
+        }
+
+        let layers = &self.project.scenes[self.scene_idx].timeline.layers;
+        let current_ok = layers
+            .get(self.timeline_panel.active_layer_idx)
+            .is_some_and(|l| !l.locked && l.kind == LayerKind::Normal);
+        if !current_ok
+            && let Some(idx) = layers
+                .iter()
+                .rposition(|l| !l.locked && l.kind == LayerKind::Normal)
+        {
+            self.timeline_panel.active_layer_idx = idx;
+        }
+
+        self.tools.clear_selection();
+        self.sync_recovery_snapshot();
+
+        self.status_message = Some(match (role, self.language) {
+            (ImagePlacementRole::Background, Language::English) => {
+                format!("Background image '{stem}' added (locked at bottom layer)")
+            }
+            (ImagePlacementRole::Background, Language::Spanish) => {
+                format!("Imagen de fondo '{stem}' añadida (bloqueada en capa inferior)")
+            }
+            (ImagePlacementRole::Guide, Language::English) => {
+                format!("Guide image '{stem}' added at 40% opacity (excluded from exports)")
+            }
+            (ImagePlacementRole::Guide, Language::Spanish) => {
+                format!("Imagen guía '{stem}' añadida al 40% de opacidad (no se exporta)")
+            }
+        });
+
+        Ok(new_layer_id)
+    }
+
     pub fn import_bitmap_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Importar imagen (BMP/PPM RGBA)")
-            .add_filter("Imágenes sin comprimir", &["bmp", "ppm"])
+            .set_title(self.language.t("Import image", "Importar imagen"))
+            .add_filter(
+                self.language.t("Images", "Imágenes"),
+                SUPPORTED_IMAGE_EXTENSIONS,
+            )
             .pick_file()
         {
             let name = path
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "bitmap".to_string());
+            let ext = path.extension().and_then(|s| s.to_str()).map(str::to_string);
             match std::fs::read(&path) {
-                Ok(bytes) => match decode_uncompressed_raster(&bytes) {
-                    Ok((w, h, rgba)) => {
-                        let id = BitmapAssetId::new();
-                        let meta = BitmapAssetMeta {
-                            id,
-                            name: name.clone(),
-                            archive_path: format!("assets/images/{id}.rgba"),
-                            format: "rgba8".to_string(),
-                            width: w,
-                            height: h,
-                            folder_id: None,
-                        };
-                        self.project.library.bitmap_assets.insert(id, meta);
-                        self.assets.images.insert(id, bytes);
-                        self.bitmaps.insert(id, image_data_from_rgba8(w, h, rgba));
-                        self.status_message = Some(format!("Imagen importada: {name} ({w}x{h})"));
+                Ok(bytes) => match self.import_bitmap_bytes(name.clone(), ext.as_deref(), bytes) {
+                    Ok(id) => {
+                        if let Some(meta) = self.project.library.bitmap_assets.get(&id) {
+                            self.status_message = Some(format!(
+                                "{}: {name} ({}x{})",
+                                self.language.t("Image imported", "Imagen importada"),
+                                meta.width,
+                                meta.height
+                            ));
+                        }
                     }
                     Err(err) => {
-                        self.status_message = Some(format!("Formato de imagen no soportado: {err}"));
+                        self.status_message = Some(format!(
+                            "{}: {err}",
+                            self.language
+                                .t("Unsupported image format", "Formato de imagen no soportado")
+                        ));
                     }
                 },
                 Err(err) => {
-                    self.status_message = Some(format!("Error leyendo imagen: {err}"));
+                    self.status_message = Some(format!(
+                        "{}: {err}",
+                        self.language.t("Failed to read image", "Error leyendo imagen")
+                    ));
+                }
+            }
+        }
+    }
+
+    pub fn import_bitmap_as_role_dialog(&mut self, role: ImagePlacementRole) {
+        let title = match role {
+            ImagePlacementRole::Background => self
+                .language
+                .t("Import background image", "Importar imagen de fondo"),
+            ImagePlacementRole::Guide => self
+                .language
+                .t("Import guide image", "Importar imagen guía"),
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter(
+                self.language.t("Images", "Imágenes"),
+                SUPPORTED_IMAGE_EXTENSIONS,
+            )
+            .pick_file()
+        {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "image".to_string());
+            let ext = path.extension().and_then(|s| s.to_str()).map(str::to_string);
+            match std::fs::read(&path) {
+                Ok(bytes) => match self.import_bitmap_bytes(name, ext.as_deref(), bytes) {
+                    Ok(id) => {
+                        let fit = match role {
+                            ImagePlacementRole::Background => ImageFitMode::Cover,
+                            ImagePlacementRole::Guide => ImageFitMode::Contain,
+                        };
+                        if let Err(err) = self.place_bitmap_as_role(id, role, fit) {
+                            self.status_message = Some(err);
+                        }
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!(
+                            "{}: {err}",
+                            self.language
+                                .t("Unsupported image format", "Formato de imagen no soportado")
+                        ));
+                    }
+                },
+                Err(err) => {
+                    self.status_message = Some(format!(
+                        "{}: {err}",
+                        self.language.t("Failed to read image", "Error leyendo imagen")
+                    ));
                 }
             }
         }
@@ -1385,9 +2328,9 @@ impl CelariApp {
 
         for (id, _meta) in &self.project.library.bitmap_assets {
             if let Some(raw) = self.assets.images.get(id)
-                && let Ok((w, h, rgba)) = decode_uncompressed_raster(raw)
+                && let Ok((_, _, img_data)) = decode_image_bytes(raw)
             {
-                self.bitmaps.insert(*id, image_data_from_rgba8(w, h, rgba));
+                self.bitmaps.insert(*id, img_data);
             }
         }
     }
@@ -1420,7 +2363,11 @@ impl CelariApp {
         if let Some(slot) = &self.recovery_slot
             && let Ok(mut guard) = slot.try_lock()
         {
-            *guard = Some((self.project.clone(), self.assets.clone()));
+            if self.has_active_project {
+                *guard = Some((self.project.clone(), self.assets.clone()));
+            } else {
+                *guard = None;
+            }
         }
     }
 
@@ -1479,6 +2426,7 @@ impl CelariApp {
 
     fn show_top_bar(&mut self, ui: &mut Ui, tokens: &ThemeTokens) {
         let ctx = ui.ctx().clone();
+        let lang = self.language;
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
         egui::Panel::top("celari_top_bar")
@@ -1493,67 +2441,88 @@ impl CelariApp {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
 
-                    // 1. Celari brand mark
+                    // 1. Celari brand mark (clicks back to Welcome screen when a project is open)
                     let (brand_rect, brand_resp) =
                         ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                    if self.has_active_project && brand_resp.hovered() {
+                        ui.painter().rect_filled(
+                            brand_rect,
+                            CornerRadius::same(5),
+                            tokens.bg_hover,
+                        );
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
                     paint_celari_brand_mark(
                         &ui.painter_at(brand_rect),
                         brand_rect.center(),
                         18.0,
                         tokens,
                     );
-                    if brand_resp.on_hover_text("Celari Studio").clicked() {
-                        self.settings_open = !self.settings_open;
+                    if self.has_active_project {
+                        if brand_resp
+                            .on_hover_text(lang.t(
+                                "Welcome / Recent Projects",
+                                "Inicio / Proyectos recientes",
+                            ))
+                            .clicked()
+                        {
+                            self.request_project_transition(PendingProjectTransition::GoWelcome);
+                        }
+                    } else {
+                        brand_resp.on_hover_text("Celari Studio");
                     }
 
                     ui.add_space(4.0);
 
-                    // 2. Classic menu bar items (Archivo, Editar, Ver, Configuración)
+                    // 2. Classic menu bar items (File, Edit, View, Settings)
                     self.show_menu_bar_items(ui, &ctx, tokens);
 
-                    ui.add_space(4.0);
-                    paint_subtle_divider(ui, tokens);
-                    ui.add_space(4.0);
+                    if self.has_active_project {
+                        ui.add_space(4.0);
+                        paint_subtle_divider(ui, tokens);
+                        ui.add_space(4.0);
 
-                    // 3. Sleek Undo / Redo icon buttons (Antigravity-style)
-                    let undo_clicked = titlebar_icon_button(
-                        ui,
-                        tokens,
-                        vec2(26.0, 26.0),
-                        self.history.can_undo(),
-                        false,
-                        "Deshacer (Ctrl+Z)",
-                        |painter, center, color| paint_undo_icon(painter, center, color),
-                    );
-                    if undo_clicked {
-                        self.handle_shortcut(ShortcutAction::Undo);
-                    }
+                        // 3. Sleek Undo / Redo icon buttons (Antigravity-style)
+                        let undo_clicked = titlebar_icon_button(
+                            ui,
+                            tokens,
+                            vec2(26.0, 26.0),
+                            self.history.can_undo(),
+                            false,
+                            lang.t("Undo (Ctrl+Z)", "Deshacer (Ctrl+Z)"),
+                            |painter, center, color| paint_undo_icon(painter, center, color),
+                        );
+                        if undo_clicked {
+                            self.handle_shortcut(ShortcutAction::Undo);
+                        }
 
-                    let redo_clicked = titlebar_icon_button(
-                        ui,
-                        tokens,
-                        vec2(26.0, 26.0),
-                        self.history.can_redo(),
-                        false,
-                        "Rehacer (Ctrl+Y)",
-                        |painter, center, color| paint_redo_icon(painter, center, color),
-                    );
-                    if redo_clicked {
-                        self.handle_shortcut(ShortcutAction::Redo);
-                    }
+                        let redo_clicked = titlebar_icon_button(
+                            ui,
+                            tokens,
+                            vec2(26.0, 26.0),
+                            self.history.can_redo(),
+                            false,
+                            lang.t("Redo (Ctrl+Y)", "Rehacer (Ctrl+Y)"),
+                            |painter, center, color| paint_redo_icon(painter, center, color),
+                        );
+                        if redo_clicked {
+                            self.handle_shortcut(ShortcutAction::Redo);
+                        }
 
-                    ui.add_space(4.0);
-                    paint_subtle_divider(ui, tokens);
-                    ui.add_space(4.0);
+                        ui.add_space(4.0);
+                        paint_subtle_divider(ui, tokens);
+                        ui.add_space(4.0);
 
-                    // 3b. Compact Scene Edit Bar (Flash-style quick scene switcher)
-                    if let Some(scene_act) = self.scene_panel.show_compact_selector(
-                        ui,
-                        tokens,
-                        &self.project,
-                        self.scene_idx,
-                    ) {
-                        self.handle_scene_action(scene_act);
+                        // 3b. Compact Scene Edit Bar (Flash-style quick scene switcher)
+                        if let Some(scene_act) = self.scene_panel.show_compact_selector(
+                            ui,
+                            tokens,
+                            lang,
+                            &self.project,
+                            self.scene_idx,
+                        ) {
+                            self.handle_scene_action(scene_act);
+                        }
                     }
 
                     // 4. Right side controls + center draggable titlebar area
@@ -1565,7 +2534,7 @@ impl CelariApp {
                             ui,
                             tokens,
                             true,
-                            "Cerrar",
+                            lang.t("Close", "Cerrar"),
                             paint_window_close_icon,
                         ) {
                             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1576,9 +2545,9 @@ impl CelariApp {
                             tokens,
                             false,
                             if is_maximized {
-                                "Restaurar"
+                                lang.t("Restore", "Restaurar")
                             } else {
-                                "Maximizar"
+                                lang.t("Maximize", "Maximizar")
                             },
                             if is_maximized {
                                 paint_window_restore_icon
@@ -1593,7 +2562,7 @@ impl CelariApp {
                             ui,
                             tokens,
                             false,
-                            "Minimizar",
+                            lang.t("Minimize", "Minimizar"),
                             paint_window_minimize_icon,
                         ) {
                             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -1610,60 +2579,65 @@ impl CelariApp {
                             vec2(26.0, 26.0),
                             true,
                             self.settings_open,
-                            "Configuración",
+                            lang.t("Settings", "Configuración"),
                             |painter, center, color| paint_settings_icon(painter, center, color),
                         ) {
                             self.settings_open = !self.settings_open;
                         }
 
-                        // Panel visibility toggles (Right / Bottom / Left — Antigravity-style monochrome)
-                        let right_active = !self.focus_mode && self.is_right_panel_visible();
-                        if titlebar_panel_toggle_button(
-                            ui,
-                            tokens,
-                            right_active,
-                            "Mostrar/ocultar panel derecho (Propiedades y Biblioteca)",
-                            |painter, center, color| {
-                                paint_panel_right_icon(painter, center, color, right_active);
-                            },
-                        ) {
-                            if self.focus_mode {
-                                self.focus_mode = false;
-                                self.show_properties = true;
-                                self.show_library = true;
-                            } else {
-                                self.toggle_right_panel();
+                        // Panel visibility toggles (only shown when a project is open)
+                        if self.has_active_project {
+                            let right_active = !self.focus_mode && self.is_right_panel_visible();
+                            if titlebar_panel_toggle_button(
+                                ui,
+                                tokens,
+                                right_active,
+                                lang.t(
+                                    "Show/hide right panel (Properties & Library)",
+                                    "Mostrar/ocultar panel derecho (Propiedades y Biblioteca)",
+                                ),
+                                |painter, center, color| {
+                                    paint_panel_right_icon(painter, center, color, right_active);
+                                },
+                            ) {
+                                if self.focus_mode {
+                                    self.focus_mode = false;
+                                    self.show_properties = true;
+                                    self.show_library = true;
+                                } else {
+                                    self.toggle_right_panel();
+                                }
                             }
-                        }
 
-                        let bottom_active = self.show_timeline;
-                        if titlebar_panel_toggle_button(
-                            ui,
-                            tokens,
-                            bottom_active,
-                            "Mostrar/ocultar Línea de tiempo",
-                            |painter, center, color| {
-                                paint_panel_bottom_icon(painter, center, color, bottom_active);
-                            },
-                        ) {
-                            self.set_timeline_visible(!self.show_timeline);
-                        }
+                            let bottom_active = self.show_timeline;
+                            if titlebar_panel_toggle_button(
+                                ui,
+                                tokens,
+                                bottom_active,
+                                lang.t("Show/hide Timeline", "Mostrar/ocultar Línea de tiempo"),
+                                |painter, center, color| {
+                                    paint_panel_bottom_icon(painter, center, color, bottom_active);
+                                },
+                            ) {
+                                self.set_timeline_visible(!self.show_timeline);
+                            }
 
-                        let left_active = !self.focus_mode && self.show_toolbar;
-                        if titlebar_panel_toggle_button(
-                            ui,
-                            tokens,
-                            left_active,
-                            "Mostrar/ocultar barra de herramientas",
-                            |painter, center, color| {
-                                paint_panel_left_icon(painter, center, color, left_active);
-                            },
-                        ) {
-                            if self.focus_mode {
-                                self.focus_mode = false;
-                                self.show_toolbar = true;
-                            } else {
-                                self.show_toolbar = !self.show_toolbar;
+                            let left_active = !self.focus_mode && self.show_toolbar;
+                            if titlebar_panel_toggle_button(
+                                ui,
+                                tokens,
+                                left_active,
+                                lang.t("Show/hide toolbar", "Mostrar/ocultar barra de herramientas"),
+                                |painter, center, color| {
+                                    paint_panel_left_icon(painter, center, color, left_active);
+                                },
+                            ) {
+                                if self.focus_mode {
+                                    self.focus_mode = false;
+                                    self.show_toolbar = true;
+                                } else {
+                                    self.show_toolbar = !self.show_toolbar;
+                                }
                             }
                         }
 
@@ -1679,19 +2653,25 @@ impl CelariApp {
                         }
 
                         if drag_width >= 90.0 {
-                            let scene_name = self
-                                .project
-                                .scenes
-                                .get(self.scene_idx)
-                                .map(|s| s.name.as_str())
-                                .unwrap_or("Escena");
-                            let title_text = if let Some(msg) = &self.status_message {
-                                format!(
-                                    "{} · {scene_name}  —  {msg}",
-                                    self.project.metadata.title
-                                )
+                            let title_text = if self.has_active_project {
+                                let scene_name = self
+                                    .project
+                                    .scenes
+                                    .get(self.scene_idx)
+                                    .map(|s| s.name.as_str())
+                                    .unwrap_or_else(|| lang.t("Scene", "Escena"));
+                                if let Some(msg) = &self.status_message {
+                                    format!(
+                                        "{} · {scene_name}  —  {msg}",
+                                        self.project.metadata.title
+                                    )
+                                } else {
+                                    format!("{} · {scene_name}", self.project.metadata.title)
+                                }
+                            } else if let Some(msg) = &self.status_message {
+                                format!("Celari Studio  —  {msg}")
                             } else {
-                                format!("{} · {scene_name}", self.project.metadata.title)
+                                "Celari Studio".to_string()
                             };
                             let painter = ui.painter_at(drag_rect);
                             let font = egui::FontId::proportional(12.0);
@@ -1704,7 +2684,7 @@ impl CelariApp {
                                 drag_rect.center().x - galley.size().x * 0.5,
                                 drag_rect.center().y - galley.size().y * 0.5,
                             );
-                            if self.history.is_dirty() {
+                            if self.has_active_project && self.history.is_dirty() {
                                 painter.circle_filled(
                                     pos2(text_pos.x - 8.0, drag_rect.center().y),
                                     3.0,
@@ -1719,83 +2699,138 @@ impl CelariApp {
     }
 
     fn show_menu_bar_items(&mut self, ui: &mut Ui, ctx: &egui::Context, tokens: &ThemeTokens) {
+        let lang = self.language;
         ui.spacing_mut().button_padding = vec2(7.0, 3.0);
 
-        // --- ARCHIVO ---
+        // --- FILE / ARCHIVO ---
+            let active = self.has_active_project;
             ui.menu_button(
-                RichText::new("Archivo")
+                RichText::new(lang.t("File", "Archivo"))
                     .size(12.5)
                     .color(tokens.text_primary),
                 |ui| {
-                    ui.set_min_width(210.0);
-                    if menu_row_button(ui, "Nuevo proyecto", "Ctrl+N") {
-                        self.new_project();
-                        ui.close();
-                    }
-                    if menu_row_button(ui, "Abrir proyecto...", "Ctrl+O") {
-                        self.open_project_dialog();
-                        ui.close();
-                    }
-                    if menu_row_button(ui, "Guardar", "Ctrl+S") {
-                        self.save_dialog_or_current();
-                        ui.close();
-                    }
-                    if menu_row_button(ui, "Guardar como...", "") {
-                        self.save_as_dialog();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if menu_row_button(ui, "Propiedades del documento...", "Ctrl+J") {
-                        self.document_dialog
-                            .open_for_project(&self.project, self.stage.clip_to_stage);
-                        ui.close();
-                    }
-                    ui.separator();
-                    if menu_row_button(ui, "Abrir biblioteca externa...", "") {
-                        self.open_external_library_dialog();
-                        ui.close();
-                    }
-                    if menu_row_button(ui, "Guardar biblioteca como maestra...", "") {
-                        self.save_library_master_dialog();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if menu_row_button(ui, "Importar audio...", "") {
-                        self.import_audio_dialog();
-                        ui.close();
-                    }
-                    if menu_row_button(ui, "Importar imagen...", "") {
-                        self.import_bitmap_dialog();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if menu_row_button(ui, "Exportar...", "") {
-                        self.export_dialog.open_for_project_at_frame(
-                            &self.project,
-                            self.scene_idx,
-                            self.current_frame,
+                    ui.set_min_width(220.0);
+                    if menu_row_button(ui, lang.t("New Project...", "Nuevo proyecto..."), "Ctrl+N") {
+                        self.request_project_transition(
+                            PendingProjectTransition::OpenNewProjectDialog,
                         );
                         ui.close();
                     }
+                    if menu_row_button(ui, lang.t("Open Project...", "Abrir proyecto..."), "Ctrl+O") {
+                        self.request_project_transition(
+                            PendingProjectTransition::OpenProjectDialog,
+                        );
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            active,
+                            egui::Button::new(lang.t(
+                                "Welcome / Recent Projects",
+                                "Inicio / Proyectos recientes",
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.request_project_transition(PendingProjectTransition::GoWelcome);
+                        ui.close();
+                    }
                     ui.separator();
-                    if menu_row_button(ui, "Salir", "Alt+F4") {
+                    ui.add_enabled_ui(active, |ui| {
+                        if menu_row_button(ui, lang.t("Save", "Guardar"), "Ctrl+S") {
+                            self.save_dialog_or_current();
+                            ui.close();
+                        }
+                        if menu_row_button(ui, lang.t("Save As...", "Guardar como..."), "") {
+                            self.save_as_dialog();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if menu_row_button(
+                            ui,
+                            lang.t("Document Properties...", "Propiedades del documento..."),
+                            "Ctrl+J",
+                        ) {
+                            self.document_dialog
+                                .open_for_project(&self.project, self.stage.clip_to_stage);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if menu_row_button(
+                            ui,
+                            lang.t("Open External Library...", "Abrir biblioteca externa..."),
+                            "",
+                        ) {
+                            self.open_external_library_dialog();
+                            ui.close();
+                        }
+                        if menu_row_button(
+                            ui,
+                            lang.t("Save Library as Master...", "Guardar biblioteca como maestra..."),
+                            "",
+                        ) {
+                            self.save_library_master_dialog();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if menu_row_button(ui, lang.t("Import Audio...", "Importar audio..."), "") {
+                            self.import_audio_dialog();
+                            ui.close();
+                        }
+                        if menu_row_button(ui, lang.t("Import Image...", "Importar imagen..."), "") {
+                            self.import_bitmap_dialog();
+                            ui.close();
+                        }
+                        if menu_row_button(
+                            ui,
+                            lang.t("Import Background Image...", "Importar imagen de fondo..."),
+                            "",
+                        ) {
+                            self.import_bitmap_as_role_dialog(ImagePlacementRole::Background);
+                            ui.close();
+                        }
+                        if menu_row_button(
+                            ui,
+                            lang.t("Import Guide Image...", "Importar imagen guía..."),
+                            "",
+                        ) {
+                            self.import_bitmap_as_role_dialog(ImagePlacementRole::Guide);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if menu_row_button(ui, lang.t("Export...", "Exportar..."), "") {
+                            self.export_dialog.open_for_project_at_frame(
+                                &self.project,
+                                self.scene_idx,
+                                self.current_frame,
+                            );
+                            ui.close();
+                        }
+                    });
+                    ui.separator();
+                    if menu_row_button(ui, lang.t("Quit", "Salir"), "Alt+F4") {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                         ui.close();
                     }
                 },
             );
 
-            // --- EDITAR ---
+            // --- EDIT / EDITAR ---
             ui.menu_button(
-                RichText::new("Editar")
+                RichText::new(lang.t("Edit", "Editar"))
                     .size(12.5)
-                    .color(tokens.text_primary),
+                    .color(if active {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_muted
+                    }),
                 |ui| {
                     ui.set_min_width(220.0);
+                    ui.add_enabled_ui(active, |ui| {
                     if ui
                         .add_enabled(
                             self.history.can_undo(),
-                            egui::Button::new("Deshacer").shortcut_text("Ctrl+Z"),
+                            egui::Button::new(lang.t("Undo", "Deshacer")).shortcut_text("Ctrl+Z"),
                         )
                         .clicked()
                     {
@@ -1805,7 +2840,7 @@ impl CelariApp {
                     if ui
                         .add_enabled(
                             self.history.can_redo(),
-                            egui::Button::new("Rehacer").shortcut_text("Ctrl+Y"),
+                            egui::Button::new(lang.t("Redo", "Rehacer")).shortcut_text("Ctrl+Y"),
                         )
                         .clicked()
                     {
@@ -1817,7 +2852,8 @@ impl CelariApp {
                     if ui
                         .add_enabled(
                             has_sel,
-                            egui::Button::new("Eliminar selección").shortcut_text("Supr"),
+                            egui::Button::new(lang.t("Delete Selection", "Eliminar selección"))
+                                .shortcut_text(lang.t("Del", "Supr")),
                         )
                         .clicked()
                     {
@@ -1827,7 +2863,8 @@ impl CelariApp {
                     if ui
                         .add_enabled(
                             has_sel,
-                            egui::Button::new("Duplicar selección").shortcut_text("Ctrl+D"),
+                            egui::Button::new(lang.t("Duplicate Selection", "Duplicar selección"))
+                                .shortcut_text("Ctrl+D"),
                         )
                         .clicked()
                     {
@@ -1837,7 +2874,8 @@ impl CelariApp {
                     if ui
                         .add_enabled(
                             has_sel,
-                            egui::Button::new("Convertir en Símbolo...").shortcut_text("F8"),
+                            egui::Button::new(lang.t("Convert to Symbol...", "Convertir en Símbolo..."))
+                                .shortcut_text("F8"),
                         )
                         .clicked()
                     {
@@ -1847,45 +2885,139 @@ impl CelariApp {
                     if ui
                         .add_enabled(
                             has_sel,
-                            egui::Button::new("Romper símbolo").shortcut_text("Ctrl+B"),
+                            egui::Button::new(lang.t("Break Apart Symbol", "Romper símbolo"))
+                                .shortcut_text("Ctrl+B"),
                         )
                         .clicked()
                     {
                         self.handle_shortcut(ShortcutAction::BreakApartSymbol);
                         ui.close();
                     }
+                    let (can_join, can_fwd, can_bwd) = self
+                        .project
+                        .scenes
+                        .get(self.scene_idx)
+                        .and_then(|s| {
+                            s.timeline
+                                .layers
+                                .get(self.timeline_panel.active_layer_idx)
+                        })
+                        .filter(|l| !l.locked)
+                        .and_then(|l| l.keyframe_at(self.current_frame))
+                        .and_then(|(_, kf)| kf.content.as_vector())
+                        .map(|els| {
+                            let join = can_join_selection(
+                                els,
+                                &self.tools.selected_ids,
+                                DEFAULT_JOIN_TOLERANCE_WORLD,
+                            );
+                            let (fwd, bwd) =
+                                selection_arrange_bounds(els, &self.tools.selected_ids);
+                            (join, fwd, bwd)
+                        })
+                        .unwrap_or((false, false, false));
+                    if ui
+                        .add_enabled(
+                            can_join,
+                            egui::Button::new(lang.t("Join Paths", "Unir trazos"))
+                                .shortcut_text("Ctrl+Shift+J"),
+                        )
+                        .clicked()
+                    {
+                        self.handle_shortcut(ShortcutAction::JoinPaths);
+                        ui.close();
+                    }
+                    ui.add_enabled_ui(has_sel, |ui| {
+                        ui.menu_button(lang.t("Arrange", "Ordenar"), |ui| {
+                            ui.set_min_width(210.0);
+                            if ui
+                                .add_enabled(
+                                    can_fwd,
+                                    egui::Button::new(lang.t("Bring to Front", "Traer al frente"))
+                                        .shortcut_text("Ctrl+Shift+↑"),
+                                )
+                                .clicked()
+                            {
+                                self.handle_shortcut(ShortcutAction::BringToFront);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_fwd,
+                                    egui::Button::new(lang.t("Bring Forward", "Traer adelante"))
+                                        .shortcut_text("Ctrl+↑"),
+                                )
+                                .clicked()
+                            {
+                                self.handle_shortcut(ShortcutAction::BringForward);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_bwd,
+                                    egui::Button::new(lang.t("Send Backward", "Enviar atrás"))
+                                        .shortcut_text("Ctrl+↓"),
+                                )
+                                .clicked()
+                            {
+                                self.handle_shortcut(ShortcutAction::SendBackward);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_bwd,
+                                    egui::Button::new(lang.t("Send to Back", "Enviar al fondo"))
+                                        .shortcut_text("Ctrl+Shift+↓"),
+                                )
+                                .clicked()
+                            {
+                                self.handle_shortcut(ShortcutAction::SendToBack);
+                                ui.close();
+                            }
+                        });
+                    });
                     ui.separator();
-                    if menu_row_button(ui, "Insertar fotograma", "F5") {
+                    if menu_row_button(ui, lang.t("Insert Frame", "Insertar fotograma"), "F5") {
                         self.handle_shortcut(ShortcutAction::InsertFrame);
                         ui.close();
                     }
-                    if menu_row_button(ui, "Quitar fotograma", "Shift+F5") {
+                    if menu_row_button(ui, lang.t("Remove Frame", "Quitar fotograma"), "Shift+F5") {
                         self.handle_shortcut(ShortcutAction::RemoveFrame);
                         ui.close();
                     }
-                    if menu_row_button(ui, "Insertar fotograma clave", "F6") {
+                    if menu_row_button(ui, lang.t("Insert Keyframe", "Insertar fotograma clave"), "F6") {
                         self.handle_shortcut(ShortcutAction::InsertKeyframe);
                         ui.close();
                     }
-                    if menu_row_button(ui, "Insertar fotograma clave vacío", "F7") {
+                    if menu_row_button(
+                        ui,
+                        lang.t("Insert Blank Keyframe", "Insertar fotograma clave vacío"),
+                        "F7",
+                    ) {
                         self.handle_shortcut(ShortcutAction::InsertBlankKeyframe);
                         ui.close();
                     }
+                    });
                 },
             );
 
-            // --- VER ---
+            // --- VIEW / VER ---
             ui.menu_button(
-                RichText::new("Ver").size(12.5).color(tokens.text_primary),
+                RichText::new(lang.t("View", "Ver")).size(12.5).color(if active {
+                    tokens.text_primary
+                } else {
+                    tokens.text_muted
+                }),
                 |ui| {
                     ui.set_min_width(230.0);
+                    ui.add_enabled_ui(active, |ui| {
                     ui.label(
-                        RichText::new("Paneles y herramientas")
+                        RichText::new(lang.t("Panels & Tools", "Paneles y herramientas"))
                             .size(11.0)
                             .color(tokens.text_muted),
                     );
                     if ui
-                        .checkbox(&mut self.show_toolbar, "Barra de herramientas")
+                        .checkbox(&mut self.show_toolbar, lang.t("Toolbar", "Barra de herramientas"))
                         .clicked()
                     {
                         if self.show_toolbar {
@@ -1893,11 +3025,11 @@ impl CelariApp {
                         }
                     }
                     let mut timeline_vis = self.show_timeline;
-                    if ui.checkbox(&mut timeline_vis, "Línea de tiempo").clicked() {
+                    if ui.checkbox(&mut timeline_vis, lang.t("Timeline", "Línea de tiempo")).clicked() {
                         self.set_timeline_visible(timeline_vis);
                     }
                     if ui
-                        .checkbox(&mut self.show_properties, "Propiedades")
+                        .checkbox(&mut self.show_properties, lang.t("Properties", "Propiedades"))
                         .clicked()
                     {
                         if self.show_properties {
@@ -1905,30 +3037,37 @@ impl CelariApp {
                         }
                     }
                     if ui
-                        .checkbox(&mut self.show_library, "Biblioteca")
+                        .checkbox(&mut self.show_library, lang.t("Library", "Biblioteca"))
                         .clicked()
                     {
                         if self.show_library {
                             self.focus_mode = false;
                         }
                     }
-                    if ui.button("Restablecer diseño").clicked() {
+                    if ui.button(lang.t("Reset Layout", "Restablecer diseño")).clicked() {
                         self.reset_panel_layout();
                         ui.close();
                     }
 
                     ui.separator();
-                    ui.checkbox(&mut self.focus_mode, "Modo Enfoque (Tab)");
-                    ui.checkbox(&mut self.onion_skin.enabled, "Papel Cebolla (Alt+O)");
+                    ui.checkbox(&mut self.focus_mode, lang.t("Focus Mode (Tab)", "Modo Enfoque (Tab)"));
+                    ui.checkbox(&mut self.onion_skin.enabled, lang.t("Onion Skin (Alt+O)", "Papel Cebolla (Alt+O)"));
+                    ui.checkbox(
+                        &mut self.stage.show_guides,
+                        lang.t("Show Guide Layers", "Mostrar capas guía"),
+                    );
                     ui.checkbox(
                         &mut self.stage.clip_to_stage,
-                        "Recortar fuera del escenario",
+                        lang.t("Clip Outside Stage", "Recortar fuera del escenario"),
                     );
-                    ui.checkbox(&mut self.scene_panel.open, "Escenas (Shift+F2)");
-                    ui.menu_button("Ir a escena", |ui| {
+                    ui.checkbox(&mut self.scene_panel.open, lang.t("Scenes (Shift+F2)", "Escenas (Shift+F2)"));
+                    ui.menu_button(lang.t("Go to Scene", "Ir a escena"), |ui| {
                         let count = self.project.scenes.len();
                         if ui
-                            .add_enabled(self.scene_idx > 0, egui::Button::new("Escena anterior"))
+                            .add_enabled(
+                                self.scene_idx > 0,
+                                egui::Button::new(lang.t("Previous Scene", "Escena anterior")),
+                            )
                             .clicked()
                         {
                             self.handle_scene_action(ScenePanelAction::SelectScene(
@@ -1939,7 +3078,7 @@ impl CelariApp {
                         if ui
                             .add_enabled(
                                 self.scene_idx + 1 < count,
-                                egui::Button::new("Escena siguiente"),
+                                egui::Button::new(lang.t("Next Scene", "Escena siguiente")),
                             )
                             .clicked()
                         {
@@ -1963,34 +3102,35 @@ impl CelariApp {
                     });
 
                     ui.separator();
-                    if menu_row_button(ui, "Acercar", "+") {
+                    if menu_row_button(ui, lang.t("Zoom In", "Acercar"), "+") {
                         self.stage.coords.set_zoom(self.stage.coords.zoom * 1.25);
                         ui.close();
                     }
-                    if menu_row_button(ui, "Alejar", "-") {
+                    if menu_row_button(ui, lang.t("Zoom Out", "Alejar"), "-") {
                         self.stage.coords.set_zoom(self.stage.coords.zoom / 1.25);
                         ui.close();
                     }
-                    if menu_row_button(ui, "Zoom al 100%", "") {
+                    if menu_row_button(ui, lang.t("Zoom to 100%", "Zoom al 100%"), "") {
                         self.stage.coords.reset_100();
                         ui.close();
                     }
-                    if menu_row_button(ui, "Ajustar escenario", "") {
+                    if menu_row_button(ui, lang.t("Fit Stage", "Ajustar escenario"), "") {
                         self.stage.coords.fit_stage(28.0);
                         ui.close();
                     }
+                    });
                 },
             );
 
-            // --- CONFIGURACIÓN ---
+            // --- SETTINGS / CONFIGURACIÓN ---
             ui.menu_button(
-                RichText::new("Configuración")
+                RichText::new(lang.t("Settings", "Configuración"))
                     .size(12.5)
                     .color(tokens.text_primary),
                 |ui| {
                     ui.set_min_width(220.0);
                     ui.label(
-                        RichText::new("Tema de interfaz")
+                        RichText::new(lang.t("Interface Theme", "Tema de interfaz"))
                             .size(11.0)
                             .color(tokens.text_muted),
                     );
@@ -1998,7 +3138,7 @@ impl CelariApp {
                         .radio_value(
                             &mut self.theme_mode,
                             ThemeMode::GrafitoSuave,
-                            "Grafito Suave (Oscuro)",
+                            lang.t("Soft Graphite (Dark)", "Grafito Suave (Oscuro)"),
                         )
                         .clicked()
                     {
@@ -2008,14 +3148,30 @@ impl CelariApp {
                         .radio_value(
                             &mut self.theme_mode,
                             ThemeMode::ModoClaroNeutro,
-                            "Modo Claro Neutro (Claro)",
+                            lang.t("Neutral Light (Light)", "Modo Claro Neutro (Claro)"),
                         )
                         .clicked()
                     {
                         ui.close();
                     }
                     ui.separator();
-                    if menu_row_button(ui, "Preferencias...", "") {
+                    ui.label(
+                        RichText::new(lang.t("Language", "Idioma"))
+                            .size(11.0)
+                            .color(tokens.text_muted),
+                    );
+                    for option in Language::ALL {
+                        let mut selected = self.language;
+                        if ui
+                            .radio_value(&mut selected, option, option.native_name())
+                            .clicked()
+                        {
+                            self.set_language(option);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if menu_row_button(ui, lang.t("Preferences...", "Preferencias..."), "") {
                         self.settings_open = true;
                         ui.close();
                     }
@@ -2027,17 +3183,20 @@ impl CelariApp {
         if !self.settings_open {
             return;
         }
+        let lang = self.language;
         let mut open = self.settings_open;
-        egui::Window::new("Configuración")
+        egui::Window::new(lang.t("Settings", "Configuración"))
+            .id(egui::Id::NULL.with("celari_settings_window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .fixed_size(vec2(360.0, 250.0))
+            .default_width(360.0)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
+                ui.set_width(344.0);
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Apariencia")
+                    RichText::new(lang.t("Appearance", "Apariencia"))
                         .strong()
                         .size(13.0)
                         .color(tokens.text_primary),
@@ -2046,12 +3205,12 @@ impl CelariApp {
                 ui.radio_value(
                     &mut self.theme_mode,
                     ThemeMode::GrafitoSuave,
-                    "Grafito Suave (Oscuro)",
+                    lang.t("Soft Graphite (Dark)", "Grafito Suave (Oscuro)"),
                 );
                 ui.radio_value(
                     &mut self.theme_mode,
                     ThemeMode::ModoClaroNeutro,
-                    "Modo Claro Neutro (Claro)",
+                    lang.t("Neutral Light (Light)", "Modo Claro Neutro (Claro)"),
                 );
 
                 ui.add_space(8.0);
@@ -2059,19 +3218,42 @@ impl CelariApp {
                 ui.add_space(6.0);
 
                 ui.label(
-                    RichText::new("Paneles visibles")
+                    RichText::new(lang.t("Language", "Idioma"))
                         .strong()
                         .size(13.0)
                         .color(tokens.text_primary),
                 );
                 ui.add_space(4.0);
-                ui.checkbox(&mut self.show_toolbar, "Barra de herramientas");
+                ui.horizontal(|ui| {
+                    for option in Language::ALL {
+                        let mut selected = self.language;
+                        if ui
+                            .radio_value(&mut selected, option, option.native_name())
+                            .clicked()
+                        {
+                            self.set_language(option);
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.label(
+                    RichText::new(lang.t("Visible Panels", "Paneles visibles"))
+                        .strong()
+                        .size(13.0)
+                        .color(tokens.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.show_toolbar, lang.t("Toolbar", "Barra de herramientas"));
                 let mut timeline_vis = self.show_timeline;
-                if ui.checkbox(&mut timeline_vis, "Línea de tiempo").clicked() {
+                if ui.checkbox(&mut timeline_vis, lang.t("Timeline", "Línea de tiempo")).clicked() {
                     self.set_timeline_visible(timeline_vis);
                 }
-                ui.checkbox(&mut self.show_properties, "Propiedades");
-                ui.checkbox(&mut self.show_library, "Biblioteca");
+                ui.checkbox(&mut self.show_properties, lang.t("Properties", "Propiedades"));
+                ui.checkbox(&mut self.show_library, lang.t("Library", "Biblioteca"));
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -2079,7 +3261,7 @@ impl CelariApp {
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Motor de renderizado:")
+                        RichText::new(lang.t("Render Engine:", "Motor de renderizado:"))
                             .size(12.0)
                             .color(tokens.text_secondary),
                     );
@@ -2097,11 +3279,11 @@ impl CelariApp {
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Restablecer diseño").clicked() {
+                    if ui.button(lang.t("Reset Layout", "Restablecer diseño")).clicked() {
                         self.reset_panel_layout();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Cerrar").clicked() {
+                        if ui.button(lang.t("Close", "Cerrar")).clicked() {
                             self.settings_open = false;
                         }
                     });
@@ -2168,7 +3350,7 @@ impl CelariApp {
 
         paint_tool_vector_icon(&painter, rect.center(), tool, fg);
 
-        if response.on_hover_text(tool.tooltip()).clicked() {
+        if response.on_hover_text(tool.tooltip_for(self.language)).clicked() {
             self.handle_shortcut(ShortcutAction::SelectTool(tool));
         }
     }
@@ -2183,13 +3365,25 @@ impl CelariApp {
 
         let tokens = self.theme_mode.tokens();
         let (actions, space_pan_held) = collect_frame_shortcuts(&ctx);
-        for action in actions {
-            self.handle_shortcut(action);
+        if self.pending_transition.is_none() {
+            for action in actions {
+                if !self.has_active_project
+                    && !matches!(
+                        action,
+                        ShortcutAction::NewProject | ShortcutAction::OpenProject
+                    )
+                {
+                    continue;
+                }
+                self.handle_shortcut(action);
+            }
         }
 
-        self.advance_playback_clock();
-        if self.is_playing {
-            ctx.request_repaint_after(Duration::from_millis(8));
+        if self.has_active_project {
+            self.advance_playback_clock();
+            if self.is_playing {
+                ctx.request_repaint_after(Duration::from_millis(8));
+            }
         }
 
         // Handle client-side window edge resizing when using frameless decorations
@@ -2197,6 +3391,117 @@ impl CelariApp {
 
         // Top integrated Antigravity-style titlebar & classic menu bar
         self.show_top_bar(ui, &tokens);
+
+        let space_pan_held = if self.has_active_project {
+            space_pan_held
+        } else {
+            false
+        };
+
+        if !self.has_active_project {
+            let mut welcome_actions = crate::welcome::WelcomeActions::default();
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                welcome_actions = show_welcome_screen(
+                    ui,
+                    &tokens,
+                    self.language,
+                    self.recent_projects.entries(),
+                    &mut self.welcome_state,
+                );
+            });
+
+            if welcome_actions.new_project {
+                self.document_dialog.open_for_new_project(self.language);
+            }
+            if welcome_actions.open_project {
+                self.open_project_dialog();
+            }
+            if welcome_actions.open_demo {
+                self.open_demo_project();
+            }
+            if let Some(path) = welcome_actions.open_recent {
+                self.execute_project_transition(PendingProjectTransition::OpenRecentPath(path));
+            }
+            if let Some(path) = welcome_actions.remove_recent {
+                self.recent_projects.remove_by_path(&path);
+            }
+            if welcome_actions.clear_recents {
+                self.recent_projects.clear();
+            }
+            if let Some(path) = welcome_actions.restore_recovery {
+                match self.load_from_path(&path) {
+                    Ok(()) => {
+                        self.project_path = None;
+                        let _ = std::fs::remove_file(&path);
+                        self.welcome_state.pending_recovery = None;
+                    }
+                    Err(err) => {
+                        self.welcome_state.error = Some(WelcomeError {
+                            message: format!(
+                                "{}: {err}",
+                                self.language.t(
+                                    "Could not restore recovery snapshot",
+                                    "No se pudo restaurar la copia de recuperación"
+                                )
+                            ),
+                            failed_path: None,
+                        });
+                    }
+                }
+            }
+            if let Some(path) = welcome_actions.discard_recovery {
+                let _ = std::fs::remove_file(&path);
+                self.welcome_state.pending_recovery = None;
+            }
+
+            // Handle OS drag-and-drop for `.clr` project files on the Welcome screen.
+            let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+            for file in dropped_files {
+                let p = file.path();
+                let is_clr = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("clr"));
+                if is_clr {
+                    self.execute_project_transition(PendingProjectTransition::OpenRecentPath(
+                        p.to_path_buf(),
+                    ));
+                    break;
+                }
+            }
+            let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+            if is_hovering_files {
+                let layer_id = egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::NULL.with("celari_welcome_drop_hint"),
+                );
+                let painter = ctx.layer_painter(layer_id);
+                let screen = ctx.content_rect();
+                painter.rect_filled(
+                    screen,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(19, 21, 26, 150),
+                );
+                let banner = Rect::from_center_size(screen.center(), vec2(380.0, 80.0));
+                painter.rect_filled(banner, CornerRadius::same(10), tokens.bg_elevated);
+                painter.rect_stroke(
+                    banner,
+                    CornerRadius::same(10),
+                    Stroke::new(2.0, tokens.accent),
+                    egui::epaint::StrokeKind::Inside,
+                );
+                painter.text(
+                    banner.center(),
+                    egui::Align2::CENTER_CENTER,
+                    self.language.t(
+                        "Drop a .clr project file to open",
+                        "Suelta un archivo .clr para abrirlo",
+                    ),
+                    egui::FontId::proportional(15.0),
+                    tokens.text_primary,
+                );
+            }
+        } else {
 
         // Left fixed 52 px toolbar & Right unified 264 px Inspector (hidden in Focus Mode `Tab` or via Ver menu)
         if !self.focus_mode {
@@ -2208,9 +3513,9 @@ impl CelariApp {
                 let show_props = self.show_properties;
                 let show_lib = self.show_library;
                 egui::Panel::right("celari_right_inspector")
-                    .default_size(264.0)
-                    .min_size(220.0)
-                    .max_size(380.0)
+                    .default_size(276.0)
+                    .min_size(240.0)
+                    .max_size(400.0)
                     .frame(
                         egui::Frame::NONE
                             .fill(tokens.bg_panel)
@@ -2221,6 +3526,7 @@ impl CelariApp {
                         let insp_actions = self.inspector_panel.show_with_external_libraries(
                             ui,
                             &tokens,
+                            self.language,
                             &mut self.project,
                             &mut self.history,
                             &mut self.tools,
@@ -2238,6 +3544,17 @@ impl CelariApp {
                         }
                         if insp_actions.import_bitmap {
                             self.import_bitmap_dialog();
+                        }
+                        if insp_actions.import_background_image {
+                            self.import_bitmap_as_role_dialog(ImagePlacementRole::Background);
+                        }
+                        if insp_actions.import_guide_image {
+                            self.import_bitmap_as_role_dialog(ImagePlacementRole::Guide);
+                        }
+                        if let Some((asset_id, role, fit)) = insp_actions.place_bitmap_role
+                            && let Err(err) = self.place_bitmap_as_role(asset_id, role, fit)
+                        {
+                            self.status_message = Some(err);
                         }
                         if insp_actions.open_document_settings {
                             self.document_dialog
@@ -2268,9 +3585,14 @@ impl CelariApp {
                         if let Some((lib_id, linked)) = insp_actions.import_external_palette {
                             match self.import_external_palette(lib_id, linked) {
                                 Ok(n) => {
-                                    self.status_message = Some(format!(
-                                        "{n} colores importados desde la biblioteca maestra"
-                                    ));
+                                    self.status_message = Some(match self.language {
+                                        Language::English => format!(
+                                            "{n} swatches imported from master library"
+                                        ),
+                                        Language::Spanish => format!(
+                                            "{n} colores importados desde la biblioteca maestra"
+                                        ),
+                                    });
                                 }
                                 Err(err) => self.status_message = Some(err),
                             }
@@ -2278,9 +3600,14 @@ impl CelariApp {
                         if insp_actions.sync_all_external_libraries {
                             match self.sync_external_libraries(None) {
                                 Ok((syms, sws)) => {
-                                    self.status_message = Some(format!(
-                                        "Sincronizados {syms} símbolos y {sws} colores desde bibliotecas maestras"
-                                    ));
+                                    self.status_message = Some(match self.language {
+                                        Language::English => format!(
+                                            "Synced {syms} symbols and {sws} swatches from master libraries"
+                                        ),
+                                        Language::Spanish => format!(
+                                            "Sincronizados {syms} símbolos y {sws} colores desde bibliotecas maestras"
+                                        ),
+                                    });
                                 }
                                 Err(err) => self.status_message = Some(err),
                             }
@@ -2288,9 +3615,14 @@ impl CelariApp {
                         if let Some(sym_id) = insp_actions.sync_single_symbol {
                             match self.sync_external_libraries(Some(sym_id)) {
                                 Ok((syms, _)) => {
-                                    self.status_message = Some(format!(
-                                        "Símbolo sincronizado ({syms} actualizados)"
-                                    ));
+                                    self.status_message = Some(match self.language {
+                                        Language::English => format!(
+                                            "Symbol synced ({syms} updated)"
+                                        ),
+                                        Language::Spanish => format!(
+                                            "Símbolo sincronizado ({syms} actualizados)"
+                                        ),
+                                    });
                                 }
                                 Err(err) => self.status_message = Some(err),
                             }
@@ -2377,66 +3709,385 @@ impl CelariApp {
         if timeline_actions.request_import_audio {
             self.import_audio_dialog();
         }
-
-        // Settings dialog
-        self.show_settings_dialog(&ctx, &tokens);
-
-        // Floating Flash-style Scene Manager panel (Shift+F2)
-        if let Some(scene_act) = self.scene_panel.show(&ctx, &tokens, &self.project, self.scene_idx)
-        {
-            self.handle_scene_action(scene_act);
+        if timeline_actions.request_import_background {
+            self.import_bitmap_as_role_dialog(ImagePlacementRole::Background);
+        }
+        if timeline_actions.request_import_guide {
+            self.import_bitmap_as_role_dialog(ImagePlacementRole::Guide);
         }
 
-        // Document properties dialog (Ctrl+J)
-        if let Some(apply) = self.document_dialog.show(
-            &ctx,
-            &tokens,
-            &self.project,
-            self.scene_idx,
-            self.current_frame,
-        ) {
-            let dims_changed = apply.settings.width != self.project.settings.width
-                || apply.settings.height != self.project.settings.height;
-            self.stage.clip_to_stage = apply.clip_to_stage;
-            let cmd = UpdateDocumentSettingsCommand::new(
-                apply.settings,
-                apply.metadata,
-                apply.anchor,
-                apply.scale_content,
-            );
-            match self.history.execute(Box::new(cmd), &mut self.project) {
-                Ok(()) => {
-                    self.stage.coords.set_stage_size(
-                        self.project.settings.width,
-                        self.project.settings.height,
-                    );
-                    if dims_changed {
-                        self.stage.coords.fit_stage(28.0);
+        // Handle OS drag-and-drop image import.
+        let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped_files {
+            let p = file.path();
+            let file_name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "image".to_string());
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            if ext.as_deref() == Some("clr") {
+                self.request_project_transition(PendingProjectTransition::OpenRecentPath(
+                    p.to_path_buf(),
+                ));
+                continue;
+            }
+            let is_image = ext
+                .as_deref()
+                .is_some_and(|e| SUPPORTED_IMAGE_EXTENSIONS.contains(&e));
+            if !is_image {
+                continue;
+            }
+            match std::fs::read(p) {
+                Ok(bytes) => match self.import_bitmap_bytes(file_name.clone(), ext.as_deref(), bytes)
+                {
+                    Ok(id) => {
+                        self.pending_dropped_bitmap = Some((id, file_name));
                     }
-                    self.sync_audio_tracks();
-                    self.sync_recovery_snapshot();
+                    Err(err) => {
+                        self.status_message = Some(format!(
+                            "{}: {err}",
+                            self.language
+                                .t("Unsupported image format", "Formato de imagen no soportado")
+                        ));
+                    }
+                },
+                Err(err) => {
                     self.status_message = Some(format!(
-                        "Documento actualizado: {}×{} px · {:.2} FPS",
-                        self.project.settings.width,
-                        self.project.settings.height,
-                        self.project.settings.fps.as_f64()
+                        "{}: {err}",
+                        self.language.t("Failed to read image", "Error leyendo imagen")
                     ));
                 }
-                Err(err) => {
-                    self.status_message = Some(format!("Error al actualizar documento: {err}"));
-                }
             }
+        }
+
+        // Subtle translucent drop-hint overlay while hovering files over the window.
+        let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if is_hovering_files {
+            let layer_id = egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::NULL.with("celari_file_drop_hint"),
+            );
+            let painter = ctx.layer_painter(layer_id);
+            let screen = ctx.content_rect();
+            painter.rect_filled(
+                screen,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(19, 21, 26, 150),
+            );
+            let banner = Rect::from_center_size(screen.center(), vec2(420.0, 88.0));
+            painter.rect_filled(banner, CornerRadius::same(10), tokens.bg_elevated);
+            painter.rect_stroke(
+                banner,
+                CornerRadius::same(10),
+                Stroke::new(2.0, tokens.accent),
+                egui::epaint::StrokeKind::Inside,
+            );
+            painter.text(
+                banner.center(),
+                egui::Align2::CENTER_CENTER,
+                self.language.t(
+                    "Drop image to use as Background or Guide",
+                    "Suelta la imagen para usarla como Fondo o Guía",
+                ),
+                egui::FontId::proportional(15.0),
+                tokens.text_primary,
+            );
+        }
+
+        // Modal asking how to place a dropped image.
+        if let Some((dropped_id, dropped_name)) = self.pending_dropped_bitmap.clone() {
+            let mut open = true;
+            let mut close_modal = false;
+            let lang = self.language;
+            egui::Window::new(lang.t("Place Dropped Image", "Colocar imagen soltada"))
+                .id(egui::Id::NULL.with("celari_dropped_image_modal"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(&ctx, |ui| {
+                    ui.set_min_width(320.0);
+                    ui.label(
+                        RichText::new(&dropped_name)
+                            .strong()
+                            .color(tokens.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(lang.t(
+                            "How would you like to use this image?",
+                            "¿Cómo quieres usar esta imagen?",
+                        ))
+                        .size(12.0)
+                        .color(tokens.text_secondary),
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .add_sized(
+                            vec2(ui.available_width(), 28.0),
+                            egui::Button::new(
+                                lang.t("Use as Scene Background", "Usar como fondo de escena"),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        if let Err(err) = self.place_bitmap_as_role(
+                            dropped_id,
+                            ImagePlacementRole::Background,
+                            ImageFitMode::Cover,
+                        ) {
+                            self.status_message = Some(err);
+                        }
+                        close_modal = true;
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .add_sized(
+                            vec2(ui.available_width(), 28.0),
+                            egui::Button::new(lang.t(
+                                "Use as Drawing Guide (not exported)",
+                                "Usar como guía de dibujo (no se exporta)",
+                            )),
+                        )
+                        .clicked()
+                    {
+                        if let Err(err) = self.place_bitmap_as_role(
+                            dropped_id,
+                            ImagePlacementRole::Guide,
+                            ImageFitMode::Contain,
+                        ) {
+                            self.status_message = Some(err);
+                        }
+                        close_modal = true;
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .add_sized(
+                            vec2(ui.available_width(), 26.0),
+                            egui::Button::new(
+                                lang.t("Place on Active Layer", "Colocar en la capa actual"),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        if let Some(meta) =
+                            self.project.library.bitmap_assets.get(&dropped_id).cloned()
+                            && let Some((sid, lid)) = self.active_scene_layer_ids()
+                        {
+                            let tr = compute_image_stage_transform(
+                                meta.width,
+                                meta.height,
+                                self.project.settings.width,
+                                self.project.settings.height,
+                                ImageFitMode::Contain,
+                            );
+                            let bmp = BitmapInstance {
+                                id: celari_model::ElementId::new(),
+                                asset_id: dropped_id,
+                                transform: tr,
+                                color_effect: ColorEffect::default(),
+                                blend_mode: BlendMode::Normal,
+                            };
+                            let bmp_id = bmp.id;
+                            let cmd = AddElementCommand::new(
+                                sid,
+                                lid,
+                                self.current_frame,
+                                DisplayElement::BitmapInstance(bmp),
+                            );
+                            if self.history.execute(Box::new(cmd), &mut self.project).is_ok() {
+                                self.tools.select_only(bmp_id);
+                                self.tools.active_tool = ToolKind::Selection;
+                                self.sync_recovery_snapshot();
+                            }
+                        }
+                        close_modal = true;
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .add_sized(
+                            vec2(ui.available_width(), 24.0),
+                            egui::Button::new(
+                                lang.t("Keep in Library Only", "Solo guardar en Biblioteca"),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        close_modal = true;
+                    }
+                });
+            if close_modal || !open {
+                self.pending_dropped_bitmap = None;
+            }
+        }
+
+        // Floating Flash-style Scene Manager panel (Shift+F2)
+        if let Some(scene_act) =
+            self.scene_panel
+                .show(&ctx, &tokens, self.language, &self.project, self.scene_idx)
+        {
+            self.handle_scene_action(scene_act);
         }
 
         // Background export modal
         self.export_dialog.show(
             &ctx,
             &tokens,
+            self.language,
             &self.project,
             self.scene_idx,
             &self.audio_sources,
             &self.bitmaps,
         );
+        } // end if self.has_active_project
+
+        // Settings dialog (available on both Welcome and Editor)
+        self.show_settings_dialog(&ctx, &tokens);
+
+        // New Project / Document properties dialog (Ctrl+J / Ctrl+N)
+        if let Some(apply) = self.document_dialog.show(
+            &ctx,
+            &tokens,
+            self.language,
+            &self.project,
+            self.scene_idx,
+            self.current_frame,
+        ) {
+            if apply.is_new_project {
+                self.create_project_with_settings(
+                    apply.settings,
+                    apply.metadata,
+                    apply.clip_to_stage,
+                );
+            } else {
+                let dims_changed = apply.settings.width != self.project.settings.width
+                    || apply.settings.height != self.project.settings.height;
+                self.stage.clip_to_stage = apply.clip_to_stage;
+                let cmd = UpdateDocumentSettingsCommand::new(
+                    apply.settings,
+                    apply.metadata,
+                    apply.anchor,
+                    apply.scale_content,
+                );
+                match self.history.execute(Box::new(cmd), &mut self.project) {
+                    Ok(()) => {
+                        self.stage.coords.set_stage_size(
+                            self.project.settings.width,
+                            self.project.settings.height,
+                        );
+                        if dims_changed {
+                            self.stage.coords.fit_stage(28.0);
+                        }
+                        self.sync_audio_tracks();
+                        self.sync_recovery_snapshot();
+                        self.status_message = Some(match self.language {
+                            Language::English => format!(
+                                "Document updated: {}×{} px · {:.2} FPS",
+                                self.project.settings.width,
+                                self.project.settings.height,
+                                self.project.settings.fps.as_f64()
+                            ),
+                            Language::Spanish => format!(
+                                "Documento actualizado: {}×{} px · {:.2} FPS",
+                                self.project.settings.width,
+                                self.project.settings.height,
+                                self.project.settings.fps.as_f64()
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!(
+                            "{}: {err}",
+                            self.language
+                                .t("Failed to update document", "Error al actualizar documento")
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Unsaved changes confirmation dialog
+        self.show_unsaved_changes_modal(&ctx, &tokens);
+    }
+
+    fn show_unsaved_changes_modal(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        let Some(transition) = self.pending_transition.clone() else {
+            return;
+        };
+        let lang = self.language;
+        let is_dark = tokens.mode == ThemeMode::GrafitoSuave;
+        let mut choice: Option<&'static str> = None;
+
+        egui::Window::new(lang.t("Unsaved Changes", "Cambios sin guardar"))
+            .id(egui::Id::NULL.with("celari_unsaved_changes_modal"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(match lang {
+                        Language::English => format!(
+                            "\"{}\" has unsaved changes. Do you want to save before continuing?",
+                            self.project.metadata.title
+                        ),
+                        Language::Spanish => format!(
+                            "\"{}\" tiene cambios sin guardar. ¿Quieres guardar antes de continuar?",
+                            self.project.metadata.title
+                        ),
+                    })
+                    .size(13.0)
+                    .color(tokens.text_primary),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let save_btn = egui::Button::new(
+                            RichText::new(lang.t("Save", "Guardar")).strong().color(
+                                if is_dark {
+                                    Color32::from_rgb(0x13, 0x15, 0x1A)
+                                } else {
+                                    Color32::WHITE
+                                },
+                            ),
+                        )
+                        .fill(tokens.accent)
+                        .stroke(Stroke::NONE);
+                        if ui.add(save_btn).clicked() {
+                            choice = Some("save");
+                        }
+                        if ui.button(lang.t("Discard", "Descartar")).clicked() {
+                            choice = Some("discard");
+                        }
+                        if ui.button(lang.t("Cancel", "Cancelar")).clicked() {
+                            choice = Some("cancel");
+                        }
+                    });
+                });
+            });
+
+        match choice {
+            Some("save") => {
+                self.save_dialog_or_current();
+                if !self.history.is_dirty() {
+                    self.pending_transition = None;
+                    self.execute_project_transition(transition);
+                }
+            }
+            Some("discard") => {
+                self.pending_transition = None;
+                self.execute_project_transition(transition);
+            }
+            Some("cancel") => {
+                self.pending_transition = None;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2467,9 +4118,10 @@ impl TabViewer for CelariTabViewer<'_> {
     }
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+        let lang = self.app.language;
         match tab {
-            DockTab::Stage => "Escenario".into(),
-            DockTab::Timeline => "Línea de Tiempo".into(),
+            DockTab::Stage => lang.t("Stage", "Escenario").into(),
+            DockTab::Timeline => lang.t("Timeline", "Línea de Tiempo").into(),
         }
     }
 
@@ -2488,6 +4140,7 @@ impl TabViewer for CelariTabViewer<'_> {
                 let res = self.app.stage.show(
                     ui,
                     self.tokens,
+                    self.app.language,
                     &mut self.app.project,
                     &mut self.app.history,
                     &mut self.app.tools,
@@ -2512,6 +4165,7 @@ impl TabViewer for CelariTabViewer<'_> {
                 let act = self.app.timeline_panel.show(
                     ui,
                     self.tokens,
+                    self.app.language,
                     &mut self.app.project,
                     &mut self.app.history,
                     self.app.scene_idx,
@@ -2528,6 +4182,12 @@ impl TabViewer for CelariTabViewer<'_> {
                 }
                 if act.request_import_audio {
                     self.timeline_actions.request_import_audio = true;
+                }
+                if act.request_import_background {
+                    self.timeline_actions.request_import_background = true;
+                }
+                if act.request_import_guide {
+                    self.timeline_actions.request_import_guide = true;
                 }
             }
         }
@@ -2767,85 +4427,14 @@ fn handle_window_resize(ctx: &egui::Context, viewport_rect: Rect) {
     }
 }
 
-/// Minimal pure-Rust decoder for uncompressed PPM (`P6`) and 24/32-bit BMP bitmaps.
-fn decode_uncompressed_raster(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    if bytes.starts_with(b"BM") && bytes.len() >= 54 {
-        let data_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
-        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
-        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
-        let bpp = u16::from_le_bytes([bytes[28], bytes[29]]);
-        let compression = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
-        if compression != 0 || w <= 0 || h == 0 || (bpp != 24 && bpp != 32) {
-            return Err("solo BMP sin comprimir de 24 o 32 bits".to_string());
-        }
-        let width = w as u32;
-        let height = h.unsigned_abs();
-        let top_down = h < 0;
-        let bytes_per_px = (bpp / 8) as usize;
-        let row_stride = ((width as usize * bytes_per_px) + 3) & !3;
-        if data_offset + row_stride * height as usize > bytes.len() {
-            return Err("archivo BMP truncado".to_string());
-        }
-        let mut rgba = vec![0u8; (width * height * 4) as usize];
-        for row in 0..height as usize {
-            let src_row = if top_down {
-                row
-            } else {
-                height as usize - 1 - row
-            };
-            let row_start = data_offset + src_row * row_stride;
-            for col in 0..width as usize {
-                let p = row_start + col * bytes_per_px;
-                let dst = (row * width as usize + col) * 4;
-                rgba[dst] = bytes[p + 2];
-                rgba[dst + 1] = bytes[p + 1];
-                rgba[dst + 2] = bytes[p];
-                rgba[dst + 3] = if bpp == 32 { bytes[p + 3] } else { 255 };
-            }
-        }
-        return Ok((width, height, rgba));
+/// Decodes any image format supported by the `image` crate (PNG, JPEG, WebP, BMP, GIF, TIFF, PPM, etc.)
+/// into a [`peniko::ImageData`] ready for Vello CPU/GPU rendering.
+pub(crate) fn decode_image_bytes(bytes: &[u8]) -> Result<(u32, u32, ImageData), String> {
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 {
+        return Err("image has zero dimensions".to_string());
     }
-
-    if bytes.starts_with(b"P6") {
-        let mut idx = 2usize;
-        let mut tokens_parsed = Vec::new();
-        while tokens_parsed.len() < 3 && idx < bytes.len() {
-            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            if idx < bytes.len() && bytes[idx] == b'#' {
-                while idx < bytes.len() && bytes[idx] != b'\n' {
-                    idx += 1;
-                }
-                continue;
-            }
-            let start = idx;
-            while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            if start < idx {
-                let s = std::str::from_utf8(&bytes[start..idx]).map_err(|e| e.to_string())?;
-                tokens_parsed.push(s.parse::<u32>().map_err(|e| e.to_string())?);
-            }
-        }
-        if tokens_parsed.len() != 3 || idx >= bytes.len() {
-            return Err("cabecera PPM inválida".to_string());
-        }
-        idx += 1; // single whitespace separator
-        let (w, h, maxval) = (tokens_parsed[0], tokens_parsed[1], tokens_parsed[2]);
-        if maxval != 255 || w == 0 || h == 0 {
-            return Err("solo PPM P6 8-bit".to_string());
-        }
-        let needed = (w * h * 3) as usize;
-        if idx + needed > bytes.len() {
-            return Err("archivo PPM truncado".to_string());
-        }
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for rgb in bytes[idx..idx + needed].chunks_exact(3) {
-            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-        }
-        return Ok((w, h, rgba));
-    }
-
-    Err("usa archivos BMP (24/32-bit) o PPM (P6)".to_string())
+    Ok((w, h, image_data_from_dynamic_image(&img)))
 }

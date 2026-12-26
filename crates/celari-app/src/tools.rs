@@ -9,14 +9,23 @@ use celari_model::{
     UpdateElementTransformCommand, UpdateShapeStyleCommand, VectorGroup, VectorShape,
 };
 use celari_vector::{
-    BrushConfig, BrushSample, CurveDragOptions, EdgeHit, EraserMode, EraserStroke, GapCloseSize,
-    MarqueeMode, PaintBucketAction, SpatialIndex, StabilizerConfig, StrokeStabilizer,
-    deform_path_segment, ellipse_in_rect, erase_stroke_from_groups, expand_brush_stroke,
-    line_path, rect_path, resolve_paint_bucket,
+    BrushConfig, BrushSample, CurveDragOptions, EdgeHit, EndpointEnd, EraserMode, EraserStroke,
+    GapCloseSize, MarqueeMode, PaintBucketAction, SpatialIndex, StabilizerConfig, StrokeStabilizer,
+    can_close_open_subpath, close_open_path_welding_ends, deform_path_segment, ellipse_in_rect,
+    erase_stroke_from_groups, expand_brush_stroke, line_path, open_subpath_endpoints, rect_path,
+    resolve_paint_bucket, transform_serializable_path, weld_open_paths,
 };
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape, Vec2};
 
 use crate::shortcuts::ToolKind;
+
+/// Drawing mode for the `Line` tool (`N`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineMode {
+    #[default]
+    Single,
+    Polyline,
+}
 
 /// Shared configurable tool parameters edited in the Inspector and applied when drawing.
 #[derive(Debug, Clone)]
@@ -28,6 +37,7 @@ pub struct ToolSettings {
     pub stroke_width: f64,
     pub stroke_cap: StrokeCap,
     pub stroke_join: StrokeJoin,
+    pub line_mode: LineMode,
     pub pencil_config: StabilizerConfig,
     pub brush_config: BrushConfig,
     pub rect_corner_radius: f64,
@@ -48,6 +58,7 @@ impl Default for ToolSettings {
             stroke_width: 4.0,
             stroke_cap: StrokeCap::Round,
             stroke_join: StrokeJoin::Round,
+            line_mode: LineMode::Single,
             pencil_config: StabilizerConfig::default(),
             brush_config: BrushConfig::default(),
             rect_corner_radius: 0.0,
@@ -127,6 +138,15 @@ pub enum PrimitiveKind {
     Rectangle,
 }
 
+/// Snap candidate when dragging an open path endpoint in Subselection (`A`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeldSnapTarget {
+    pub group_id: ElementId,
+    pub shape_id: ElementId,
+    pub end: EndpointEnd,
+    pub world_pos: Point,
+}
+
 /// Overlay geometry passed from `ToolController` to `StageViewport` for crisp 2D drawing.
 #[derive(Debug, Clone, Default)]
 pub struct ToolOverlayData {
@@ -141,6 +161,10 @@ pub struct ToolOverlayData {
     pub selection_bounds: Vec<Rect>,
     pub free_transform: Option<FreeTransformOverlay>,
     pub subselection_nodes: Vec<SubselectionNodeOverlay>,
+    pub subselection_line_midpoints: Vec<Point>,
+    pub live_weld_snap: Option<Point>,
+    pub live_polyline_points: Vec<Point>,
+    pub live_polyline_close_snap: Option<Point>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +190,7 @@ enum ActiveDrag {
         start_world: Point,
         original_local_path: BezPath,
         inv_linear: Affine,
+        promote_line_to_cubic: bool,
     },
     Marquee {
         start_world: Point,
@@ -175,6 +200,9 @@ enum ActiveDrag {
         target: SubselectionNodeRef,
         initial_elements: Vec<PathElement>,
         inv_affine: Affine,
+        dragged_end: Option<EndpointEnd>,
+        snap_tolerance_world: f64,
+        weld_target: Option<WeldSnapTarget>,
     },
     FreeTransform {
         element_id: ElementId,
@@ -205,6 +233,16 @@ enum ActiveDrag {
     },
 }
 
+#[derive(Debug, Clone)]
+struct ActivePolyline {
+    points: Vec<Point>,
+    cursor_world: Point,
+    shift_constrained: bool,
+    snap_to_close: bool,
+    last_click_time: f64,
+    last_click_pos: Point,
+}
+
 /// Stateful controller managing active tool, selection, hover hit-testing, and drag gestures.
 #[derive(Debug)]
 pub struct ToolController {
@@ -213,6 +251,7 @@ pub struct ToolController {
     pub selected_ids: Vec<ElementId>,
     pub hovered_edge: Option<EdgeHit>,
     drag: Option<ActiveDrag>,
+    active_polyline: Option<ActivePolyline>,
 }
 
 impl Default for ToolController {
@@ -229,11 +268,124 @@ impl ToolController {
             selected_ids: Vec::new(),
             hovered_edge: None,
             drag: None,
+            active_polyline: None,
         }
     }
 
     pub fn is_dragging(&self) -> bool {
         self.drag.is_some()
+    }
+
+    pub fn has_active_polyline(&self) -> bool {
+        self.active_polyline.is_some()
+    }
+
+    pub fn active_polyline_vertex_count(&self) -> usize {
+        self.active_polyline.as_ref().map_or(0, |p| p.points.len())
+    }
+
+    pub fn cancel_polyline(&mut self) {
+        self.active_polyline = None;
+    }
+
+    pub fn pop_polyline_vertex(&mut self) -> bool {
+        if let Some(ref mut poly) = self.active_polyline {
+            poly.points.pop();
+            if poly.points.is_empty() {
+                self.active_polyline = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn update_polyline_cursor(
+        &mut self,
+        world_pt: Point,
+        shift: bool,
+        tolerance_world: f64,
+    ) {
+        if let Some(ref mut poly) = self.active_polyline {
+            let close_dist = tolerance_world * 1.6;
+            if poly.points.len() >= 3 && world_pt.distance(poly.points[0]) <= close_dist {
+                poly.cursor_world = poly.points[0];
+                poly.snap_to_close = true;
+                poly.shift_constrained = false;
+            } else {
+                let last = *poly.points.last().expect("non-empty polyline");
+                poly.cursor_world = constrain_line_endpoint(last, world_pt, shift);
+                poly.snap_to_close = false;
+                poly.shift_constrained = shift;
+            }
+        }
+    }
+
+    pub fn finish_polyline(
+        &mut self,
+        close: bool,
+        project: &mut Project,
+        history: &mut CommandHistory,
+        scene_idx: usize,
+        layer_idx: usize,
+        frame: u32,
+    ) -> Result<bool, String> {
+        let Some(poly) = self.active_polyline.take() else {
+            return Ok(false);
+        };
+        if poly.points.len() < 2 {
+            return Ok(false);
+        }
+        let Some((scene_id, layer_id, locked)) = layer_ids(project, scene_idx, layer_idx) else {
+            return Ok(false);
+        };
+        if locked {
+            return Ok(false);
+        }
+
+        let mut path = BezPath::new();
+        path.move_to(poly.points[0]);
+        for &pt in &poly.points[1..] {
+            path.line_to(pt);
+        }
+        let closed = close && poly.points.len() >= 3;
+        if closed {
+            path.close_path();
+        }
+
+        let stroke = self
+            .settings
+            .build_stroke()
+            .unwrap_or_else(|| StrokeStyle::new(self.settings.stroke_color, 3.0));
+        let fill = if closed {
+            self.settings.build_fill()
+        } else {
+            None
+        };
+        let shape = VectorShape {
+            id: ElementId::new(),
+            path: SerializableBezPath::from(&path),
+            fill,
+            stroke: Some(stroke),
+            fill_rule: FillRule::NonZero,
+        };
+        let group = VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![shape],
+            transform: Transform2D::IDENTITY,
+        };
+        let group_id = group.id;
+        let cmd = AddElementCommand::new(
+            scene_id,
+            layer_id,
+            frame,
+            DisplayElement::VectorObject(group),
+        );
+        history
+            .execute(Box::new(cmd), project)
+            .map_err(|e| e.to_string())?;
+        self.select_only(group_id);
+        Ok(true)
     }
 
     pub fn clear_selection(&mut self) {
@@ -282,7 +434,7 @@ impl ToolController {
         restore_drag_initial(drag, project, scene_idx, layer_idx, frame);
     }
 
-    /// Updates hover feedback (e.g., Flash curve-edge highlight for Selection `V`).
+    /// Updates hover feedback (curve-edge highlight for Subselection `A`).
     pub fn on_hover(
         &mut self,
         world_pt: Point,
@@ -295,19 +447,32 @@ impl ToolController {
         if self.drag.is_some() {
             return;
         }
+        if self.active_polyline.is_some() {
+            self.update_polyline_cursor(world_pt, false, tolerance_world);
+            return;
+        }
         self.hovered_edge = None;
-        if self.active_tool != ToolKind::Selection {
+        if self.active_tool != ToolKind::Subselection {
             return;
         }
         let Some(elements) = active_elements(project, scene_idx, layer_idx, frame) else {
             return;
         };
+        let nodes = collect_subselection_nodes(elements, &self.selected_ids);
+        if nodes
+            .iter()
+            .any(|n| n.world_pos.distance(world_pt) <= tolerance_world * 1.25)
+        {
+            return;
+        }
         let groups = collect_groups(elements);
         if groups.is_empty() {
             return;
         }
         let index = SpatialIndex::build(&groups);
-        if let Some(edge) = index.nearest_edge(world_pt, tolerance_world) {
+        if let Some(edge) =
+            nearest_edge_with_stroke_tolerance(&index, &groups, world_pt, tolerance_world)
+        {
             self.hovered_edge = Some(edge);
         }
     }
@@ -343,28 +508,8 @@ impl ToolController {
                 let groups = collect_groups(&elements);
                 let index = SpatialIndex::build(&groups);
 
-                // Direct curve bending (RF-03) takes priority when clicking near a curve edge.
-                if !shift
-                    && let Some(edge) = index.nearest_edge(world_pt, tolerance_world * 0.85)
-                    && let Some(group) = groups.iter().find(|g| g.id == edge.group_id)
-                    && let Some(shape) = group.shapes.iter().find(|s| s.id == edge.shape_id)
-                {
-                    let inv = group.transform.to_affine().inverse();
-                    let inv_linear = linear_only(inv);
-                    self.select_only(group.id);
-                    self.drag = Some(ActiveDrag::BendCurve {
-                        group_id: edge.group_id,
-                        shape_id: edge.shape_id,
-                        segment_index: edge.segment_index,
-                        t: edge.t,
-                        start_world: world_pt,
-                        original_local_path: shape.path.to_kurbo(),
-                        inv_linear,
-                    });
-                    return false;
-                }
-
-                // Otherwise hit-test filled/stroked objects or symbol/bitmap instances.
+                // Hit-test filled/stroked objects or symbol/bitmap instances to select & move whole objects.
+                // Direct curve bending is handled exclusively by Subselection (`A`).
                 let hit_id =
                     hit_test_any_element(&elements, &index, project, world_pt, tolerance_world);
                 if let Some(id) = hit_id {
@@ -412,20 +557,71 @@ impl ToolController {
                     && let Some(shape) = group.shapes.iter().find(|s| s.id == node.node_ref.shape_id)
                 {
                     let inv_affine = group.transform.to_affine().inverse();
+                    let dragged_end = if node.node_ref.kind == NodePointKind::Anchor
+                        && open_subpath_endpoints(&shape.path, Affine::IDENTITY).is_some()
+                    {
+                        if node.node_ref.element_index == 0 {
+                            Some(EndpointEnd::Start)
+                        } else if node.node_ref.element_index + 1 == shape.path.elements.len() {
+                            Some(EndpointEnd::End)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     self.drag = Some(ActiveDrag::SubselectNode {
                         target: node.node_ref,
                         initial_elements: shape.path.elements.clone(),
                         inv_affine,
+                        dragged_end,
+                        snap_tolerance_world: tolerance_world * 1.5,
+                        weld_target: None,
                     });
                     return false;
                 }
 
                 let groups = collect_groups(&elements);
                 let index = SpatialIndex::build(&groups);
+                // Priority 2: pull any line/curve segment directly to bend it into a cubic Bezier.
+                if !shift
+                    && let Some(edge) = nearest_edge_with_stroke_tolerance(
+                        &index,
+                        &groups,
+                        world_pt,
+                        tolerance_world,
+                    )
+                    && let Some(group) = groups.iter().find(|g| g.id == edge.group_id)
+                    && let Some(shape) = group.shapes.iter().find(|s| s.id == edge.shape_id)
+                {
+                    let inv = group.transform.to_affine().inverse();
+                    let inv_linear = linear_only(inv);
+                    self.select_only(group.id);
+                    self.drag = Some(ActiveDrag::BendCurve {
+                        group_id: edge.group_id,
+                        shape_id: edge.shape_id,
+                        segment_index: edge.segment_index,
+                        t: edge.t,
+                        start_world: world_pt,
+                        original_local_path: shape.path.to_kurbo(),
+                        inv_linear,
+                        promote_line_to_cubic: true,
+                    });
+                    return false;
+                }
+                // Priority 3: fallback body selection.
                 if let Some(id) =
                     hit_test_any_element(&elements, &index, project, world_pt, tolerance_world)
                 {
-                    self.select_only(id);
+                    if shift {
+                        if let Some(pos) = self.selected_ids.iter().position(|x| *x == id) {
+                            self.selected_ids.remove(pos);
+                        } else {
+                            self.selected_ids.push(id);
+                        }
+                    } else {
+                        self.select_only(id);
+                    }
                 } else if !shift {
                     self.clear_selection();
                 }
@@ -493,6 +689,49 @@ impl ToolController {
                 });
             }
             ToolKind::Line => {
+                if self.settings.line_mode == LineMode::Polyline {
+                    if let Some(mut poly) = self.active_polyline.take() {
+                        let last = *poly.points.last().expect("non-empty polyline");
+                        let close_dist = tolerance_world * 1.6;
+                        if poly.points.len() >= 3
+                            && world_pt.distance(poly.points[0]) <= close_dist
+                        {
+                            self.active_polyline = Some(poly);
+                            return self
+                                .finish_polyline(true, project, history, scene_idx, layer_idx, frame)
+                                .unwrap_or(false);
+                        }
+                        let is_double_click = (now_secs - poly.last_click_time) <= 0.35
+                            && world_pt.distance(poly.last_click_pos) <= tolerance_world * 1.5;
+                        let clicked_last = world_pt.distance(last) <= tolerance_world * 0.6;
+                        if (is_double_click || clicked_last) && poly.points.len() >= 2 {
+                            self.active_polyline = Some(poly);
+                            return self
+                                .finish_polyline(
+                                    false, project, history, scene_idx, layer_idx, frame,
+                                )
+                                .unwrap_or(false);
+                        }
+                        let next_pt = constrain_line_endpoint(last, world_pt, shift);
+                        if next_pt.distance(last) >= 1.5 {
+                            poly.points.push(next_pt);
+                            poly.cursor_world = next_pt;
+                            poly.last_click_time = now_secs;
+                            poly.last_click_pos = next_pt;
+                        }
+                        self.active_polyline = Some(poly);
+                        return false;
+                    }
+                    self.active_polyline = Some(ActivePolyline {
+                        points: vec![world_pt],
+                        cursor_world: world_pt,
+                        shift_constrained: shift,
+                        snap_to_close: false,
+                        last_click_time: now_secs,
+                        last_click_pos: world_pt,
+                    });
+                    return false;
+                }
                 self.drag = Some(ActiveDrag::Primitive {
                     kind: PrimitiveKind::Line,
                     start_world: world_pt,
@@ -647,6 +886,7 @@ impl ToolController {
                 start_world,
                 original_local_path,
                 inv_linear,
+                promote_line_to_cubic,
             } => {
                 let world_delta = world_pt - *start_world;
                 let local_delta = (*inv_linear * world_delta.to_point()).to_vec2();
@@ -655,7 +895,10 @@ impl ToolController {
                     *segment_index,
                     *t,
                     local_delta,
-                    CurveDragOptions::default(),
+                    CurveDragOptions {
+                        promote_line_to_cubic: *promote_line_to_cubic,
+                        ..CurveDragOptions::default()
+                    },
                 ) && let Some(elements) =
                     active_elements_mut(project, scene_idx, layer_idx, frame)
                     && let Some(shape) = find_shape_mut(elements, *group_id, *shape_id)
@@ -667,23 +910,148 @@ impl ToolController {
                 *current_world = world_pt;
             }
             ActiveDrag::SubselectNode {
-                target, inv_affine, ..
+                target,
+                initial_elements,
+                inv_affine,
+                dragged_end,
+                snap_tolerance_world,
+                weld_target,
             } => {
-                let local_pt = *inv_affine * world_pt;
+                *weld_target = None;
+                let mut effective_world_pt = world_pt;
+                if let Some(my_end) = *dragged_end
+                    && let Some(elements) = active_elements(project, scene_idx, layer_idx, frame)
+                {
+                    let can_self_close =
+                        can_close_open_subpath(&SerializableBezPath::new(initial_elements.clone()));
+                    let mut best: Option<(f64, WeldSnapTarget)> = None;
+                    for el in elements {
+                        let DisplayElement::VectorObject(g) = el else {
+                            continue;
+                        };
+                        let affine = g.transform.to_affine();
+                        for s in &g.shapes {
+                            let Some(ep) = open_subpath_endpoints(&s.path, affine) else {
+                                continue;
+                            };
+                            for (cand_end, cand_pt) in [
+                                (EndpointEnd::Start, ep.start),
+                                (EndpointEnd::End, ep.end),
+                            ] {
+                                if g.id == target.group_id && s.id == target.shape_id {
+                                    if cand_end == my_end || !can_self_close {
+                                        continue;
+                                    }
+                                }
+                                let dist = cand_pt.distance(world_pt);
+                                if dist <= *snap_tolerance_world
+                                    && best.is_none_or(|(bd, _)| dist < bd)
+                                {
+                                    best = Some((
+                                        dist,
+                                        WeldSnapTarget {
+                                            group_id: g.id,
+                                            shape_id: s.id,
+                                            end: cand_end,
+                                            world_pos: cand_pt,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, wt)) = best {
+                        *weld_target = Some(wt);
+                        effective_world_pt = wt.world_pos;
+                    }
+                }
+                let local_pt = *inv_affine * effective_world_pt;
                 if let Some(elements) = active_elements_mut(project, scene_idx, layer_idx, frame)
                     && let Some(shape) = find_shape_mut(elements, target.group_id, target.shape_id)
-                    && let Some(path_el) = shape.path.elements.get_mut(target.element_index)
                 {
+                    shape.path.elements = initial_elements.clone();
                     let pt = [local_pt.x, local_pt.y];
-                    match (path_el, target.kind) {
-                        (PathElement::MoveTo(p), NodePointKind::Anchor)
-                        | (PathElement::LineTo(p), NodePointKind::Anchor) => *p = pt,
-                        (PathElement::QuadTo(c1, _), NodePointKind::Control1) => *c1 = pt,
-                        (PathElement::QuadTo(_, p), NodePointKind::Anchor) => *p = pt,
-                        (PathElement::CurveTo(c1, _, _), NodePointKind::Control1) => *c1 = pt,
-                        (PathElement::CurveTo(_, c2, _), NodePointKind::Control2) => *c2 = pt,
-                        (PathElement::CurveTo(_, _, p), NodePointKind::Anchor) => *p = pt,
-                        _ => {}
+                    match target.kind {
+                        NodePointKind::Control1 => {
+                            if let Some(path_el) = shape.path.elements.get_mut(target.element_index)
+                            {
+                                match path_el {
+                                    PathElement::QuadTo(c1, _)
+                                    | PathElement::CurveTo(c1, _, _) => *c1 = pt,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        NodePointKind::Control2 => {
+                            if let Some(PathElement::CurveTo(_, c2, _)) =
+                                shape.path.elements.get_mut(target.element_index)
+                            {
+                                *c2 = pt;
+                            }
+                        }
+                        NodePointKind::Anchor => {
+                            let old_anchor = initial_elements
+                                .get(target.element_index)
+                                .and_then(|el| match *el {
+                                    PathElement::MoveTo(p)
+                                    | PathElement::LineTo(p)
+                                    | PathElement::QuadTo(_, p)
+                                    | PathElement::CurveTo(_, _, p) => Some(p),
+                                    PathElement::ClosePath => None,
+                                });
+                            if let Some(old_a) = old_anchor {
+                                let dx = pt[0] - old_a[0];
+                                let dy = pt[1] - old_a[1];
+                                if let Some(path_el) =
+                                    shape.path.elements.get_mut(target.element_index)
+                                {
+                                    match path_el {
+                                        PathElement::MoveTo(p)
+                                        | PathElement::LineTo(p)
+                                        | PathElement::QuadTo(_, p) => *p = pt,
+                                        PathElement::CurveTo(_, c2, p) => {
+                                            *p = pt;
+                                            c2[0] += dx;
+                                            c2[1] += dy;
+                                        }
+                                        PathElement::ClosePath => {}
+                                    }
+                                }
+                                if let Some(PathElement::CurveTo(c1, _, _)) =
+                                    shape.path.elements.get_mut(target.element_index + 1)
+                                {
+                                    c1[0] += dx;
+                                    c1[1] += dy;
+                                }
+                                // Keep closed-loop seam watertight if a closing segment was bent.
+                                if target.element_index == 0
+                                    && matches!(initial_elements.last(), Some(PathElement::ClosePath))
+                                    && initial_elements.len() >= 3
+                                {
+                                    let closing_idx = initial_elements.len() - 2;
+                                    let matches_start = |p: [f64; 2]| {
+                                        (p[0] - old_a[0]).abs() < 1e-4
+                                            && (p[1] - old_a[1]).abs() < 1e-4
+                                    };
+                                    match shape.path.elements.get_mut(closing_idx) {
+                                        Some(PathElement::CurveTo(_, c2, p))
+                                            if matches_start(*p) =>
+                                        {
+                                            *p = pt;
+                                            c2[0] += dx;
+                                            c2[1] += dy;
+                                        }
+                                        Some(PathElement::QuadTo(_, p))
+                                        | Some(PathElement::LineTo(p))
+                                            if matches_start(*p) =>
+                                        {
+                                            *p = pt;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -882,9 +1250,12 @@ impl ToolController {
             ActiveDrag::SubselectNode {
                 target,
                 initial_elements,
+                inv_affine,
+                dragged_end,
+                weld_target,
                 ..
             } => {
-                let Some(updated_elements) =
+                let Some(mut updated_elements) =
                     active_elements(project, scene_idx, layer_idx, frame).map(|s| s.to_vec())
                 else {
                     return Ok(false);
@@ -892,16 +1263,185 @@ impl ToolController {
                 if let Some(elements) = active_elements_mut(project, scene_idx, layer_idx, frame)
                     && let Some(shape) = find_shape_mut(elements, target.group_id, target.shape_id)
                 {
-                    if shape.path.elements == initial_elements {
-                        return Ok(false);
+                    shape.path.elements = initial_elements.clone();
+                }
+
+                if let (Some(wt), Some(my_end)) = (weld_target, dragged_end) {
+                    let mut merged_elements =
+                        active_elements(project, scene_idx, layer_idx, frame)
+                            .map(|s| s.to_vec())
+                            .unwrap_or_default();
+                    let fill_on_close = self.settings.build_fill();
+                    let welded = if wt.group_id == target.group_id && wt.shape_id == target.shape_id
+                    {
+                        if let Some(shape) =
+                            find_shape_mut(&mut merged_elements, target.group_id, target.shape_id)
+                        {
+                            let local_weld = inv_affine * wt.world_pos;
+                            if let Some(closed) =
+                                close_open_path_welding_ends(&shape.path, local_weld)
+                            {
+                                shape.path = closed;
+                                if shape.fill.is_none() {
+                                    shape.fill = fill_on_close;
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        let dragged_pos = merged_elements
+                            .iter()
+                            .position(|e| e.id() == target.group_id);
+                        let target_pos = merged_elements.iter().position(|e| e.id() == wt.group_id);
+                        match (dragged_pos, target_pos) {
+                            (Some(d_idx), Some(t_idx)) => {
+                                let (dragged_aff, dragged_shape) =
+                                    if let DisplayElement::VectorObject(g) = &merged_elements[d_idx]
+                                    {
+                                        (
+                                            g.transform.to_affine(),
+                                            g.shapes.iter().find(|s| s.id == target.shape_id).cloned(),
+                                        )
+                                    } else {
+                                        (Affine::IDENTITY, None)
+                                    };
+                                let (target_aff, target_shape) =
+                                    if let DisplayElement::VectorObject(g) = &merged_elements[t_idx]
+                                    {
+                                        (
+                                            g.transform.to_affine(),
+                                            g.shapes.iter().find(|s| s.id == wt.shape_id).cloned(),
+                                        )
+                                    } else {
+                                        (Affine::IDENTITY, None)
+                                    };
+                                if let (Some(ds), Some(ts)) = (dragged_shape, target_shape) {
+                                    let d_world =
+                                        transform_serializable_path(&ds.path, dragged_aff);
+                                    let t_world = transform_serializable_path(&ts.path, target_aff);
+                                    if let Some((merged_path, auto_closed)) = weld_open_paths(
+                                        &d_world,
+                                        my_end,
+                                        &t_world,
+                                        wt.end,
+                                        wt.world_pos,
+                                        2.0,
+                                    ) {
+                                        let mut merged_shape = VectorShape {
+                                            id: ds.id,
+                                            path: merged_path,
+                                            fill: ds.fill.or(ts.fill),
+                                            stroke: ds.stroke.or(ts.stroke),
+                                            fill_rule: ds.fill_rule,
+                                        };
+                                        if auto_closed && merged_shape.fill.is_none() {
+                                            merged_shape.fill = fill_on_close;
+                                        }
+                                        if d_idx == t_idx {
+                                            if let DisplayElement::VectorObject(g) =
+                                                &mut merged_elements[d_idx]
+                                            {
+                                                let mut next_shapes = vec![merged_shape];
+                                                for s in &g.shapes {
+                                                    if s.id != target.shape_id
+                                                        && s.id != wt.shape_id
+                                                    {
+                                                        let mut ws = s.clone();
+                                                        ws.path = transform_serializable_path(
+                                                            &ws.path,
+                                                            dragged_aff,
+                                                        );
+                                                        next_shapes.push(ws);
+                                                    }
+                                                }
+                                                g.shapes = next_shapes;
+                                                g.transform = Transform2D::IDENTITY;
+                                            }
+                                        } else {
+                                            let mut extra_shapes = Vec::new();
+                                            if let DisplayElement::VectorObject(tg) =
+                                                &merged_elements[t_idx]
+                                            {
+                                                for s in &tg.shapes {
+                                                    if s.id != wt.shape_id {
+                                                        let mut ws = s.clone();
+                                                        ws.path = transform_serializable_path(
+                                                            &ws.path, target_aff,
+                                                        );
+                                                        extra_shapes.push(ws);
+                                                    }
+                                                }
+                                            }
+                                            if let DisplayElement::VectorObject(dg) =
+                                                &mut merged_elements[d_idx]
+                                            {
+                                                let mut next_shapes = vec![merged_shape];
+                                                for s in &dg.shapes {
+                                                    if s.id != target.shape_id {
+                                                        let mut ws = s.clone();
+                                                        ws.path = transform_serializable_path(
+                                                            &ws.path,
+                                                            dragged_aff,
+                                                        );
+                                                        next_shapes.push(ws);
+                                                    }
+                                                }
+                                                next_shapes.extend(extra_shapes);
+                                                dg.shapes = next_shapes;
+                                                dg.transform = Transform2D::IDENTITY;
+                                            }
+                                            merged_elements.remove(t_idx);
+                                        }
+                                        self.select_only(target.group_id);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        }
+                    };
+
+                    if welded {
+                        let cmd = ReplaceKeyframeElementsCommand::new(
+                            scene_id,
+                            layer_id,
+                            frame,
+                            merged_elements,
+                        );
+                        history
+                            .execute(Box::new(cmd), project)
+                            .map_err(|e| e.to_string())?;
+                        return Ok(true);
                     }
-                    shape.path.elements = initial_elements;
+                }
+
+                let changed = active_elements(project, scene_idx, layer_idx, frame)
+                    .and_then(|els| {
+                        find_group(els, target.group_id)
+                            .and_then(|g| g.shapes.iter().find(|s| s.id == target.shape_id))
+                    })
+                    .is_some_and(|s| s.path.elements != initial_elements);
+                // Recompute changed against `updated_elements` since we restored `project`.
+                let _ = changed;
+                let unchanged = find_group(&updated_elements, target.group_id)
+                    .and_then(|g| g.shapes.iter().find(|s| s.id == target.shape_id))
+                    .is_some_and(|s| s.path.elements == initial_elements);
+                if unchanged {
+                    return Ok(false);
                 }
                 let cmd = ReplaceKeyframeElementsCommand::new(
                     scene_id,
                     layer_id,
                     frame,
-                    updated_elements,
+                    std::mem::take(&mut updated_elements),
                 );
                 history
                     .execute(Box::new(cmd), project)
@@ -1141,6 +1681,8 @@ impl ToolController {
 
         if self.active_tool == ToolKind::Subselection {
             overlay.subselection_nodes = collect_subselection_nodes(elements, &self.selected_ids);
+            overlay.subselection_line_midpoints =
+                collect_subselection_line_midpoints(elements, &self.selected_ids);
         }
 
         if self.active_tool == ToolKind::FreeTransform
@@ -1153,6 +1695,19 @@ impl ToolController {
                 transform,
                 element_local_bbox(el, project),
             ));
+        }
+
+        if let Some(ref poly) = self.active_polyline {
+            let mut pts = poly.points.clone();
+            if let Some(&last) = poly.points.last()
+                && (poly.cursor_world.distance(last) > 0.5 || poly.snap_to_close)
+            {
+                pts.push(poly.cursor_world);
+            }
+            overlay.live_polyline_points = pts;
+            if poly.snap_to_close {
+                overlay.live_polyline_close_snap = Some(poly.points[0]);
+            }
         }
 
         if let Some(drag) = &self.drag {
@@ -1205,6 +1760,12 @@ impl ToolController {
                 ActiveDrag::Eraser { points } => {
                     overlay.live_eraser_points = points.clone();
                     overlay.live_eraser_radius = self.settings.eraser_radius;
+                }
+                ActiveDrag::SubselectNode {
+                    weld_target: Some(wt),
+                    ..
+                } => {
+                    overlay.live_weld_snap = Some(wt.world_pos);
                 }
                 _ => {}
             }
@@ -1352,6 +1913,82 @@ fn find_shape_mut<'a>(
 fn linear_only(affine: Affine) -> Affine {
     let c = affine.as_coeffs();
     Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0])
+}
+
+fn max_affine_scale(affine: Affine) -> f64 {
+    let c = affine.as_coeffs();
+    let sx = c[0].hypot(c[1]);
+    let sy = c[2].hypot(c[3]);
+    sx.max(sy)
+}
+
+fn nearest_edge_with_stroke_tolerance(
+    index: &SpatialIndex,
+    groups: &[VectorGroup],
+    world_pt: Point,
+    tolerance_world: f64,
+) -> Option<EdgeHit> {
+    let edge = index.nearest_edge(world_pt, f64::INFINITY)?;
+    let stroke_half_width = groups
+        .iter()
+        .find(|g| g.id == edge.group_id)
+        .and_then(|g| {
+            let s = g.shapes.iter().find(|s| s.id == edge.shape_id)?;
+            let w = s.stroke.as_ref()?.width.max(0.0);
+            Some(0.5 * w * max_affine_scale(g.transform.to_affine()))
+        })
+        .unwrap_or(0.0);
+    if edge.distance <= tolerance_world + stroke_half_width {
+        Some(edge)
+    } else {
+        None
+    }
+}
+
+fn collect_subselection_line_midpoints(
+    elements: &[DisplayElement],
+    selected_ids: &[ElementId],
+) -> Vec<Point> {
+    let mut midpoints = Vec::new();
+    for el in elements {
+        let DisplayElement::VectorObject(group) = el else {
+            continue;
+        };
+        if !selected_ids.is_empty() && !selected_ids.contains(&group.id) {
+            continue;
+        }
+        let affine = group.transform.to_affine();
+        for shape in &group.shapes {
+            let mut subpath_start = Point::ZERO;
+            let mut cur = Point::ZERO;
+            for path_el in &shape.path.elements {
+                match *path_el {
+                    PathElement::MoveTo([x, y]) => {
+                        let p = Point::new(x, y);
+                        subpath_start = p;
+                        cur = p;
+                    }
+                    PathElement::LineTo([x, y]) => {
+                        let p = Point::new(x, y);
+                        if cur.distance(p) > 1e-4 {
+                            midpoints.push(affine * cur.midpoint(p));
+                        }
+                        cur = p;
+                    }
+                    PathElement::QuadTo(_, [x, y]) | PathElement::CurveTo(_, _, [x, y]) => {
+                        cur = Point::new(x, y);
+                    }
+                    PathElement::ClosePath => {
+                        if cur.distance(subpath_start) > 1e-4 {
+                            midpoints.push(affine * cur.midpoint(subpath_start));
+                        }
+                        cur = subpath_start;
+                    }
+                }
+            }
+        }
+    }
+    midpoints
 }
 
 fn hit_test_any_element(
@@ -1814,6 +2451,17 @@ fn collect_subselection_nodes(
     nodes
 }
 
+fn constrain_line_endpoint(start: Point, end: Point, shift: bool) -> Point {
+    if !shift {
+        return end;
+    }
+    let d = end - start;
+    let len = d.hypot();
+    let step = std::f64::consts::FRAC_PI_4;
+    let angle = (d.atan2() / step).round() * step;
+    start + Vec2::new(angle.cos() * len, angle.sin() * len)
+}
+
 fn build_primitive_path(
     kind: PrimitiveKind,
     start: Point,
@@ -1823,13 +2471,7 @@ fn build_primitive_path(
 ) -> Result<(BezPath, bool), String> {
     let constrained_end = if shift {
         match kind {
-            PrimitiveKind::Line => {
-                let d = end - start;
-                let len = d.hypot();
-                let step = std::f64::consts::FRAC_PI_4;
-                let angle = (d.atan2() / step).round() * step;
-                start + Vec2::new(angle.cos() * len, angle.sin() * len)
-            }
+            PrimitiveKind::Line => constrain_line_endpoint(start, end, true),
             PrimitiveKind::Oval | PrimitiveKind::Rectangle => {
                 let dx = end.x - start.x;
                 let dy = end.y - start.y;
