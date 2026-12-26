@@ -18,7 +18,9 @@ use egui::{Color32, ColorImage, CornerRadius, CursorIcon, Pos2, Rect, Sense, Str
 use kurbo::Point;
 use peniko::ImageData;
 
+use crate::app::{DEFAULT_JOIN_TOLERANCE_WORLD, can_join_selection, selection_arrange_bounds};
 use crate::coords::StageViewportTransform;
+use crate::i18n::Language;
 use crate::shortcuts::ToolKind;
 use crate::theme::ThemeTokens;
 use crate::tools::{ToolController, flatten_bezpath_for_preview};
@@ -29,17 +31,22 @@ pub enum StageContextAction {
     ConvertToSymbol,
     DuplicateSelection,
     BreakApartSymbol,
+    JoinPaths,
     DeleteSelection,
     FillSelectionWithCurrentColor,
     ClearSelectionFill,
     CloseSelectedPaths,
     BringToFront,
+    BringForward,
+    SendBackward,
     SendToBack,
     SelectTool(ToolKind),
     InstantiateSymbolAt { symbol_id: SymbolId, world_pos: Point },
     InsertKeyframe,
     InsertBlankKeyframe,
     ToggleOnionSkin,
+    ImportBackgroundImage,
+    ImportGuideImage,
     OpenDocumentSettings,
 }
 
@@ -73,6 +80,7 @@ pub struct StageViewport {
     pub coords: StageViewportTransform,
     pub has_fitted_initially: bool,
     pub clip_to_stage: bool,
+    pub show_guides: bool,
     context_menu_world_pt: Point,
     backend: ViewportBackend,
 }
@@ -103,6 +111,7 @@ impl StageViewport {
                         coords,
                         has_fitted_initially: false,
                         clip_to_stage: false,
+                        show_guides: true,
                         context_menu_world_pt: Point::new(
                             f64::from(stage_width) * 0.5,
                             f64::from(stage_height) * 0.5,
@@ -130,6 +139,7 @@ impl StageViewport {
             coords,
             has_fitted_initially: false,
             clip_to_stage: false,
+            show_guides: true,
             context_menu_world_pt: Point::new(
                 f64::from(stage_width) * 0.5,
                 f64::from(stage_height) * 0.5,
@@ -151,6 +161,7 @@ impl StageViewport {
         &mut self,
         ui: &mut Ui,
         tokens: &ThemeTokens,
+        lang: Language,
         project: &mut Project,
         history: &mut CommandHistory,
         tools: &mut ToolController,
@@ -207,8 +218,19 @@ impl StageViewport {
             } else {
                 CursorIcon::Grab
             });
+        } else if !is_playing
+            && response.hovered()
+            && tools.active_tool == ToolKind::Subselection
+            && tools.hovered_edge.is_some()
+        {
+            ui.ctx().set_cursor_icon(if tools.is_dragging() {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::Grab
+            });
         }
 
+        let mut suppress_context_menu = false;
         if panning && response.dragged() {
             self.coords.pan_by_screen_delta(response.drag_delta());
         } else if library_drag_active {
@@ -223,9 +245,25 @@ impl StageViewport {
             let now_secs = ui.input(|i| i.time);
             let tol = self.coords.screen_tolerance_to_stage(8.0);
 
-            if response.drag_started()
-                || (response.is_pointer_button_down_on()
-                    && ui.input(|i| i.pointer.primary_pressed()))
+            if tools.has_active_polyline() {
+                if let Some(pos) = hovered_pos
+                    && rect.contains(pos)
+                {
+                    tools.update_polyline_cursor(self.coords.screen_to_stage(pos), shift, tol);
+                }
+                if !ui.ctx().egui_wants_keyboard_input()
+                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    tools.cancel_polyline();
+                }
+            }
+
+            let primary_pressed_on_stage =
+                response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
+            if primary_pressed_on_stage
+                || (response.drag_started_by(egui::PointerButton::Primary)
+                    && !tools.is_dragging()
+                    && !tools.has_active_polyline())
             {
                 if let Some(pos) = response.interact_pointer_pos().or(hovered_pos)
                     && rect.contains(pos)
@@ -284,28 +322,47 @@ impl StageViewport {
                 tools.on_hover(world_pt, tol, project, scene_idx, active_layer_idx, current_frame);
             }
 
-            // Right-click selects the hovered element if it is not already part of the selection,
-            // and records the world position for the context menu.
+            // Right-click finishes an active polyline, or selects hovered element for context menu.
             if ui.input(|i| i.pointer.secondary_pressed())
                 && let Some(pos) = hovered_pos
                 && rect.contains(pos)
             {
-                let world_pt = self.coords.screen_to_stage(pos);
-                self.context_menu_world_pt = world_pt;
-                if let Some(hit_id) =
-                    tools.hit_test_at(world_pt, tol, project, scene_idx, active_layer_idx, current_frame)
-                {
-                    if !tools.selected_ids.contains(&hit_id) {
-                        tools.select_only(hit_id);
+                if tools.has_active_polyline() {
+                    suppress_context_menu = true;
+                    if tools.active_polyline_vertex_count() >= 2 {
+                        match tools.finish_polyline(
+                            false,
+                            project,
+                            history,
+                            scene_idx,
+                            active_layer_idx,
+                            current_frame,
+                        ) {
+                            Ok(changed) => modified |= changed,
+                            Err(err) => tracing::warn!("finish polyline failed: {err}"),
+                        }
+                    } else {
+                        tools.cancel_polyline();
                     }
                 } else {
-                    tools.clear_selection();
+                    let world_pt = self.coords.screen_to_stage(pos);
+                    self.context_menu_world_pt = world_pt;
+                    if let Some(hit_id) =
+                        tools.hit_test_at(world_pt, tol, project, scene_idx, active_layer_idx, current_frame)
+                    {
+                        if !tools.selected_ids.contains(&hit_id) {
+                            tools.select_only(hit_id);
+                        }
+                    } else {
+                        tools.clear_selection();
+                    }
                 }
             }
         }
 
         // Context-aware right-click menu on the Stage canvas.
         let ctx_world_pt = self.context_menu_world_pt;
+        if !suppress_context_menu {
         response.context_menu(|ui| {
             ui.set_min_width(210.0);
             let active_els = project
@@ -348,14 +405,14 @@ impl StageViewport {
                 }
 
                 if ui
-                    .add(egui::Button::new("Convertir en Símbolo...").shortcut_text("F8"))
+                    .add(egui::Button::new(lang.t("Convert to Symbol...", "Convertir en Símbolo...")).shortcut_text("F8"))
                     .clicked()
                 {
                     context_action = Some(StageContextAction::ConvertToSymbol);
                     ui.close();
                 }
                 if ui
-                    .add(egui::Button::new("Duplicar").shortcut_text("Ctrl+D"))
+                    .add(egui::Button::new(lang.t("Duplicate", "Duplicar")).shortcut_text("Ctrl+D"))
                     .clicked()
                 {
                     context_action = Some(StageContextAction::DuplicateSelection);
@@ -363,7 +420,7 @@ impl StageViewport {
                 }
                 if has_symbol
                     && ui
-                        .add(egui::Button::new("Romper símbolo").shortcut_text("Ctrl+B"))
+                        .add(egui::Button::new(lang.t("Break Apart Symbol", "Romper símbolo")).shortcut_text("Ctrl+B"))
                         .clicked()
                 {
                     context_action = Some(StageContextAction::BreakApartSymbol);
@@ -372,33 +429,105 @@ impl StageViewport {
 
                 if has_vector {
                     ui.separator();
-                    if ui.button("Rellenar con color actual").clicked() {
+                    if ui.button(lang.t("Fill with current color", "Rellenar con color actual")).clicked() {
                         context_action = Some(StageContextAction::FillSelectionWithCurrentColor);
                         ui.close();
                     }
-                    if ui.button("Quitar relleno").clicked() {
+                    if ui.button(lang.t("Remove fill", "Quitar relleno")).clicked() {
                         context_action = Some(StageContextAction::ClearSelectionFill);
                         ui.close();
                     }
-                    if has_open_vector && ui.button("Cerrar forma").clicked() {
+                    if has_open_vector && ui.button(lang.t("Close shape", "Cerrar forma")).clicked() {
                         context_action = Some(StageContextAction::CloseSelectedPaths);
+                        ui.close();
+                    }
+                    let layer_locked = project
+                        .scenes
+                        .get(scene_idx)
+                        .and_then(|s| s.timeline.layers.get(active_layer_idx))
+                        .is_some_and(|l| l.locked);
+                    let can_join = !layer_locked
+                        && active_els.is_some_and(|els| {
+                            can_join_selection(
+                                els,
+                                &tools.selected_ids,
+                                DEFAULT_JOIN_TOLERANCE_WORLD,
+                            )
+                        });
+                    if can_join
+                        && ui
+                            .add(
+                                egui::Button::new(lang.t(
+                                    "Join Paths / Merge Vertices",
+                                    "Unir trazos (fusionar vértices)",
+                                ))
+                                .shortcut_text("Ctrl+Shift+J"),
+                            )
+                            .clicked()
+                    {
+                        context_action = Some(StageContextAction::JoinPaths);
                         ui.close();
                     }
                 }
 
+                let (can_fwd, can_bwd) = project
+                    .scenes
+                    .get(scene_idx)
+                    .and_then(|s| s.timeline.layers.get(active_layer_idx))
+                    .filter(|l| !l.locked)
+                    .and_then(|_| active_els)
+                    .map(|els| selection_arrange_bounds(els, &tools.selected_ids))
+                    .unwrap_or((false, false));
                 ui.separator();
-                ui.menu_button("Ordenar", |ui| {
-                    if ui.button("Traer al frente").clicked() {
+                ui.menu_button(lang.t("Arrange", "Ordenar"), |ui| {
+                    ui.set_min_width(210.0);
+                    if ui
+                        .add_enabled(
+                            can_fwd,
+                            egui::Button::new(lang.t("Bring to Front", "Traer al frente"))
+                                .shortcut_text("Ctrl+Shift+↑"),
+                        )
+                        .clicked()
+                    {
                         context_action = Some(StageContextAction::BringToFront);
                         ui.close();
                     }
-                    if ui.button("Enviar al fondo").clicked() {
+                    if ui
+                        .add_enabled(
+                            can_fwd,
+                            egui::Button::new(lang.t("Bring Forward", "Traer adelante"))
+                                .shortcut_text("Ctrl+↑"),
+                        )
+                        .clicked()
+                    {
+                        context_action = Some(StageContextAction::BringForward);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            can_bwd,
+                            egui::Button::new(lang.t("Send Backward", "Enviar atrás"))
+                                .shortcut_text("Ctrl+↓"),
+                        )
+                        .clicked()
+                    {
+                        context_action = Some(StageContextAction::SendBackward);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            can_bwd,
+                            egui::Button::new(lang.t("Send to Back", "Enviar al fondo"))
+                                .shortcut_text("Ctrl+Shift+↓"),
+                        )
+                        .clicked()
+                    {
                         context_action = Some(StageContextAction::SendToBack);
                         ui.close();
                     }
                 });
                 if ui
-                    .add(egui::Button::new("Transformación Libre").shortcut_text("Q"))
+                    .add(egui::Button::new(lang.t("Free Transform", "Transformación Libre")).shortcut_text("Q"))
                     .clicked()
                 {
                     context_action = Some(StageContextAction::SelectTool(ToolKind::FreeTransform));
@@ -406,7 +535,7 @@ impl StageViewport {
                 }
                 if has_vector
                     && ui
-                        .add(egui::Button::new("Editar nodos Bézier").shortcut_text("A"))
+                        .add(egui::Button::new(lang.t("Edit Bézier Nodes", "Editar nodos Bézier")).shortcut_text("A"))
                         .clicked()
                 {
                     context_action = Some(StageContextAction::SelectTool(ToolKind::Subselection));
@@ -415,7 +544,7 @@ impl StageViewport {
 
                 ui.separator();
                 if ui
-                    .add(egui::Button::new("Eliminar").shortcut_text("Supr"))
+                    .add(egui::Button::new(lang.t("Delete", "Eliminar")).shortcut_text(lang.t("Del", "Supr")))
                     .clicked()
                 {
                     context_action = Some(StageContextAction::DeleteSelection);
@@ -431,7 +560,7 @@ impl StageViewport {
                     .collect();
                 syms.sort_by(|a, b| a.1.cmp(&b.1));
                 if !syms.is_empty() {
-                    ui.menu_button("Instanciar símbolo aquí", |ui| {
+                    ui.menu_button(lang.t("Instantiate symbol here", "Instanciar símbolo aquí"), |ui| {
                         for (sym_id, name) in syms {
                             if ui.button(&name).clicked() {
                                 context_action = Some(StageContextAction::InstantiateSymbolAt {
@@ -446,44 +575,63 @@ impl StageViewport {
                 }
 
                 if active_els.is_some_and(|els| !els.is_empty())
-                    && ui.button("Seleccionar todo").clicked()
+                    && ui.button(lang.t("Select All", "Seleccionar todo")).clicked()
                 {
                     tools.select_all(project, scene_idx, active_layer_idx, current_frame);
                     ui.close();
                 }
                 if ui
-                    .add(egui::Button::new("Insertar fotograma clave").shortcut_text("F6"))
+                    .add(egui::Button::new(lang.t("Insert Keyframe", "Insertar fotograma clave")).shortcut_text("F6"))
                     .clicked()
                 {
                     context_action = Some(StageContextAction::InsertKeyframe);
                     ui.close();
                 }
                 if ui
-                    .add(egui::Button::new("Insertar fotograma clave vacío").shortcut_text("F7"))
+                    .add(egui::Button::new(lang.t("Insert Blank Keyframe", "Insertar fotograma clave vacío")).shortcut_text("F7"))
                     .clicked()
                 {
                     context_action = Some(StageContextAction::InsertBlankKeyframe);
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Ajustar escenario").clicked() {
+                if ui.button(lang.t("Fit Stage", "Ajustar escenario")).clicked() {
                     self.coords.fit_stage(28.0);
                     ui.close();
                 }
-                if ui.button("Zoom al 100%").clicked() {
+                if ui.button(lang.t("Zoom to 100%", "Zoom al 100%")).clicked() {
                     self.coords.reset_100();
                     ui.close();
                 }
                 if ui
-                    .add(egui::Button::new("Alternar Papel Cebolla").shortcut_text("Alt+O"))
+                    .add(egui::Button::new(lang.t("Toggle Onion Skin", "Alternar Papel Cebolla")).shortcut_text("Alt+O"))
                     .clicked()
                 {
                     context_action = Some(StageContextAction::ToggleOnionSkin);
                     ui.close();
                 }
+                ui.checkbox(
+                    &mut self.show_guides,
+                    lang.t("Show Guide Layers", "Mostrar capas guía"),
+                );
                 ui.separator();
                 if ui
-                    .add(egui::Button::new("Propiedades del documento...").shortcut_text("Ctrl+J"))
+                    .button(lang.t("Import Background Image...", "Importar imagen de fondo..."))
+                    .clicked()
+                {
+                    context_action = Some(StageContextAction::ImportBackgroundImage);
+                    ui.close();
+                }
+                if ui
+                    .button(lang.t("Import Guide Image...", "Importar imagen guía..."))
+                    .clicked()
+                {
+                    context_action = Some(StageContextAction::ImportGuideImage);
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add(egui::Button::new(lang.t("Document Properties...", "Propiedades del documento...")).shortcut_text("Ctrl+J"))
                     .clicked()
                 {
                     context_action = Some(StageContextAction::OpenDocumentSettings);
@@ -491,6 +639,7 @@ impl StageViewport {
                 }
             }
         });
+        }
 
         // Render EvaluatedScene + OnionSkinGhosts into GPU or CPU viewport texture.
         let tex_id = self.render_scene_texture(
@@ -590,6 +739,7 @@ impl StageViewport {
         options.target_width = Some(phys_w);
         options.target_height = Some(phys_h);
         options.clip_to_stage = self.clip_to_stage;
+        options.include_guides = self.show_guides;
         if project.settings.background_color.a < 255 {
             options.pasteboard_color = None;
             options.draw_stage_background = project.settings.background_color.a > 0;
@@ -699,10 +849,11 @@ impl StageViewport {
             );
         }
 
-        // Hovered curve edge highlight for direct curve bending (V).
+        // Hovered curve edge highlight for direct curve bending (A).
         if let Some(edge) = &overlay.hovered_edge {
             let p = self.coords.stage_to_screen(edge.point);
-            painter.circle_stroke(p, 5.0, Stroke::new(1.5, accent));
+            painter.circle_stroke(p, 5.5, Stroke::new(1.6, accent));
+            painter.circle_filled(p, 2.0, accent);
         }
 
         // Free Transform handles & pivot point (Q).
@@ -735,7 +886,22 @@ impl StageViewport {
             painter.circle_stroke(piv, 5.0, Stroke::new(1.6, accent));
         }
 
-        // Subselection Bezier anchor & control nodes (A).
+        // Subselection Bezier anchor, control nodes, and bendable line midpoints (A).
+        for mid in &overlay.subselection_line_midpoints {
+            let mp = self.coords.stage_to_screen(*mid);
+            let r = 4.2;
+            let diamond = vec![
+                pos2(mp.x, mp.y - r),
+                pos2(mp.x + r, mp.y),
+                pos2(mp.x, mp.y + r),
+                pos2(mp.x - r, mp.y),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                diamond,
+                Color32::WHITE,
+                Stroke::new(1.3, tokens.onion_next),
+            ));
+        }
         for node in &overlay.subselection_nodes {
             let p = self.coords.stage_to_screen(node.world_pos);
             if let Some(anchor) = node.anchor_world_pos {
@@ -747,6 +913,22 @@ impl StageViewport {
                 painter.rect_filled(r, CornerRadius::ZERO, Color32::WHITE);
                 painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.2, accent), StrokeKind::Outside);
             }
+        }
+        if let Some(snap_pt) = overlay.live_weld_snap {
+            let sp = self.coords.stage_to_screen(snap_pt);
+            let snap_color = tokens.onion_next;
+            painter.circle_filled(
+                sp,
+                8.0,
+                Color32::from_rgba_unmultiplied(
+                    snap_color.r(),
+                    snap_color.g(),
+                    snap_color.b(),
+                    64,
+                ),
+            );
+            painter.circle_stroke(sp, 8.0, Stroke::new(2.0, snap_color));
+            painter.circle_filled(sp, 2.5, Color32::WHITE);
         }
 
         // Marquee rectangle.
@@ -762,6 +944,13 @@ impl StageViewport {
             painter.rect_stroke(srect, CornerRadius::ZERO, Stroke::new(1.0, accent), StrokeKind::Inside);
         }
 
+        let stroke_c32 =
+            crate::theme::rgba8_to_color32(tools.settings.stroke_color.resolve(&project.library.swatches));
+        let fill_c32 =
+            crate::theme::rgba8_to_color32(tools.settings.fill_color.resolve(&project.library.swatches));
+        let live_stroke_color = if stroke_c32.a() > 0 { stroke_c32 } else { accent };
+        let preview_stroke_w = ((tools.settings.stroke_width * self.coords.zoom) as f32).max(1.25);
+
         // Live Pencil polyline preview.
         if overlay.live_stroke_points.len() >= 2 {
             let pts: Vec<Pos2> = overlay
@@ -771,10 +960,7 @@ impl StageViewport {
                 .collect();
             painter.add(egui::Shape::line(
                 pts,
-                Stroke::new(
-                    ((tools.settings.stroke_width * self.coords.zoom) as f32).max(1.5),
-                    accent,
-                ),
+                Stroke::new(preview_stroke_w, live_stroke_color),
             ));
             if let Some(snap_pt) = overlay.live_pencil_close_snap {
                 let sp = self.coords.stage_to_screen(snap_pt);
@@ -787,14 +973,96 @@ impl StageViewport {
             }
         }
 
+        // Live Polyline multi-segment rubber-band preview.
+        if !overlay.live_polyline_points.is_empty() {
+            let spts: Vec<Pos2> = overlay
+                .live_polyline_points
+                .iter()
+                .map(|&p| self.coords.stage_to_screen(p))
+                .collect();
+            if spts.len() >= 3 {
+                painter.add(egui::Shape::line(
+                    spts[..spts.len() - 1].to_vec(),
+                    Stroke::new(preview_stroke_w, live_stroke_color),
+                ));
+            }
+            if spts.len() >= 2 {
+                let last_a = spts[spts.len() - 2];
+                let last_b = spts[spts.len() - 1];
+                let rubber_color = Color32::from_rgba_unmultiplied(
+                    live_stroke_color.r(),
+                    live_stroke_color.g(),
+                    live_stroke_color.b(),
+                    185,
+                );
+                painter.line_segment([last_a, last_b], Stroke::new(preview_stroke_w.max(1.5), rubber_color));
+                painter.line_segment([last_a, last_b], Stroke::new(1.0, accent));
+            }
+            let vertex_slice = if spts.len() > 1 {
+                &spts[..spts.len() - 1]
+            } else {
+                &spts[..]
+            };
+            for &vp in vertex_slice {
+                let r = Rect::from_center_size(vp, vec2(5.5, 5.5));
+                painter.rect_filled(r, CornerRadius::ZERO, Color32::WHITE);
+                painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.3, accent), StrokeKind::Outside);
+            }
+            if let Some(snap_pt) = overlay.live_polyline_close_snap {
+                let sp = self.coords.stage_to_screen(snap_pt);
+                painter.circle_filled(
+                    sp,
+                    7.0,
+                    Color32::from_rgba_unmultiplied(
+                        tokens.onion_next.r(),
+                        tokens.onion_next.g(),
+                        tokens.onion_next.b(),
+                        64,
+                    ),
+                );
+                painter.circle_stroke(sp, 7.0, Stroke::new(1.8, tokens.onion_next));
+            }
+        }
+
         // Live Brush or Primitive path preview.
         if let Some(path) = &overlay.live_preview_path {
             let subpaths = flatten_bezpath_for_preview(path, 0.5 / self.coords.zoom.max(0.1));
+            let is_brush = tools.active_tool == ToolKind::Brush;
+            let is_line = tools.active_tool == ToolKind::Line;
+            let brush_c32 = if tools.settings.use_fill {
+                fill_c32
+            } else {
+                live_stroke_color
+            };
             for poly in subpaths {
                 if poly.len() >= 2 {
                     let pts: Vec<Pos2> =
                         poly.iter().map(|&p| self.coords.stage_to_screen(p)).collect();
-                    painter.add(egui::Shape::line(pts, Stroke::new(1.5, accent)));
+                    if is_brush {
+                        painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0, brush_c32)));
+                        painter.add(egui::Shape::line(pts, Stroke::new(1.0, accent)));
+                    } else if tools.settings.use_stroke || is_line {
+                        painter.add(egui::Shape::line(
+                            pts.clone(),
+                            Stroke::new(preview_stroke_w, live_stroke_color),
+                        ));
+                        if is_line
+                            && let (Some(&first), Some(&last)) = (pts.first(), pts.last())
+                        {
+                            for ep in [first, last] {
+                                let r = Rect::from_center_size(ep, vec2(5.0, 5.0));
+                                painter.rect_filled(r, CornerRadius::ZERO, Color32::WHITE);
+                                painter.rect_stroke(
+                                    r,
+                                    CornerRadius::ZERO,
+                                    Stroke::new(1.2, accent),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                        }
+                    } else {
+                        painter.add(egui::Shape::line(pts, Stroke::new(1.5, accent)));
+                    }
                 }
             }
         }

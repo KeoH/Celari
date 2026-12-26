@@ -9,7 +9,7 @@ use crate::elements::{
 use crate::error::ModelError;
 use crate::ids::{ColorSwatchId, ElementId, LayerId, SceneId, SymbolId};
 use crate::project::{BlendMode, ColorSwatch, Project};
-use crate::timeline::{Keyframe, KeyframeContent, Layer, Timeline};
+use crate::timeline::{Keyframe, KeyframeContent, Layer, LayerKind, Timeline};
 
 /// Reversible document mutation following the Command pattern.
 pub trait Command: std::fmt::Debug + Send + Sync {
@@ -953,6 +953,7 @@ pub enum LayerStateChange {
     Name(String),
     Opacity(f32),
     BlendMode(BlendMode),
+    Kind(LayerKind),
 }
 
 /// Updates visibility, lock, outline mode, name, opacity, or blend mode on a layer.
@@ -1012,6 +1013,11 @@ impl Command for UpdateLayerStateCommand {
                 layer.blend_mode = *mode;
                 LayerStateChange::BlendMode(old)
             }
+            LayerStateChange::Kind(kind) => {
+                let old = layer.kind;
+                layer.kind = *kind;
+                LayerStateChange::Kind(old)
+            }
         };
         self.previous = Some(prev);
         Ok(())
@@ -1030,6 +1036,168 @@ impl Command for UpdateLayerStateCommand {
             LayerStateChange::Name(name) => layer.name = name,
             LayerStateChange::Opacity(opacity) => layer.opacity = opacity,
             LayerStateChange::BlendMode(mode) => layer.blend_mode = mode,
+            LayerStateChange::Kind(kind) => layer.kind = kind,
+        }
+        Ok(())
+    }
+}
+
+/// Extends a layer's last keyframe duration so it covers up to `target_total_frames`.
+#[derive(Debug, Clone)]
+pub struct ExtendLayerToFrameCommand {
+    pub scene_id: SceneId,
+    pub layer_id: LayerId,
+    pub target_total_frames: u32,
+    modified_keyframe: Option<(u32, u32)>, // (start_frame, old_duration)
+}
+
+impl ExtendLayerToFrameCommand {
+    pub fn new(scene_id: SceneId, layer_id: LayerId, target_total_frames: u32) -> Self {
+        Self {
+            scene_id,
+            layer_id,
+            target_total_frames,
+            modified_keyframe: None,
+        }
+    }
+}
+
+impl Command for ExtendLayerToFrameCommand {
+    fn description(&self) -> &str {
+        "Extend Layer Duration"
+    }
+
+    fn execute(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        let layer = find_layer_mut(project, self.scene_id, self.layer_id)?;
+        self.modified_keyframe = None;
+        if let Some((&start, kf)) = layer.keyframes.iter_mut().next_back()
+            && start.saturating_add(kf.duration) < self.target_total_frames
+        {
+            let old_duration = kf.duration;
+            kf.duration = self.target_total_frames - start;
+            self.modified_keyframe = Some((start, old_duration));
+        }
+        layer.validate_invariants()
+    }
+
+    fn undo(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        if let Some((start, old_duration)) = self.modified_keyframe.take() {
+            let layer = find_layer_mut(project, self.scene_id, self.layer_id)?;
+            if let Some(kf) = layer.keyframes.get_mut(&start) {
+                kf.duration = old_duration;
+            }
+            layer.validate_invariants()?;
+        }
+        Ok(())
+    }
+}
+
+/// Updates the `ColorEffect` and `BlendMode` of a `BitmapInstance` or `SymbolInstance`.
+#[derive(Debug, Clone)]
+pub struct UpdateElementAppearanceCommand {
+    pub scene_id: SceneId,
+    pub layer_id: LayerId,
+    pub frame: u32,
+    pub element_id: ElementId,
+    pub new_color_effect: ColorEffect,
+    pub new_blend_mode: BlendMode,
+    old_state: Option<(u32, ColorEffect, BlendMode)>,
+}
+
+impl UpdateElementAppearanceCommand {
+    pub fn new(
+        scene_id: SceneId,
+        layer_id: LayerId,
+        frame: u32,
+        element_id: ElementId,
+        new_color_effect: ColorEffect,
+        new_blend_mode: BlendMode,
+    ) -> Self {
+        Self {
+            scene_id,
+            layer_id,
+            frame,
+            element_id,
+            new_color_effect,
+            new_blend_mode,
+            old_state: None,
+        }
+    }
+}
+
+impl Command for UpdateElementAppearanceCommand {
+    fn description(&self) -> &str {
+        "Update Element Appearance"
+    }
+
+    fn execute(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        let layer = find_layer_mut(project, self.scene_id, self.layer_id)?;
+        let (kf_start, kf) = layer
+            .keyframe_at_mut(self.frame)
+            .ok_or(ModelError::KeyframeNotFound(self.frame))?;
+        let elements = kf
+            .content
+            .as_vector_mut()
+            .ok_or_else(|| ModelError::ElementNotFound(self.element_id.to_string()))?;
+        let el = elements
+            .iter_mut()
+            .find(|e| e.id() == self.element_id)
+            .ok_or_else(|| ModelError::ElementNotFound(self.element_id.to_string()))?;
+        let old = match el {
+            DisplayElement::BitmapInstance(b) => {
+                let prev = (kf_start, b.color_effect, b.blend_mode);
+                b.color_effect = self.new_color_effect;
+                b.blend_mode = self.new_blend_mode;
+                prev
+            }
+            DisplayElement::SymbolInstance(s) => {
+                let prev = (kf_start, s.color_effect, s.blend_mode);
+                s.color_effect = self.new_color_effect;
+                s.blend_mode = self.new_blend_mode;
+                prev
+            }
+            _ => {
+                return Err(ModelError::CommandError(
+                    "element does not support ColorEffect/BlendMode updates".to_string(),
+                ));
+            }
+        };
+        self.old_state = Some(old);
+        Ok(())
+    }
+
+    fn undo(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        let (kf_start, old_effect, old_blend) = self
+            .old_state
+            .take()
+            .ok_or_else(|| ModelError::CommandError("command not executed".to_string()))?;
+        let layer = find_layer_mut(project, self.scene_id, self.layer_id)?;
+        let kf = layer
+            .keyframes
+            .get_mut(&kf_start)
+            .ok_or(ModelError::KeyframeNotFound(kf_start))?;
+        let elements = kf
+            .content
+            .as_vector_mut()
+            .ok_or_else(|| ModelError::ElementNotFound(self.element_id.to_string()))?;
+        let el = elements
+            .iter_mut()
+            .find(|e| e.id() == self.element_id)
+            .ok_or_else(|| ModelError::ElementNotFound(self.element_id.to_string()))?;
+        match el {
+            DisplayElement::BitmapInstance(b) => {
+                b.color_effect = old_effect;
+                b.blend_mode = old_blend;
+            }
+            DisplayElement::SymbolInstance(s) => {
+                s.color_effect = old_effect;
+                s.blend_mode = old_blend;
+            }
+            _ => {
+                return Err(ModelError::CommandError(
+                    "element does not support ColorEffect/BlendMode updates".to_string(),
+                ));
+            }
         }
         Ok(())
     }

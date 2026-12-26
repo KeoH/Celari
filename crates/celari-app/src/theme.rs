@@ -1,5 +1,6 @@
 //! Visual design system for Celari: Grafito Suave (default dark) & Modo Claro Neutro.
 
+use crate::i18n::Language;
 use celari_model::ColorRgba8;
 use egui::epaint::{CornerRadius, Shadow};
 use egui::{Color32, Context, Stroke, Visuals};
@@ -21,9 +22,13 @@ impl ThemeMode {
     }
 
     pub fn label(self) -> &'static str {
+        self.label_for(Language::English)
+    }
+
+    pub fn label_for(self, lang: Language) -> &'static str {
         match self {
-            Self::GrafitoSuave => "Grafito Suave",
-            Self::ModoClaroNeutro => "Modo Claro Neutro",
+            Self::GrafitoSuave => lang.t("Soft Graphite", "Grafito Suave"),
+            Self::ModoClaroNeutro => lang.t("Neutral Light", "Modo Claro Neutro"),
         }
     }
 

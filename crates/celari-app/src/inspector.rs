@@ -2,24 +2,27 @@
 //! segmented toggle, progressive disclosure, linked ColorSwatches, visual cubic Bezier
 //! easing curve editor, F8 Convert to Symbol, and audio/bitmap import.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 use celari_audio::WaveformPeaks;
 use celari_model::elements::{
-    BitmapInstance, ColorEffect, DisplayElement, FillStyle, PathElement, StrokeStyle,
-    SymbolInstance, SymbolKind, SymbolPlayback, Transform2D, TweenConfig,
+    BitmapInstance, ColorEffect, DisplayElement, FillStyle, PathElement, StrokeCap, StrokeJoin,
+    StrokeStyle, SymbolInstance, SymbolKind, SymbolPlayback, Transform2D, TweenConfig,
 };
 use celari_model::ids::{
-    AudioAssetId, BitmapAssetId, ColorSwatchId, ExternalLibraryId, SymbolId,
+    AudioAssetId, BitmapAssetId, ColorSwatchId, ExternalLibraryId, LayerId, SymbolId,
 };
-use celari_model::project::{BlendMode, ColorRef, ColorSwatch, FrameRate, Project};
+use celari_model::project::{BlendMode, ColorRef, ColorRgba8, ColorSwatch, FrameRate, Project};
+use celari_model::timeline::{KeyframeContent, LayerKind};
 use celari_model::{
     AddElementCommand, AddSwatchCommand, AssetStore, BreakApartSymbolInstanceCommand,
     CommandHistory, ConvertSelectionToSymbolCommand, DeleteSymbolCommand,
-    DuplicateElementsCommand, ReplaceKeyframeElementsCommand, SetTweenCommand,
-    UpdateElementTransformCommand, UpdateShapeStyleCommand, UpdateSwatchCommand,
+    DuplicateElementsCommand, ExtendLayerToFrameCommand, LayerStateChange,
+    ReplaceKeyframeElementsCommand, SetTweenCommand, UpdateElementAppearanceCommand,
+    UpdateElementTransformCommand, UpdateLayerStateCommand, UpdateShapeStyleCommand,
+    UpdateSwatchCommand,
 };
 use celari_render::{CpuRenderer, StageRenderOptions, unpremultiply_rgba8};
 use celari_timeline::evaluate_scene;
@@ -31,9 +34,15 @@ use egui::{
 };
 use peniko::ImageData;
 
+use crate::app::{
+    ArrangeDirection, DEFAULT_JOIN_TOLERANCE_WORLD, ImageFitMode, ImagePlacementRole,
+    apply_arrange_selection, apply_join_selected_paths, can_join_selection,
+    compute_image_stage_transform, selection_arrange_bounds,
+};
+use crate::i18n::Language;
 use crate::shortcuts::ToolKind;
 use crate::theme::{ThemeTokens, color32_to_rgba8, format_hex_rgb, rgba8_to_color32};
-use crate::tools::{ToolController, element_local_bbox, selection_world_bbox};
+use crate::tools::{LineMode, ToolController, element_local_bbox, selection_world_bbox};
 
 /// Segmented tab inside the right Inspector dock panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,6 +93,9 @@ pub enum LibraryViewSource {
 pub struct InspectorActions {
     pub import_audio: bool,
     pub import_bitmap: bool,
+    pub import_background_image: bool,
+    pub import_guide_image: bool,
+    pub place_bitmap_role: Option<(BitmapAssetId, ImagePlacementRole, ImageFitMode)>,
     pub open_document_settings: bool,
     pub stage_resized: bool,
     pub open_external_library: bool,
@@ -121,6 +133,8 @@ pub struct InspectorPanel {
     pub external_search: String,
     symbol_thumbs: HashMap<SymbolId, (u64, TextureHandle)>,
     bitmap_thumbs: HashMap<BitmapAssetId, TextureHandle>,
+    layer_name_edit_id: Option<LayerId>,
+    layer_name_buf: String,
 }
 
 impl std::fmt::Debug for InspectorPanel {
@@ -146,10 +160,10 @@ impl InspectorPanel {
         Self {
             active_tab: InspectorTab::Propiedades,
             swatch_apply_target: SwatchApplyTarget::Fill,
-            new_swatch_name: "Nuevo Color".to_string(),
+            new_swatch_name: String::new(),
             new_swatch_color: Color32::from_rgb(0x4D, 0xB6, 0xAC),
             symbol_modal_open: false,
-            symbol_name_buf: "Simbolo_1".to_string(),
+            symbol_name_buf: "Symbol_1".to_string(),
             symbol_kind: SymbolKind::Graphic,
             lock_stage_aspect: true,
             library_source: LibraryViewSource::Local,
@@ -157,6 +171,8 @@ impl InspectorPanel {
             external_search: String::new(),
             symbol_thumbs: HashMap::new(),
             bitmap_thumbs: HashMap::new(),
+            layer_name_edit_id: None,
+            layer_name_buf: String::new(),
         }
     }
 
@@ -165,6 +181,7 @@ impl InspectorPanel {
         &mut self,
         ui: &mut Ui,
         tokens: &ThemeTokens,
+        lang: Language,
         project: &mut Project,
         history: &mut CommandHistory,
         tools: &mut ToolController,
@@ -177,6 +194,7 @@ impl InspectorPanel {
         self.show_with_visibility(
             ui,
             tokens,
+            lang,
             project,
             history,
             tools,
@@ -195,6 +213,7 @@ impl InspectorPanel {
         &mut self,
         ui: &mut Ui,
         tokens: &ThemeTokens,
+        lang: Language,
         project: &mut Project,
         history: &mut CommandHistory,
         tools: &mut ToolController,
@@ -209,6 +228,7 @@ impl InspectorPanel {
         self.show_with_external_libraries(
             ui,
             tokens,
+            lang,
             project,
             history,
             tools,
@@ -228,6 +248,7 @@ impl InspectorPanel {
         &mut self,
         ui: &mut Ui,
         tokens: &ThemeTokens,
+        lang: Language,
         project: &mut Project,
         history: &mut CommandHistory,
         tools: &mut ToolController,
@@ -247,13 +268,13 @@ impl InspectorPanel {
         }
 
         if show_properties && show_library {
-            // Top segmented control: [Propiedades | Biblioteca]
+            // Top segmented control: [Properties | Library]
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - 6.0) * 0.5;
                 if ui
                     .add_sized(
                         [w, 26.0],
-                        egui::Button::new("Propiedades")
+                        egui::Button::new(lang.t("Properties", "Propiedades"))
                             .selected(self.active_tab == InspectorTab::Propiedades),
                     )
                     .clicked()
@@ -263,7 +284,7 @@ impl InspectorPanel {
                 if ui
                     .add_sized(
                         [w, 26.0],
-                        egui::Button::new("Biblioteca")
+                        egui::Button::new(lang.t("Library", "Biblioteca"))
                             .selected(self.active_tab == InspectorTab::Biblioteca),
                     )
                     .clicked()
@@ -275,7 +296,7 @@ impl InspectorPanel {
         } else if show_properties {
             self.active_tab = InspectorTab::Propiedades;
             ui.label(
-                RichText::new("Propiedades")
+                RichText::new(lang.t("Properties", "Propiedades"))
                     .strong()
                     .size(12.5)
                     .color(tokens.text_primary),
@@ -284,7 +305,7 @@ impl InspectorPanel {
         } else {
             self.active_tab = InspectorTab::Biblioteca;
             ui.label(
-                RichText::new("Biblioteca")
+                RichText::new(lang.t("Library", "Biblioteca"))
                     .strong()
                     .size(12.5)
                     .color(tokens.text_primary),
@@ -294,11 +315,13 @@ impl InspectorPanel {
 
         egui::ScrollArea::vertical()
             .id_salt("inspector_scroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| match self.active_tab {
                 InspectorTab::Propiedades => {
                     self.show_properties(
                         ui,
                         tokens,
+                        lang,
                         project,
                         history,
                         tools,
@@ -312,6 +335,7 @@ impl InspectorPanel {
                     self.show_library(
                         ui,
                         tokens,
+                        lang,
                         project,
                         history,
                         tools,
@@ -330,21 +354,22 @@ impl InspectorPanel {
         if self.symbol_modal_open {
             let mut open = self.symbol_modal_open;
             let mut confirm = false;
-            egui::Window::new("Convertir en Símbolo (F8)")
+            egui::Window::new(lang.t("Convert to Symbol (F8)", "Convertir en Símbolo (F8)"))
+                .id(egui::Id::NULL.with("celari_convert_symbol_window"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
                 .show(ui.ctx(), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Nombre:");
+                        ui.label(lang.t("Name:", "Nombre:"));
                         let resp = ui.text_edit_singleline(&mut self.symbol_name_buf);
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             confirm = true;
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Tipo:");
+                        ui.label(lang.t("Type:", "Tipo:"));
                         ui.selectable_value(&mut self.symbol_kind, SymbolKind::Graphic, "Graphic");
                         ui.selectable_value(
                             &mut self.symbol_kind,
@@ -354,10 +379,10 @@ impl InspectorPanel {
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Crear Símbolo").clicked() {
+                        if ui.button(lang.t("Create Symbol", "Crear Símbolo")).clicked() {
                             confirm = true;
                         }
-                        if ui.button("Cancelar").clicked() {
+                        if ui.button(lang.t("Cancel", "Cancelar")).clicked() {
                             self.symbol_modal_open = false;
                         }
                     });
@@ -380,7 +405,11 @@ impl InspectorPanel {
                         f64::from(project.settings.height) * 0.5,
                     ]);
                     let sym_name = if self.symbol_name_buf.trim().is_empty() {
-                        format!("Simbolo_{}", project.library.symbols.len() + 1)
+                        format!(
+                            "{}_{}",
+                            lang.t("Symbol", "Simbolo"),
+                            project.library.symbols.len() + 1
+                        )
                     } else {
                         self.symbol_name_buf.trim().to_string()
                     };
@@ -397,9 +426,14 @@ impl InspectorPanel {
                     if history.execute(Box::new(cmd), project).is_ok() {
                         tools.select_only(instance_id);
                         tools.active_tool = ToolKind::Selection;
-                        actions.status_message = Some(format!(
-                            "Símbolo '{sym_name}' creado y guardado en Biblioteca"
-                        ));
+                        actions.status_message = Some(match lang {
+                            Language::English => {
+                                format!("Symbol '{sym_name}' created and saved to Library")
+                            }
+                            Language::Spanish => {
+                                format!("Símbolo '{sym_name}' creado y guardado en Biblioteca")
+                            }
+                        });
                     }
                 }
                 self.symbol_modal_open = false;
@@ -417,6 +451,7 @@ impl InspectorPanel {
         &mut self,
         ui: &mut Ui,
         tokens: &ThemeTokens,
+        lang: Language,
         project: &mut Project,
         history: &mut CommandHistory,
         tools: &mut ToolController,
@@ -425,14 +460,19 @@ impl InspectorPanel {
         current_frame: u32,
         actions: &mut InspectorActions,
     ) {
+        let used_colors = collect_project_custom_colors(project);
+
         // 1. Selected Element Properties (Progressive Disclosure)
         if let Some(primary_id) = tools.selected_ids.first().copied() {
-            section_card(ui, tokens, "SELECCIÓN", |ui| {
+            section_card(ui, tokens, lang.t("SELECTION", "SELECCIÓN"), |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(format!("{} seleccionado(s)", tools.selected_ids.len()));
+                    ui.label(match lang {
+                        Language::English => format!("{} selected", tools.selected_ids.len()),
+                        Language::Spanish => format!("{} seleccionado(s)", tools.selected_ids.len()),
+                    });
                     if ui
-                        .small_button("Duplicar")
-                        .on_hover_text("Duplicar selección (Ctrl+D)")
+                        .small_button(lang.t("Duplicate", "Duplicar"))
+                        .on_hover_text(lang.t("Duplicate selection (Ctrl+D)", "Duplicar selección (Ctrl+D)"))
                         .clicked()
                         && let Some((scene_id, layer_id)) =
                             scene_layer_ids(project, scene_idx, layer_idx)
@@ -463,19 +503,174 @@ impl InspectorPanel {
                         {
                             tools.selected_ids =
                                 els[before_len..].iter().map(|e| e.id()).collect();
-                            actions.status_message = Some("Selección duplicada".to_string());
+                            actions.status_message = Some(
+                                lang.t("Selection duplicated", "Selección duplicada").to_string(),
+                            );
                         }
                     }
                     if ui
-                        .small_button("F8 Símbolo")
-                        .on_hover_text("Convertir selección en Símbolo reutilizable (F8)")
+                        .small_button(lang.t("F8 Symbol", "F8 Símbolo"))
+                        .on_hover_text(lang.t(
+                            "Convert selection into a reusable Symbol (F8)",
+                            "Convertir selección en Símbolo reutilizable (F8)",
+                        ))
                         .clicked()
                     {
                         let count = project.library.symbols.len() + 1;
-                        self.symbol_name_buf = format!("Simbolo_{count}");
+                        self.symbol_name_buf = format!("{}_{count}", lang.t("Symbol", "Simbolo"));
                         self.symbol_modal_open = true;
                     }
                 });
+
+                let (can_fwd, can_bwd, order_pos, can_join) = {
+                    let layer = project
+                        .scenes
+                        .get(scene_idx)
+                        .and_then(|s| s.timeline.layers.get(layer_idx));
+                    let locked = layer.is_some_and(|l| l.locked);
+                    let els = layer
+                        .and_then(|l| l.keyframe_at(current_frame))
+                        .and_then(|(_, kf)| kf.content.as_vector());
+                    let (fwd, bwd) = if locked {
+                        (false, false)
+                    } else {
+                        els.map(|e| selection_arrange_bounds(e, &tools.selected_ids))
+                            .unwrap_or((false, false))
+                    };
+                    let join = !locked
+                        && els.is_some_and(|e| {
+                            can_join_selection(
+                                e,
+                                &tools.selected_ids,
+                                DEFAULT_JOIN_TOLERANCE_WORLD,
+                            )
+                        });
+                    let pos = if tools.selected_ids.len() == 1 {
+                        els.and_then(|e| {
+                            e.iter()
+                                .position(|el| el.id() == primary_id)
+                                .map(|idx| (idx + 1, e.len()))
+                        })
+                    } else {
+                        None
+                    };
+                    (fwd, bwd, pos, join)
+                };
+                let mut arrange_req: Option<ArrangeDirection> = None;
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let order_label = match order_pos {
+                        Some((pos, total)) => match lang {
+                            Language::English => format!("Order {pos}/{total}"),
+                            Language::Spanish => format!("Orden {pos}/{total}"),
+                        },
+                        None => lang.t("Order", "Orden").to_string(),
+                    };
+                    ui.label(
+                        RichText::new(order_label)
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                    )
+                    .on_hover_text(lang.t(
+                        "Z-order in layer (1 = back, N = front)",
+                        "Orden Z en la capa (1 = fondo, N = frente)",
+                    ));
+                    if ui
+                        .add_enabled(can_fwd, egui::Button::new("↑↑").small())
+                        .on_hover_text(lang.t(
+                            "Bring to Front (Ctrl+Shift+↑)",
+                            "Traer al frente (Ctrl+Shift+↑)",
+                        ))
+                        .clicked()
+                    {
+                        arrange_req = Some(ArrangeDirection::BringToFront);
+                    }
+                    if ui
+                        .add_enabled(can_fwd, egui::Button::new("↑").small())
+                        .on_hover_text(lang.t(
+                            "Bring Forward (Ctrl+↑)",
+                            "Traer adelante (Ctrl+↑)",
+                        ))
+                        .clicked()
+                    {
+                        arrange_req = Some(ArrangeDirection::BringForward);
+                    }
+                    if ui
+                        .add_enabled(can_bwd, egui::Button::new("↓").small())
+                        .on_hover_text(lang.t(
+                            "Send Backward (Ctrl+↓)",
+                            "Enviar atrás (Ctrl+↓)",
+                        ))
+                        .clicked()
+                    {
+                        arrange_req = Some(ArrangeDirection::SendBackward);
+                    }
+                    if ui
+                        .add_enabled(can_bwd, egui::Button::new("↓↓").small())
+                        .on_hover_text(lang.t(
+                            "Send to Back (Ctrl+Shift+↓)",
+                            "Enviar al fondo (Ctrl+Shift+↓)",
+                        ))
+                        .clicked()
+                    {
+                        arrange_req = Some(ArrangeDirection::SendToBack);
+                    }
+                });
+                if let Some(dir) = arrange_req {
+                    apply_arrange_selection(
+                        project,
+                        history,
+                        scene_idx,
+                        layer_idx,
+                        current_frame,
+                        &tools.selected_ids,
+                        dir,
+                    );
+                }
+                if can_join
+                    && ui
+                        .small_button(lang.t(
+                            "Join Paths (Ctrl+Shift+J)",
+                            "Unir trazos (Ctrl+Shift+J)",
+                        ))
+                        .on_hover_text(lang.t(
+                            "Merge touching endpoints of selected open paths into a single shape",
+                            "Fusiona los vértices cercanos de los trazos abiertos seleccionados en una sola forma",
+                        ))
+                        .clicked()
+                {
+                    let fill_on_close = tools.settings.build_fill();
+                    match apply_join_selected_paths(
+                        project,
+                        history,
+                        scene_idx,
+                        layer_idx,
+                        current_frame,
+                        &mut tools.selected_ids,
+                        fill_on_close,
+                        DEFAULT_JOIN_TOLERANCE_WORLD,
+                    ) {
+                        Some((_, closed)) if closed > 0 => {
+                            actions.status_message = Some(
+                                lang.t(
+                                    "Paths joined and closed into a single shape",
+                                    "Trazos unidos y cerrados en una sola forma",
+                                )
+                                .to_string(),
+                            );
+                        }
+                        Some(_) => {
+                            actions.status_message = Some(
+                                lang.t(
+                                    "Vertices merged into a single path",
+                                    "Vértices fusionados en un solo trazo",
+                                )
+                                .to_string(),
+                            );
+                        }
+                        None => {}
+                    }
+                }
 
                 let selected_el = project
                     .scenes
@@ -491,7 +686,7 @@ impl InspectorPanel {
                         let orig = tr;
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Transformación")
+                            RichText::new(lang.t("Transform", "Transformación"))
                                 .size(11.0)
                                 .color(tokens.text_secondary),
                         );
@@ -506,7 +701,7 @@ impl InspectorPanel {
                                 });
                                 ui.end_row();
 
-                                ui.label("Pivote");
+                                ui.label(lang.t("Pivot", "Pivote"));
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         egui::DragValue::new(&mut tr.pivot_x)
@@ -521,7 +716,7 @@ impl InspectorPanel {
                                 });
                                 ui.end_row();
 
-                                ui.label("Escala");
+                                ui.label(lang.t("Scale", "Escala"));
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         egui::DragValue::new(&mut tr.scale_x)
@@ -536,7 +731,7 @@ impl InspectorPanel {
                                 });
                                 ui.end_row();
 
-                                ui.label("Rotación");
+                                ui.label(lang.t("Rotation", "Rotación"));
                                 let mut deg = tr.rotation.to_degrees();
                                 if ui
                                     .add(egui::DragValue::new(&mut deg).speed(1.0).suffix("°"))
@@ -567,7 +762,7 @@ impl InspectorPanel {
                     {
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Estilo de forma")
+                            RichText::new(lang.t("Shape Style", "Estilo de forma"))
                                 .size(11.0)
                                 .color(tokens.text_secondary),
                         );
@@ -578,7 +773,7 @@ impl InspectorPanel {
                         // Fill toggle + color picker (works even if shape currently has no fill)
                         let mut has_fill = new_fill.is_some();
                         ui.horizontal(|ui| {
-                            if ui.checkbox(&mut has_fill, "Relleno").changed() {
+                            if ui.checkbox(&mut has_fill, lang.t("Fill", "Relleno")).changed() {
                                 new_fill = has_fill
                                     .then_some(FillStyle::Solid(tools.settings.fill_color));
                                 style_changed = true;
@@ -586,9 +781,11 @@ impl InspectorPanel {
                             if let Some(FillStyle::Solid(ref mut fill_ref)) = new_fill {
                                 style_changed |= color_ref_picker(
                                     ui,
+                                    lang,
                                     "",
                                     fill_ref,
                                     &project.library.swatches,
+                                    &used_colors,
                                 );
                             }
                         });
@@ -596,7 +793,7 @@ impl InspectorPanel {
                         // Stroke toggle + color picker + width slider
                         let mut has_stroke = new_stroke.is_some();
                         ui.horizontal(|ui| {
-                            if ui.checkbox(&mut has_stroke, "Trazo").changed() {
+                            if ui.checkbox(&mut has_stroke, lang.t("Stroke", "Trazo")).changed() {
                                 new_stroke = has_stroke.then(|| {
                                     tools.settings.build_stroke().unwrap_or_else(|| {
                                         StrokeStyle::new(tools.settings.stroke_color, 3.0)
@@ -607,9 +804,11 @@ impl InspectorPanel {
                             if let Some(ref mut st) = new_stroke {
                                 style_changed |= color_ref_picker(
                                     ui,
+                                    lang,
                                     "",
                                     &mut st.color,
                                     &project.library.swatches,
+                                    &used_colors,
                                 );
                             }
                         });
@@ -617,9 +816,11 @@ impl InspectorPanel {
                             style_changed |= ui
                                 .add(
                                     egui::Slider::new(&mut st.width, 0.5..=48.0)
-                                        .text("Grosor"),
+                                        .text(lang.t("Width", "Grosor")),
                                 )
                                 .changed();
+                            style_changed |= paint_cap_selector(ui, tokens, lang, &mut st.cap);
+                            style_changed |= paint_join_selector(ui, tokens, lang, &mut st.join);
                         }
 
                         // Close open path helper button
@@ -631,8 +832,11 @@ impl InspectorPanel {
                         if !is_closed
                             && shape.path.elements.len() >= 3
                             && ui
-                                .small_button("Cerrar forma")
-                                .on_hover_text("Cierra el trazado abierto para rellenarlo limpiamente")
+                                .small_button(lang.t("Close shape", "Cerrar forma"))
+                                .on_hover_text(lang.t(
+                                    "Closes the open path so it can be filled cleanly",
+                                    "Cierra el trazado abierto para rellenarlo limpiamente",
+                                ))
                                 .clicked()
                             && let Some((scene_id, layer_id)) =
                                 scene_layer_ids(project, scene_idx, layer_idx)
@@ -706,17 +910,20 @@ impl InspectorPanel {
                     if let DisplayElement::SymbolInstance(sym_inst) = &el {
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Instancia de Símbolo")
+                            RichText::new(lang.t("Symbol Instance", "Instancia de Símbolo"))
                                 .size(11.0)
                                 .color(tokens.text_secondary),
                         );
                         if let Some(sym) = project.library.symbols.get(&sym_inst.symbol_id) {
-                            ui.label(format!("Símbolo: {}", sym.name));
+                            ui.label(format!("{}: {}", lang.t("Symbol", "Símbolo"), sym.name));
                         }
                         ui.horizontal(|ui| {
                             if ui
-                                .small_button("Romper (Ctrl+B)")
-                                .on_hover_text("Descompone la instancia en formas vectoriales editables")
+                                .small_button(lang.t("Break Apart (Ctrl+B)", "Romper (Ctrl+B)"))
+                                .on_hover_text(lang.t(
+                                    "Decomposes the instance into editable vector shapes",
+                                    "Descompone la instancia en formas vectoriales editables",
+                                ))
                                 .clicked()
                                 && let Some((scene_id, layer_id)) =
                                     scene_layer_ids(project, scene_idx, layer_idx)
@@ -730,8 +937,11 @@ impl InspectorPanel {
                                 if history.execute(Box::new(cmd), project).is_ok() {
                                     tools.clear_selection();
                                     actions.status_message = Some(
-                                        "Instancia de símbolo descompuesta en formas editables"
-                                            .to_string(),
+                                        lang.t(
+                                            "Symbol instance broken apart into editable shapes",
+                                            "Instancia de símbolo descompuesta en formas editables",
+                                        )
+                                        .to_string(),
                                     );
                                 }
                             }
@@ -760,7 +970,7 @@ impl InspectorPanel {
                             if ui
                                 .selectable_label(
                                     matches!(playback, SymbolPlayback::SingleFrame { .. }),
-                                    "Fijo",
+                                    lang.t("Single", "Fijo"),
                                 )
                                 .clicked()
                             {
@@ -770,9 +980,9 @@ impl InspectorPanel {
                             }
                         });
                         if let SymbolPlayback::SingleFrame { ref mut frame } = playback {
-                            ui.add(egui::DragValue::new(frame).prefix("Fotograma: "));
+                            ui.add(egui::DragValue::new(frame).prefix(lang.t("Frame: ", "Fotograma: ")));
                         } else {
-                            ui.add(egui::DragValue::new(&mut first_frame).prefix("Inicio: "));
+                            ui.add(egui::DragValue::new(&mut first_frame).prefix(lang.t("Start: ", "Inicio: ")));
                         }
                         if (playback != sym_inst.playback || first_frame != sym_inst.first_frame)
                             && let Some(els) = project
@@ -788,6 +998,118 @@ impl InspectorPanel {
                             inst.first_frame = first_frame;
                         }
                     }
+
+                    if let DisplayElement::BitmapInstance(bmp) = &el {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(lang.t("Image / Bitmap", "Imagen / Bitmap"))
+                                .size(11.0)
+                                .color(tokens.text_secondary),
+                        );
+                        if let Some(meta) = project.library.bitmap_assets.get(&bmp.asset_id).cloned() {
+                            ui.label(
+                                RichText::new(format!("{} ({}×{} px)", meta.name, meta.width, meta.height))
+                                    .size(11.0)
+                                    .color(tokens.text_muted),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                for (mode, label) in [
+                                    (ImageFitMode::Contain, lang.t("Fit", "Ajustar")),
+                                    (ImageFitMode::Cover, lang.t("Fill", "Rellenar")),
+                                    (ImageFitMode::Stretch, lang.t("Stretch", "Estirar")),
+                                    (ImageFitMode::OriginalCentered, "1:1"),
+                                ] {
+                                    if ui.small_button(label).clicked()
+                                        && let Some((scene_id, layer_id)) =
+                                            scene_layer_ids(project, scene_idx, layer_idx)
+                                    {
+                                        let tr = compute_image_stage_transform(
+                                            meta.width,
+                                            meta.height,
+                                            project.settings.width,
+                                            project.settings.height,
+                                            mode,
+                                        );
+                                        let cmd = UpdateElementTransformCommand::new(
+                                            scene_id,
+                                            layer_id,
+                                            current_frame,
+                                            primary_id,
+                                            tr,
+                                        );
+                                        let _ = history.execute(Box::new(cmd), project);
+                                    }
+                                }
+                            });
+                        }
+
+                        let mut new_effect = bmp.color_effect;
+                        let mut new_blend = bmp.blend_mode;
+                        let mut opacity_pct = (new_effect.alpha.clamp(0.0, 1.0) * 100.0).round();
+                        let mut brightness_pct = (new_effect.brightness.clamp(-1.0, 1.0) * 100.0).round();
+                        let mut app_changed = false;
+
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut opacity_pct, 0.0..=100.0)
+                                    .suffix("%")
+                                    .text(lang.t("Opacity", "Opacidad")),
+                            )
+                            .changed()
+                        {
+                            new_effect.alpha = opacity_pct / 100.0;
+                            app_changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut brightness_pct, -100.0..=100.0)
+                                    .suffix("%")
+                                    .text(lang.t("Brightness", "Brillo")),
+                            )
+                            .changed()
+                        {
+                            new_effect.brightness = brightness_pct / 100.0;
+                            app_changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(lang.t("Blend:", "Fusión:"));
+                            egui::ComboBox::from_id_salt(("bmp_blend", bmp.id))
+                                .selected_text(format!("{new_blend:?}"))
+                                .show_ui(ui, |ui| {
+                                    for mode in [
+                                        BlendMode::Normal,
+                                        BlendMode::Multiply,
+                                        BlendMode::Screen,
+                                        BlendMode::Add,
+                                        BlendMode::Overlay,
+                                        BlendMode::Darken,
+                                        BlendMode::Lighten,
+                                    ] {
+                                        if ui
+                                            .selectable_label(new_blend == mode, format!("{mode:?}"))
+                                            .clicked()
+                                        {
+                                            new_blend = mode;
+                                            app_changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                        if app_changed
+                            && let Some((scene_id, layer_id)) =
+                                scene_layer_ids(project, scene_idx, layer_idx)
+                        {
+                            let cmd = UpdateElementAppearanceCommand::new(
+                                scene_id,
+                                layer_id,
+                                current_frame,
+                                primary_id,
+                                new_effect,
+                                new_blend,
+                            );
+                            let _ = history.execute(Box::new(cmd), project);
+                        }
+                    }
                 }
             });
         }
@@ -796,7 +1118,11 @@ impl InspectorPanel {
         section_card(
             ui,
             tokens,
-            &format!("HERRAMIENTA · {}", tools.active_tool.label().to_uppercase()),
+            &format!(
+                "{} · {}",
+                lang.t("TOOL", "HERRAMIENTA"),
+                tools.active_tool.label_for(lang).to_uppercase()
+            ),
             |ui| {
                 let shows_colors = matches!(
                     tools.active_tool,
@@ -808,33 +1134,175 @@ impl InspectorPanel {
                         | ToolKind::Selection
                 );
                 if shows_colors {
+                    // A. Interactive Live Visual Stroke Preview Box
+                    paint_visual_stroke_preview(
+                        ui,
+                        tokens,
+                        lang,
+                        tools,
+                        &project.library.swatches,
+                        project.settings.background_color,
+                    );
+                    ui.add_space(4.0);
+
+                    // B. Compact Color Rows (Stroke + Swap, then Fill)
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut tools.settings.use_stroke, "Trazo");
+                        ui.checkbox(&mut tools.settings.use_stroke, lang.t("Stroke", "Trazo"));
                         if tools.settings.use_stroke {
                             color_ref_picker(
                                 ui,
+                                lang,
                                 "",
                                 &mut tools.settings.stroke_color,
                                 &project.library.swatches,
+                                &used_colors,
                             );
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("⇄")
+                                .on_hover_text(lang.t(
+                                    "Swap stroke and fill colors",
+                                    "Intercambiar color de trazo y relleno",
+                                ))
+                                .clicked()
+                            {
+                                std::mem::swap(
+                                    &mut tools.settings.stroke_color,
+                                    &mut tools.settings.fill_color,
+                                );
+                            }
+                        });
                     });
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut tools.settings.use_fill, "Relleno");
+                        ui.checkbox(&mut tools.settings.use_fill, lang.t("Fill", "Relleno"));
                         if tools.settings.use_fill {
                             color_ref_picker(
                                 ui,
+                                lang,
                                 "",
                                 &mut tools.settings.fill_color,
                                 &project.library.swatches,
+                                &used_colors,
                             );
                         }
                     });
-                    if tools.settings.use_stroke {
+
+                    // C. Inline Quick Palette Swatch Strip
+                    paint_quick_swatch_strip(
+                        ui,
+                        tokens,
+                        lang,
+                        tools,
+                        &project.library.swatches,
+                        &used_colors,
+                    );
+
+                    // D. Visual Thickness Presets Row & Fine Slider
+                    if tools.active_tool == ToolKind::Brush {
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (min_w, max_w) in
+                                [(1.0_f64, 4.0_f64), (2.0, 8.0), (3.0, 14.0), (6.0, 24.0), (10.0, 36.0)]
+                            {
+                                let selected = (tools.settings.brush_config.min_width - min_w).abs()
+                                    < 0.4
+                                    && (tools.settings.brush_config.max_width - max_w).abs() < 0.8;
+                                let (chip_rect, chip_resp) =
+                                    ui.allocate_exact_size(vec2(38.0, 22.0), Sense::click());
+                                let p = ui.painter_at(chip_rect);
+                                p.rect_filled(
+                                    chip_rect,
+                                    CornerRadius::same(4),
+                                    if selected {
+                                        tokens.bg_hover
+                                    } else {
+                                        tokens.bg_panel
+                                    },
+                                );
+                                p.rect_stroke(
+                                    chip_rect,
+                                    CornerRadius::same(4),
+                                    Stroke::new(
+                                        if selected { 1.4 } else { 1.0 },
+                                        if selected {
+                                            tokens.accent
+                                        } else {
+                                            tokens.divider_color()
+                                        },
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                                let r = (max_w as f32 * 0.22).clamp(1.8, 7.5);
+                                p.circle_filled(chip_rect.center(), r, tokens.text_primary);
+                                if chip_resp
+                                    .on_hover_text(format!("{min_w:.0}–{max_w:.0} px"))
+                                    .clicked()
+                                {
+                                    tools.settings.brush_config.min_width = min_w;
+                                    tools.settings.brush_config.max_width = max_w;
+                                }
+                            }
+                        });
+                    } else if tools.settings.use_stroke {
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for preset in [1.0_f64, 2.0, 4.0, 8.0, 14.0, 24.0] {
+                                let selected = (tools.settings.stroke_width - preset).abs() < 0.35;
+                                let (chip_rect, chip_resp) =
+                                    ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
+                                let p = ui.painter_at(chip_rect);
+                                p.rect_filled(
+                                    chip_rect,
+                                    CornerRadius::same(4),
+                                    if selected {
+                                        tokens.bg_hover
+                                    } else {
+                                        tokens.bg_panel
+                                    },
+                                );
+                                p.rect_stroke(
+                                    chip_rect,
+                                    CornerRadius::same(4),
+                                    Stroke::new(
+                                        if selected { 1.4 } else { 1.0 },
+                                        if selected {
+                                            tokens.accent
+                                        } else {
+                                            tokens.divider_color()
+                                        },
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                                let line_w = (preset as f32 * 0.45).clamp(1.0, 10.0);
+                                let y = chip_rect.center().y;
+                                p.line_segment(
+                                    [pos2(chip_rect.left() + 6.0, y), pos2(chip_rect.right() - 6.0, y)],
+                                    Stroke::new(line_w, tokens.text_primary),
+                                );
+                                if chip_resp
+                                    .on_hover_text(format!("{preset:.0} px"))
+                                    .clicked()
+                                {
+                                    tools.settings.stroke_width = preset;
+                                }
+                            }
+                        });
                         ui.add(
                             egui::Slider::new(&mut tools.settings.stroke_width, 0.5..=48.0)
-                                .text("Grosor"),
+                                .text(lang.t("Width", "Grosor")),
                         );
+
+                        // E. Visual Cap & Join Selectors
+                        paint_cap_selector(ui, tokens, lang, &mut tools.settings.stroke_cap);
+                        if !matches!(tools.active_tool, ToolKind::Oval)
+                            && !(tools.active_tool == ToolKind::Line
+                                && tools.settings.line_mode == LineMode::Single)
+                        {
+                            paint_join_selector(ui, tokens, lang, &mut tools.settings.stroke_join);
+                        }
                     }
                 }
 
@@ -842,13 +1310,23 @@ impl InspectorPanel {
                     ToolKind::PaintBucket => {
                         color_ref_picker(
                             ui,
-                            "Relleno",
+                            lang,
+                            lang.t("Fill", "Relleno"),
                             &mut tools.settings.fill_color,
                             &project.library.swatches,
+                            &used_colors,
+                        );
+                        paint_quick_swatch_strip(
+                            ui,
+                            tokens,
+                            lang,
+                            tools,
+                            &project.library.swatches,
+                            &used_colors,
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Cierre de huecos")
+                            RichText::new(lang.t("Gap closing", "Cierre de huecos"))
                                 .size(11.0)
                                 .color(tokens.text_secondary),
                         );
@@ -862,14 +1340,15 @@ impl InspectorPanel {
                                 ui.selectable_value(
                                     &mut tools.settings.gap_close,
                                     preset,
-                                    preset.label(),
+                                    gap_close_label(preset, lang),
                                 );
                             }
                         });
                         ui.label(
-                            RichText::new(
+                            RichText::new(lang.t(
+                                "Click inside a shape or area enclosed by strokes.",
                                 "Haz clic dentro de una forma o área rodeada de trazos.",
-                            )
+                            ))
                             .size(11.0)
                             .color(tokens.text_muted),
                         );
@@ -877,34 +1356,34 @@ impl InspectorPanel {
                     ToolKind::Pencil => {
                         ui.checkbox(
                             &mut tools.settings.auto_close_pencil,
-                            "Auto-cerrar y rellenar trazos",
+                            lang.t("Auto-close & fill strokes", "Auto-cerrar y rellenar trazos"),
                         );
                         ui.add(
                             egui::Slider::new(&mut tools.settings.pencil_config.smoothing, 0.0..=0.95)
-                                .text("Estabilizador"),
+                                .text(lang.t("Stabilizer", "Estabilizador")),
                         );
                         ui.add(
                             egui::Slider::new(
                                 &mut tools.settings.pencil_config.fit_accuracy,
                                 0.2..=4.0,
                             )
-                            .text("Ajuste Bézier"),
+                            .text(lang.t("Bézier fit", "Ajuste Bézier")),
                         );
                     }
                     ToolKind::Brush => {
                         ui.add(
                             egui::Slider::new(&mut tools.settings.brush_config.min_width, 0.5..=24.0)
-                                .text("Ancho mín."),
+                                .text(lang.t("Min width", "Ancho mín.")),
                         );
                         ui.add(
                             egui::Slider::new(&mut tools.settings.brush_config.max_width, 1.0..=64.0)
-                                .text("Ancho máx."),
+                                .text(lang.t("Max width", "Ancho máx.")),
                         );
                     }
                     ToolKind::Rectangle => {
                         ui.add(
                             egui::Slider::new(&mut tools.settings.rect_corner_radius, 0.0..=64.0)
-                                .text("Radio esquina"),
+                                .text(lang.t("Corner radius", "Radio esquina")),
                         );
                     }
                     ToolKind::Eraser => {
@@ -912,27 +1391,149 @@ impl InspectorPanel {
                             ui.selectable_value(
                                 &mut tools.settings.eraser_mode,
                                 EraserMode::Normal,
-                                "Normal",
+                                lang.t("Normal", "Normal"),
                             );
                             ui.selectable_value(
                                 &mut tools.settings.eraser_mode,
                                 EraserMode::FillsOnly,
-                                "Rellenos",
+                                lang.t("Fills", "Rellenos"),
                             );
                             ui.selectable_value(
                                 &mut tools.settings.eraser_mode,
                                 EraserMode::StrokesOnly,
-                                "Trazos",
+                                lang.t("Strokes", "Trazos"),
                             );
                         });
                         ui.add(
                             egui::Slider::new(&mut tools.settings.eraser_radius, 2.0..=64.0)
-                                .text("Radio"),
+                                .text(lang.t("Radius", "Radio")),
                         );
                     }
                     ToolKind::Selection => {
                         ui.label(
-                            RichText::new("Arrastra bordes directamente para curvarlos")
+                            RichText::new(lang.t(
+                                "Click or drag to select and move whole objects. Use Subselection (A) to edit paths and vertices.",
+                                "Haz clic o arrastra para seleccionar y mover objetos completos. Usa Subselección (A) para editar trazos y vértices.",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::Subselection => {
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Drag anchors or Bézier handles, or pull any line segment to curve it.",
+                                "Arrastra nodos o manejadores Bézier, o tira de cualquier línea para curvarla.",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::Line => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.t("Mode:", "Modo:"))
+                                    .size(11.0)
+                                    .color(tokens.text_secondary),
+                            );
+                            if ui
+                                .selectable_label(
+                                    tools.settings.line_mode == LineMode::Single,
+                                    lang.t("Single", "Simple"),
+                                )
+                                .clicked()
+                                && tools.settings.line_mode != LineMode::Single
+                            {
+                                if tools.has_active_polyline() {
+                                    if tools.active_polyline_vertex_count() >= 2 {
+                                        let _ = tools.finish_polyline(
+                                            false,
+                                            project,
+                                            history,
+                                            scene_idx,
+                                            layer_idx,
+                                            current_frame,
+                                        );
+                                    } else {
+                                        tools.cancel_polyline();
+                                    }
+                                }
+                                tools.settings.line_mode = LineMode::Single;
+                            }
+                            if ui
+                                .selectable_label(
+                                    tools.settings.line_mode == LineMode::Polyline,
+                                    lang.t("Polyline", "Multilínea"),
+                                )
+                                .clicked()
+                            {
+                                tools.settings.line_mode = LineMode::Polyline;
+                            }
+                        });
+                        if tools.has_active_polyline() {
+                            let vcount = tools.active_polyline_vertex_count();
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                if ui
+                                    .add_enabled(
+                                        vcount >= 2,
+                                        egui::Button::new(
+                                            lang.t("Finish (Enter)", "Terminar (Enter)"),
+                                        )
+                                        .small(),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = tools.finish_polyline(
+                                        false,
+                                        project,
+                                        history,
+                                        scene_idx,
+                                        layer_idx,
+                                        current_frame,
+                                    );
+                                }
+                                if ui
+                                    .add_enabled(
+                                        vcount >= 3,
+                                        egui::Button::new(lang.t("Close", "Cerrar")).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = tools.finish_polyline(
+                                        true,
+                                        project,
+                                        history,
+                                        scene_idx,
+                                        layer_idx,
+                                        current_frame,
+                                    );
+                                }
+                                if ui
+                                    .small_button(lang.t("Undo pt", "Quitar pto"))
+                                    .clicked()
+                                {
+                                    tools.pop_polyline_vertex();
+                                }
+                                if ui.small_button(lang.t("Cancel", "Cancelar")).clicked() {
+                                    tools.cancel_polyline();
+                                }
+                            });
+                        }
+                        ui.add_space(2.0);
+                        let hint = match tools.settings.line_mode {
+                            LineMode::Single => lang.t(
+                                "Hold Shift for 45° snap. Use Subselection (A) to bend the line into a curve.",
+                                "Mantén Shift para ángulos de 45°. Usa Subselección (A) para curvar la línea.",
+                            ),
+                            LineMode::Polyline => lang.t(
+                                "Click to add points. Double-click, right-click or Enter to finish; click start to close; Backspace removes last point.",
+                                "Clic para añadir puntos. Doble clic, clic der. o Enter para terminar; clic en el inicio para cerrar; Retroceso quita el último punto.",
+                            ),
+                        };
+                        ui.label(
+                            RichText::new(hint)
                                 .size(11.0)
                                 .color(tokens.text_secondary),
                         );
@@ -942,6 +1543,234 @@ impl InspectorPanel {
             },
         );
 
+        // 2b. Active Layer Card (accessible even when the layer is locked)
+        let active_layer_snap = project.scenes.get(scene_idx).and_then(|s| {
+            let total_frames = s.timeline.total_frames().max(1);
+            let l = s.timeline.layers.get(layer_idx)?;
+            let bmp_info = l
+                .keyframe_at(current_frame)
+                .and_then(|(_, kf)| kf.content.as_vector())
+                .and_then(|els| {
+                    els.iter().find_map(|el| match el {
+                        DisplayElement::BitmapInstance(b) => Some((b.id, b.asset_id)),
+                        _ => None,
+                    })
+                });
+            Some((
+                s.id,
+                l.id,
+                l.name.clone(),
+                l.kind,
+                l.visible,
+                l.locked,
+                l.opacity,
+                l.total_frames(),
+                total_frames,
+                bmp_info,
+            ))
+        });
+        if let Some((
+            scene_id,
+            layer_id,
+            layer_name,
+            layer_kind,
+            layer_visible,
+            layer_locked,
+            layer_opacity,
+            layer_total_frames,
+            scene_total_frames,
+            bmp_info,
+        )) = active_layer_snap
+        {
+            section_card(ui, tokens, lang.t("ACTIVE LAYER", "CAPA ACTIVA"), |ui| {
+                let name_edit_id = ui.make_persistent_id(("inspector_active_layer_name", layer_id));
+                let has_focus = ui.ctx().memory(|m| m.has_focus(name_edit_id));
+                if self.layer_name_edit_id != Some(layer_id) || !has_focus {
+                    self.layer_name_edit_id = Some(layer_id);
+                    self.layer_name_buf = layer_name.clone();
+                }
+                ui.horizontal(|ui| {
+                    let edit_w = (ui.available_width() - 56.0).max(80.0);
+                    let te = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.layer_name_buf)
+                                .id(name_edit_id)
+                                .desired_width(edit_w),
+                        )
+                        .on_hover_text(lang.t(
+                            "Layer name (Enter to rename)",
+                            "Nombre de la capa (Enter para renombrar)",
+                        ));
+                    if te.lost_focus() {
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        if !esc {
+                            let trimmed = self.layer_name_buf.trim().to_string();
+                            if !trimmed.is_empty() && trimmed != layer_name {
+                                let cmd = UpdateLayerStateCommand::new(
+                                    scene_id,
+                                    layer_id,
+                                    LayerStateChange::Name(trimmed),
+                                );
+                                let _ = history.execute(Box::new(cmd), project);
+                            } else {
+                                self.layer_name_buf = layer_name.clone();
+                            }
+                        } else {
+                            self.layer_name_buf = layer_name.clone();
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let vis_lbl = if layer_visible { "👁" } else { "—" };
+                        if ui
+                            .small_button(vis_lbl)
+                            .on_hover_text(lang.t("Show / hide layer", "Mostrar / ocultar capa"))
+                            .clicked()
+                        {
+                            let cmd = UpdateLayerStateCommand::new(
+                                scene_id,
+                                layer_id,
+                                LayerStateChange::Visible(!layer_visible),
+                            );
+                            let _ = history.execute(Box::new(cmd), project);
+                        }
+                        let lock_lbl = if layer_locked { "🔒" } else { "🔓" };
+                        if ui
+                            .small_button(lock_lbl)
+                            .on_hover_text(lang.t("Lock / unlock layer", "Bloquear / desbloquear capa"))
+                            .clicked()
+                        {
+                            let cmd = UpdateLayerStateCommand::new(
+                                scene_id,
+                                layer_id,
+                                LayerStateChange::Locked(!layer_locked),
+                            );
+                            let _ = history.execute(Box::new(cmd), project);
+                        }
+                    });
+                });
+
+                if matches!(layer_kind, LayerKind::Normal | LayerKind::Guide) {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(
+                                layer_kind == LayerKind::Normal,
+                                lang.t("Normal", "Normal"),
+                            )
+                            .on_hover_text(lang.t(
+                                "Rendered in editor and included in exports",
+                                "Visible en el editor e incluida al exportar",
+                            ))
+                            .clicked()
+                            && layer_kind != LayerKind::Normal
+                        {
+                            let cmd = UpdateLayerStateCommand::new(
+                                scene_id,
+                                layer_id,
+                                LayerStateChange::Kind(LayerKind::Normal),
+                            );
+                            let _ = history.execute(Box::new(cmd), project);
+                        }
+                        if ui
+                            .selectable_label(
+                                layer_kind == LayerKind::Guide,
+                                lang.t("Guide (no export)", "Guía (no exporta)"),
+                            )
+                            .on_hover_text(lang.t(
+                                "Visible for drawing/tracing in editor, excluded from PNG/video exports",
+                                "Visible para dibujar/calcar en el editor, excluida de exportaciones PNG/video",
+                            ))
+                            .clicked()
+                            && layer_kind != LayerKind::Guide
+                        {
+                            let cmd = UpdateLayerStateCommand::new(
+                                scene_id,
+                                layer_id,
+                                LayerStateChange::Kind(LayerKind::Guide),
+                            );
+                            let _ = history.execute(Box::new(cmd), project);
+                        }
+                    });
+                }
+
+                let mut op_pct = (layer_opacity.clamp(0.0, 1.0) * 100.0).round();
+                if ui
+                    .add(
+                        egui::Slider::new(&mut op_pct, 0.0..=100.0)
+                            .suffix("%")
+                            .text(lang.t("Opacity", "Opacidad")),
+                    )
+                    .changed()
+                {
+                    let cmd = UpdateLayerStateCommand::new(
+                        scene_id,
+                        layer_id,
+                        LayerStateChange::Opacity(op_pct / 100.0),
+                    );
+                    let _ = history.execute(Box::new(cmd), project);
+                }
+
+                if layer_total_frames < scene_total_frames
+                    && ui
+                        .add_sized(
+                            vec2(ui.available_width(), 22.0),
+                            egui::Button::new(match lang {
+                                Language::English => {
+                                    format!("Extend to scene ({scene_total_frames}f)")
+                                }
+                                Language::Spanish => {
+                                    format!("Extender a la escena ({scene_total_frames}f)")
+                                }
+                            }),
+                        )
+                        .clicked()
+                {
+                    let cmd = ExtendLayerToFrameCommand::new(
+                        scene_id,
+                        layer_id,
+                        scene_total_frames,
+                    );
+                    let _ = history.execute(Box::new(cmd), project);
+                }
+
+                if let Some((bmp_el_id, asset_id)) = bmp_info
+                    && let Some(meta) = project.library.bitmap_assets.get(&asset_id).cloned()
+                {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(lang.t("Image fit", "Ajuste de imagen"))
+                            .size(10.5)
+                            .color(tokens.text_secondary),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for (mode, label) in [
+                            (ImageFitMode::Contain, lang.t("Fit", "Ajustar")),
+                            (ImageFitMode::Cover, lang.t("Fill", "Rellenar")),
+                            (ImageFitMode::Stretch, lang.t("Stretch", "Estirar")),
+                            (ImageFitMode::OriginalCentered, "1:1"),
+                        ] {
+                            if ui.small_button(label).clicked() {
+                                let tr = compute_image_stage_transform(
+                                    meta.width,
+                                    meta.height,
+                                    project.settings.width,
+                                    project.settings.height,
+                                    mode,
+                                );
+                                let cmd = UpdateElementTransformCommand::new(
+                                    scene_id,
+                                    layer_id,
+                                    current_frame,
+                                    bmp_el_id,
+                                    tr,
+                                );
+                                let _ = history.execute(Box::new(cmd), project);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
         // 3. Keyframe / Classic Tween + Visual Cubic Bezier Easing Curve Editor
         let kf_tween = project
             .scenes
@@ -950,9 +1779,9 @@ impl InspectorPanel {
             .and_then(|l| l.keyframe_at(current_frame))
             .map(|(_, kf)| kf.tween.clone());
         if let Some(current_tween_opt) = kf_tween {
-            section_card(ui, tokens, "INTERPOLACIÓN · CURVA EASE", |ui| {
+            section_card(ui, tokens, lang.t("TWEENING · EASE CURVE", "INTERPOLACIÓN · CURVA EASE"), |ui| {
                 let mut enabled = current_tween_opt.is_some();
-                if ui.checkbox(&mut enabled, "Classic Tween activo").changed()
+                if ui.checkbox(&mut enabled, lang.t("Classic Tween enabled", "Classic Tween activo")).changed()
                     && let Some((scene_id, layer_id)) =
                         scene_layer_ids(project, scene_idx, layer_idx)
                 {
@@ -971,7 +1800,7 @@ impl InspectorPanel {
                 if let Some(mut tween) = current_tween_opt {
                     let orig_tween = tween.clone();
                     ui.horizontal(|ui| {
-                        if ui.small_button("Lineal").clicked() {
+                        if ui.small_button(lang.t("Linear", "Lineal")).clicked() {
                             tween = TweenConfig::linear();
                         }
                         if ui.small_button("In").clicked() {
@@ -987,7 +1816,7 @@ impl InspectorPanel {
                     ui.add(
                         egui::DragValue::new(&mut tween.extra_rotations)
                             .range(-10..=10)
-                            .prefix("Giros extra: "),
+                            .prefix(lang.t("Extra spins: ", "Giros extra: ")),
                     );
 
                     draw_bezier_ease_editor(ui, tokens, &mut tween);
@@ -1010,8 +1839,8 @@ impl InspectorPanel {
             });
         }
 
-        // 4. Escenario (Stage) Card
-        section_card(ui, tokens, "ESCENARIO", |ui| {
+        // 4. Stage Card
+        section_card(ui, tokens, lang.t("STAGE", "ESCENARIO"), |ui| {
             let ratio_text = crate::document_dialog::format_aspect_ratio(
                 project.settings.width,
                 project.settings.height,
@@ -1070,7 +1899,7 @@ impl InspectorPanel {
                 let lock_txt = if self.lock_stage_aspect { "🔒" } else { "🔓" };
                 if ui
                     .selectable_label(self.lock_stage_aspect, lock_txt)
-                    .on_hover_text("Bloquear relación de aspecto")
+                    .on_hover_text(lang.t("Lock aspect ratio", "Bloquear relación de aspecto"))
                     .clicked()
                 {
                     self.lock_stage_aspect = !self.lock_stage_aspect;
@@ -1096,7 +1925,7 @@ impl InspectorPanel {
             });
 
             ui.horizontal(|ui| {
-                ui.label("Fondo:");
+                ui.label(lang.t("BG:", "Fondo:"));
                 let mut transparent = project.settings.background_color.a == 0;
                 ui.add_enabled_ui(!transparent, |ui| {
                     let mut c32 = rgba8_to_color32(project.settings.background_color);
@@ -1116,7 +1945,7 @@ impl InspectorPanel {
                 });
                 if ui
                     .checkbox(&mut transparent, "Transp.")
-                    .on_hover_text("Fondo transparente para sprites / alfa")
+                    .on_hover_text(lang.t("Transparent background for sprites / alpha", "Fondo transparente para sprites / alfa"))
                     .changed()
                 {
                     project.settings.background_color.a = if transparent { 0 } else { 255 };
@@ -1127,7 +1956,27 @@ impl InspectorPanel {
             if ui
                 .add_sized(
                     vec2(ui.available_width(), 24.0),
-                    egui::Button::new("Configurar documento... (Ctrl+J)"),
+                    egui::Button::new(lang.t("Background Image...", "Imagen de fondo...")),
+                )
+                .clicked()
+            {
+                actions.import_background_image = true;
+            }
+            ui.add_space(3.0);
+            if ui
+                .add_sized(
+                    vec2(ui.available_width(), 24.0),
+                    egui::Button::new(lang.t("Guide Image...", "Imagen guía...")),
+                )
+                .clicked()
+            {
+                actions.import_guide_image = true;
+            }
+            ui.add_space(4.0);
+            if ui
+                .add_sized(
+                    vec2(ui.available_width(), 24.0),
+                    egui::Button::new(lang.t("Document Settings... (Ctrl+J)", "Configurar documento... (Ctrl+J)")),
                 )
                 .clicked()
             {
@@ -1141,6 +1990,7 @@ impl InspectorPanel {
         &mut self,
         ui: &mut Ui,
         tokens: &ThemeTokens,
+        lang: Language,
         project: &mut Project,
         history: &mut CommandHistory,
         tools: &mut ToolController,
@@ -1171,14 +2021,15 @@ impl InspectorPanel {
                 .values()
                 .any(|sw| sw.source_link.is_some());
 
-        section_card(ui, tokens, "BIBLIOTECAS MAESTRAS", |ui| {
+        section_card(ui, tokens, lang.t("MASTER LIBRARIES", "BIBLIOTECAS MAESTRAS"), |ui| {
+            let local_lib_label = lang.t("Project Library", "Biblioteca del proyecto");
             let current_label = match self.library_source {
-                LibraryViewSource::Local => "Biblioteca del proyecto".to_string(),
+                LibraryViewSource::Local => local_lib_label.to_string(),
                 LibraryViewSource::External(id) => external_libraries
                     .iter()
                     .find(|l| l.id == id)
                     .map(|l| format!("🔗 {}", l.name))
-                    .unwrap_or_else(|| "Biblioteca del proyecto".to_string()),
+                    .unwrap_or_else(|| local_lib_label.to_string()),
             };
 
             egui::ComboBox::from_id_salt("celari_library_source_combo")
@@ -1188,7 +2039,7 @@ impl InspectorPanel {
                     ui.selectable_value(
                         &mut self.library_source,
                         LibraryViewSource::Local,
-                        "Biblioteca del proyecto",
+                        local_lib_label,
                     );
                     if !external_libraries.is_empty() {
                         ui.separator();
@@ -1205,15 +2056,21 @@ impl InspectorPanel {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui
-                    .small_button("+ Abrir externa...")
-                    .on_hover_text("Abrir un archivo .clr o .clrlib como biblioteca maestra reutilizable")
+                    .small_button(lang.t("+ Open external...", "+ Abrir externa..."))
+                    .on_hover_text(lang.t(
+                        "Open a .clr or .clrlib file as a reusable master library",
+                        "Abrir un archivo .clr o .clrlib como biblioteca maestra reutilizable",
+                    ))
                     .clicked()
                 {
                     actions.open_external_library = true;
                 }
                 if ui
-                    .small_button("Guardar maestra...")
-                    .on_hover_text("Exportar esta biblioteca como archivo maestro (.clrlib)")
+                    .small_button(lang.t("Save master...", "Guardar maestra..."))
+                    .on_hover_text(lang.t(
+                        "Export this library as a master library file (.clrlib)",
+                        "Exportar esta biblioteca como archivo maestro (.clrlib)",
+                    ))
                     .clicked()
                 {
                     actions.save_library_master = true;
@@ -1225,11 +2082,12 @@ impl InspectorPanel {
                 if ui
                     .add_sized(
                         vec2(ui.available_width(), 22.0),
-                        egui::Button::new("↻ Sincronizar enlazados"),
+                        egui::Button::new(lang.t("↻ Sync linked assets", "↻ Sincronizar enlazados")),
                     )
-                    .on_hover_text(
+                    .on_hover_text(lang.t(
+                        "Updates all linked symbols and swatches from their master files",
                         "Actualiza todos los símbolos y colores vinculados desde sus archivos maestros",
-                    )
+                    ))
                     .clicked()
                 {
                     actions.sync_all_external_libraries = true;
@@ -1241,12 +2099,12 @@ impl InspectorPanel {
         if let LibraryViewSource::External(ext_id) = self.library_source
             && let Some(ext) = external_libraries.iter().find(|l| l.id == ext_id)
         {
-            self.show_external_library_browser(ui, tokens, project, ext, actions);
+            self.show_external_library_browser(ui, tokens, lang, project, ext, actions);
             return;
         }
 
         // 1. Visual Linked Color Palette (Swatches)
-        section_card(ui, tokens, "PALETA DE COLORES", |ui| {
+        section_card(ui, tokens, lang.t("COLOR PALETTE", "PALETA DE COLORES"), |ui| {
             // Active target toggle + live Fill / Stroke chips
             let fill_c32 = rgba8_to_color32(tools.settings.fill_color.resolve(&project.library.swatches));
             let stroke_c32 =
@@ -1254,16 +2112,16 @@ impl InspectorPanel {
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Aplicar a:")
+                    RichText::new(lang.t("Apply to:", "Aplicar a:"))
                         .size(11.0)
                         .color(tokens.text_secondary),
                 );
                 let fill_selected = self.swatch_apply_target == SwatchApplyTarget::Fill;
-                if color_chip_toggle(ui, tokens, "Relleno", fill_c32, fill_selected) {
+                if color_chip_toggle(ui, tokens, lang.t("Fill", "Relleno"), fill_c32, fill_selected) {
                     self.swatch_apply_target = SwatchApplyTarget::Fill;
                 }
                 let stroke_selected = self.swatch_apply_target == SwatchApplyTarget::Stroke;
-                if color_chip_toggle(ui, tokens, "Trazo", stroke_c32, stroke_selected) {
+                if color_chip_toggle(ui, tokens, lang.t("Stroke", "Trazo"), stroke_c32, stroke_selected) {
                     self.swatch_apply_target = SwatchApplyTarget::Stroke;
                 }
             });
@@ -1273,20 +2131,24 @@ impl InspectorPanel {
             let mut swatches: Vec<ColorSwatch> =
                 project.library.swatches.values().cloned().collect();
             swatches.sort_by(|a, b| a.name.cmp(&b.name));
+            let used_colors = collect_project_custom_colors(project);
 
-            if swatches.is_empty() {
+            let tile_size = 28.0_f32;
+            let spacing = 6.0_f32;
+            let cols = ((ui.available_width() + spacing) / (tile_size + spacing))
+                .floor()
+                .max(4.0) as usize;
+
+            if swatches.is_empty() && used_colors.is_empty() {
                 ui.label(
-                    RichText::new("Sin colores guardados. Añade uno abajo.")
-                        .size(11.0)
-                        .color(tokens.text_muted),
+                    RichText::new(lang.t(
+                        "No saved colors. Add one below.",
+                        "Sin colores guardados. Añade uno abajo.",
+                    ))
+                    .size(11.0)
+                    .color(tokens.text_muted),
                 );
             } else {
-                let tile_size = 28.0_f32;
-                let spacing = 6.0_f32;
-                let cols = ((ui.available_width() + spacing) / (tile_size + spacing))
-                    .floor()
-                    .max(4.0) as usize;
-
                 for row in swatches.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = spacing;
@@ -1319,15 +2181,24 @@ impl InspectorPanel {
                                 StrokeKind::Inside,
                             );
 
-                            let tip = format!(
-                                "{} ({})\nClic: aplicar a {}\nClic derecho: editar",
-                                sw.name,
-                                format_hex_rgb(c32),
-                                match self.swatch_apply_target {
-                                    SwatchApplyTarget::Fill => "Relleno",
-                                    SwatchApplyTarget::Stroke => "Trazo",
-                                }
-                            );
+                            let target_name = match self.swatch_apply_target {
+                                SwatchApplyTarget::Fill => lang.t("Fill", "Relleno"),
+                                SwatchApplyTarget::Stroke => lang.t("Stroke", "Trazo"),
+                            };
+                            let tip = match lang {
+                                Language::English => format!(
+                                    "{} ({})\nClick: apply to {}\nRight-click: edit",
+                                    sw.name,
+                                    format_hex_rgb(c32),
+                                    target_name,
+                                ),
+                                Language::Spanish => format!(
+                                    "{} ({})\nClic: aplicar a {}\nClic derecho: editar",
+                                    sw.name,
+                                    format_hex_rgb(c32),
+                                    target_name,
+                                ),
+                            };
                             let resp = resp.on_hover_text(tip);
 
                             if resp.clicked() {
@@ -1372,7 +2243,7 @@ impl InspectorPanel {
                                     );
                                 });
                                 ui.separator();
-                                if ui.button("Aplicar a Relleno").clicked() {
+                                if ui.button(lang.t("Apply to Fill", "Aplicar a Relleno")).clicked() {
                                     tools.settings.fill_color = ColorRef::Swatch(sw_edit.id);
                                     tools.settings.use_fill = true;
                                     apply_swatch_to_selection(
@@ -1387,7 +2258,7 @@ impl InspectorPanel {
                                     );
                                     ui.close();
                                 }
-                                if ui.button("Aplicar a Trazo").clicked() {
+                                if ui.button(lang.t("Apply to Stroke", "Aplicar a Trazo")).clicked() {
                                     tools.settings.stroke_color = ColorRef::Swatch(sw_edit.id);
                                     tools.settings.use_stroke = true;
                                     apply_swatch_to_selection(
@@ -1407,6 +2278,161 @@ impl InspectorPanel {
                     });
                     ui.add_space(4.0);
                 }
+
+                if !used_colors.is_empty() {
+                    if !swatches.is_empty() {
+                        ui.separator();
+                    }
+                    ui.label(
+                        RichText::new(lang.t("In use in shapes", "En uso en figuras"))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                    );
+                    ui.add_space(4.0);
+                    for row in used_colors.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = spacing;
+                            for &c in row {
+                                let c32 = rgba8_to_color32(c);
+                                let color_ref = ColorRef::Literal(c);
+                                let is_active = match self.swatch_apply_target {
+                                    SwatchApplyTarget::Fill => {
+                                        tools.settings.fill_color == color_ref
+                                    }
+                                    SwatchApplyTarget::Stroke => {
+                                        tools.settings.stroke_color == color_ref
+                                    }
+                                };
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    vec2(tile_size, tile_size),
+                                    Sense::click(),
+                                );
+                                let painter = ui.painter_at(rect);
+                                painter.rect_filled(rect, CornerRadius::same(6), c32);
+                                let border = if is_active {
+                                    Stroke::new(2.0, tokens.accent)
+                                } else if resp.hovered() {
+                                    Stroke::new(1.5, tokens.text_primary)
+                                } else {
+                                    Stroke::new(1.0, tokens.divider_color())
+                                };
+                                painter.rect_stroke(
+                                    rect,
+                                    CornerRadius::same(6),
+                                    border,
+                                    StrokeKind::Inside,
+                                );
+
+                                let hex = c.to_hex_rgb();
+                                let target_name = match self.swatch_apply_target {
+                                    SwatchApplyTarget::Fill => lang.t("Fill", "Relleno"),
+                                    SwatchApplyTarget::Stroke => lang.t("Stroke", "Trazo"),
+                                };
+                                let tip = match lang {
+                                    Language::English => format!(
+                                        "{hex} (In use)\nClick: apply to {target_name}\nRight-click: save to palette"
+                                    ),
+                                    Language::Spanish => format!(
+                                        "{hex} (En uso)\nClic: aplicar a {target_name}\nClic derecho: guardar en paleta"
+                                    ),
+                                };
+                                let resp = resp.on_hover_text(tip);
+                                if resp.clicked() {
+                                    let is_fill =
+                                        self.swatch_apply_target == SwatchApplyTarget::Fill;
+                                    if is_fill {
+                                        tools.settings.fill_color = color_ref;
+                                        tools.settings.use_fill = true;
+                                    } else {
+                                        tools.settings.stroke_color = color_ref;
+                                        tools.settings.use_stroke = true;
+                                    }
+                                    apply_swatch_to_selection(
+                                        project,
+                                        history,
+                                        tools,
+                                        scene_idx,
+                                        layer_idx,
+                                        current_frame,
+                                        color_ref,
+                                        is_fill,
+                                    );
+                                }
+                                resp.context_menu(|ui| {
+                                    ui.set_min_width(185.0);
+                                    ui.horizontal(|ui| {
+                                        let (sw_rect, _) = ui
+                                            .allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                                        ui.painter_at(sw_rect).rect_filled(
+                                            sw_rect,
+                                            CornerRadius::same(2),
+                                            c32,
+                                        );
+                                        ui.label(RichText::new(&hex).monospace().strong().size(12.0));
+                                    });
+                                    ui.separator();
+                                    if ui
+                                        .button(lang.t("Apply to Fill", "Aplicar a Relleno"))
+                                        .clicked()
+                                    {
+                                        tools.settings.fill_color = color_ref;
+                                        tools.settings.use_fill = true;
+                                        apply_swatch_to_selection(
+                                            project,
+                                            history,
+                                            tools,
+                                            scene_idx,
+                                            layer_idx,
+                                            current_frame,
+                                            color_ref,
+                                            true,
+                                        );
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .button(lang.t("Apply to Stroke", "Aplicar a Trazo"))
+                                        .clicked()
+                                    {
+                                        tools.settings.stroke_color = color_ref;
+                                        tools.settings.use_stroke = true;
+                                        apply_swatch_to_selection(
+                                            project,
+                                            history,
+                                            tools,
+                                            scene_idx,
+                                            layer_idx,
+                                            current_frame,
+                                            color_ref,
+                                            false,
+                                        );
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .button(lang.t(
+                                            "Save to Palette (Linked)",
+                                            "Guardar en paleta (vinculado)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        let swatch = ColorSwatch {
+                                            id: ColorSwatchId::new(),
+                                            name: hex.clone(),
+                                            color: c,
+                                            source_link: None,
+                                        };
+                                        let _ = history.execute(
+                                            Box::new(AddSwatchCommand::new(swatch)),
+                                            project,
+                                        );
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
             }
 
             ui.separator();
@@ -1415,11 +2441,11 @@ impl InspectorPanel {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_swatch_name)
                         .desired_width(110.0)
-                        .hint_text("Nombre"),
+                        .hint_text(lang.t("Name", "Nombre")),
                 );
                 if ui
-                    .button("+ Añadir")
-                    .on_hover_text("Guardar color vinculado en la paleta")
+                    .button(lang.t("+ Add", "+ Añadir"))
+                    .on_hover_text(lang.t("Save linked color to palette", "Guardar color vinculado en la paleta"))
                     .clicked()
                 {
                     let swatch = ColorSwatch {
@@ -1436,8 +2462,11 @@ impl InspectorPanel {
                 }
             });
             if ui
-                .small_button("Guardar color activo")
-                .on_hover_text("Añade el color actual de Relleno/Trazo a la paleta")
+                .small_button(lang.t("Save active color", "Guardar color activo"))
+                .on_hover_text(lang.t(
+                    "Adds the current Fill/Stroke color to the palette",
+                    "Añade el color actual de Relleno/Trazo a la paleta",
+                ))
                 .clicked()
             {
                 let active_c = match self.swatch_apply_target {
@@ -1455,7 +2484,7 @@ impl InspectorPanel {
         });
 
         // 2. Symbols with Live Rendered Thumbnails
-        section_card(ui, tokens, "SÍMBOLOS", |ui| {
+        section_card(ui, tokens, lang.t("SYMBOLS", "SÍMBOLOS"), |ui| {
             let mut syms: Vec<(SymbolId, String, SymbolKind)> = project
                 .library
                 .symbols
@@ -1470,9 +2499,12 @@ impl InspectorPanel {
 
             if syms.is_empty() {
                 ui.label(
-                    RichText::new("Usa F8 o clic derecho sobre una selección para crear un símbolo.")
-                        .size(11.0)
-                        .color(tokens.text_muted),
+                    RichText::new(lang.t(
+                        "Use F8 or right-click a selection to create a symbol.",
+                        "Usa F8 o clic derecho sobre una selección para crear un símbolo.",
+                    ))
+                    .size(11.0)
+                    .color(tokens.text_muted),
                 );
             } else {
                 let thumb_bg = color32_to_rgba8(tokens.bg_panel);
@@ -1485,7 +2517,7 @@ impl InspectorPanel {
                         thumb_bg,
                     );
                     let kind_tag = match kind {
-                        SymbolKind::Graphic => "Gráfico",
+                        SymbolKind::Graphic => lang.t("Graphic", "Gráfico"),
                         SymbolKind::MovieClip => "Clip",
                     };
 
@@ -1535,7 +2567,10 @@ impl InspectorPanel {
                                 }
                                 thumb_resp
                                     .on_hover_cursor(egui::CursorIcon::Grab)
-                                    .on_hover_text("Arrastra al escenario para colocar una instancia");
+                                    .on_hover_text(lang.t(
+                                        "Drag onto the stage to place an instance",
+                                        "Arrastra al escenario para colocar una instancia",
+                                    ));
 
                                 ui.vertical(|ui| {
                                     let link_info = project
@@ -1548,7 +2583,10 @@ impl InspectorPanel {
                                                 .library
                                                 .external_library(link.library_id)
                                                 .map(|lib| format!("{} ({})", lib.name, lib.path))
-                                                .unwrap_or_else(|| "Biblioteca externa".to_string())
+                                                .unwrap_or_else(|| {
+                                                    lang.t("External library", "Biblioteca externa")
+                                                        .to_string()
+                                                })
                                         });
                                     ui.horizontal(|ui| {
                                         ui.label(
@@ -1563,7 +2601,10 @@ impl InspectorPanel {
                                                     .size(11.0)
                                                     .color(tokens.accent),
                                             )
-                                            .on_hover_text(format!("Enlazado a: {info}"));
+                                            .on_hover_text(format!(
+                                                "{}: {info}",
+                                                lang.t("Linked to", "Enlazado a")
+                                            ));
                                         }
                                     });
                                     ui.label(
@@ -1573,10 +2614,11 @@ impl InspectorPanel {
                                     );
                                     ui.horizontal(|ui| {
                                         if ui
-                                            .small_button("Instanciar")
-                                            .on_hover_text(
+                                            .small_button(lang.t("Place", "Instanciar"))
+                                            .on_hover_text(lang.t(
+                                                "Place a new instance on the stage",
                                                 "Colocar una nueva instancia en el escenario",
-                                            )
+                                            ))
                                             .clicked()
                                             && let Some((scene_id, layer_id)) =
                                                 scene_layer_ids(project, scene_idx, layer_idx)
@@ -1610,26 +2652,33 @@ impl InspectorPanel {
                                             if history.execute(Box::new(cmd), project).is_ok() {
                                                 tools.select_only(inst_id);
                                                 tools.active_tool = ToolKind::Selection;
-                                                actions.status_message = Some(format!(
-                                                    "Instancia de '{name}' añadida al escenario"
-                                                ));
+                                                actions.status_message = Some(match lang {
+                                                    Language::English => format!(
+                                                        "Instance of '{name}' added to stage"
+                                                    ),
+                                                    Language::Spanish => format!(
+                                                        "Instancia de '{name}' añadida al escenario"
+                                                    ),
+                                                });
                                             }
                                         }
                                         if link_info.is_some() {
                                             if ui
                                                 .small_button("↻")
-                                                .on_hover_text(
+                                                .on_hover_text(lang.t(
+                                                    "Sync this symbol from its master library",
                                                     "Sincronizar este símbolo desde su biblioteca maestra",
-                                                )
+                                                ))
                                                 .clicked()
                                             {
                                                 actions.sync_single_symbol = Some(sym_id);
                                             }
                                             if ui
                                                 .small_button("⊘")
-                                                .on_hover_text(
+                                                .on_hover_text(lang.t(
+                                                    "Unlink from master library (make local)",
                                                     "Desvincular de la biblioteca maestra (hacer local)",
-                                                )
+                                                ))
                                                 .clicked()
                                             {
                                                 actions.unlink_symbol = Some(sym_id);
@@ -1637,7 +2686,10 @@ impl InspectorPanel {
                                         }
                                         if ui
                                             .small_button("×")
-                                            .on_hover_text("Eliminar símbolo de la Biblioteca")
+                                            .on_hover_text(lang.t(
+                                                "Delete symbol from Library",
+                                                "Eliminar símbolo de la Biblioteca",
+                                            ))
                                             .clicked()
                                         {
                                             let _ = history.execute(
@@ -1656,7 +2708,13 @@ impl InspectorPanel {
 
         // 3. Audio Assets with Mini Waveform Previews
         section_card(ui, tokens, "AUDIO", |ui| {
-            if ui.button("Importar Audio (WAV/MP3/OGG/FLAC)...").clicked() {
+            if ui
+                .button(lang.t(
+                    "Import Audio (WAV/MP3/OGG/FLAC)...",
+                    "Importar Audio (WAV/MP3/OGG/FLAC)...",
+                ))
+                .clicked()
+            {
                 actions.import_audio = true;
             }
             let mut audio_list: Vec<_> = project.library.audio_assets.values().cloned().collect();
@@ -1693,8 +2751,11 @@ impl InspectorPanel {
         });
 
         // 4. Bitmap Assets with Image Thumbnails
-        section_card(ui, tokens, "IMÁGENES / BITMAPS", |ui| {
-            if ui.button("Importar Imagen (BMP/PPM)...").clicked() {
+        section_card(ui, tokens, lang.t("IMAGES / BITMAPS", "IMÁGENES / BITMAPS"), |ui| {
+            if ui
+                .button(lang.t("Import Image (PNG/JPG/WebP)...", "Importar Imagen (PNG/JPG/WebP)..."))
+                .clicked()
+            {
                 actions.import_bitmap = true;
             }
             self.bitmap_thumbs
@@ -1759,7 +2820,10 @@ impl InspectorPanel {
                             }
                             thumb_resp
                                 .on_hover_cursor(egui::CursorIcon::Grab)
-                                .on_hover_text("Arrastra al escenario para colocar la imagen");
+                                .on_hover_text(lang.t(
+                                    "Drag onto the stage to place the image",
+                                    "Arrastra al escenario para colocar la imagen",
+                                ));
 
                             ui.vertical(|ui| {
                                 ui.label(
@@ -1773,29 +2837,59 @@ impl InspectorPanel {
                                         .size(10.5)
                                         .color(tokens.text_muted),
                                 );
-                                if ui.small_button("Colocar").clicked()
-                                    && let Some((scene_id, layer_id)) =
-                                        scene_layer_ids(project, scene_idx, layer_idx)
-                                {
-                                    let bmp = BitmapInstance {
-                                        id: celari_model::ElementId::new(),
-                                        asset_id: meta.id,
-                                        transform: Transform2D::IDENTITY,
-                                        color_effect: ColorEffect::default(),
-                                        blend_mode: BlendMode::Normal,
-                                    };
-                                    let bmp_id = bmp.id;
-                                    let cmd = AddElementCommand::new(
-                                        scene_id,
-                                        layer_id,
-                                        current_frame,
-                                        DisplayElement::BitmapInstance(bmp),
-                                    );
-                                    if history.execute(Box::new(cmd), project).is_ok() {
-                                        tools.select_only(bmp_id);
-                                        tools.active_tool = ToolKind::Selection;
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.small_button(lang.t("Place", "Colocar")).clicked()
+                                        && let Some((scene_id, layer_id)) =
+                                            scene_layer_ids(project, scene_idx, layer_idx)
+                                    {
+                                        let bmp = BitmapInstance {
+                                            id: celari_model::ElementId::new(),
+                                            asset_id: meta.id,
+                                            transform: Transform2D::IDENTITY,
+                                            color_effect: ColorEffect::default(),
+                                            blend_mode: BlendMode::Normal,
+                                        };
+                                        let bmp_id = bmp.id;
+                                        let cmd = AddElementCommand::new(
+                                            scene_id,
+                                            layer_id,
+                                            current_frame,
+                                            DisplayElement::BitmapInstance(bmp),
+                                        );
+                                        if history.execute(Box::new(cmd), project).is_ok() {
+                                            tools.select_only(bmp_id);
+                                            tools.active_tool = ToolKind::Selection;
+                                        }
                                     }
-                                }
+                                    if ui
+                                        .small_button(lang.t("BG", "Fondo"))
+                                        .on_hover_text(lang.t(
+                                            "Place as locked background layer (exported)",
+                                            "Colocar como capa de fondo bloqueada (se exporta)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        actions.place_bitmap_role = Some((
+                                            meta.id,
+                                            ImagePlacementRole::Background,
+                                            ImageFitMode::Cover,
+                                        ));
+                                    }
+                                    if ui
+                                        .small_button(lang.t("Guide", "Guía"))
+                                        .on_hover_text(lang.t(
+                                            "Place as locked guide layer at 40% opacity (not exported)",
+                                            "Colocar como capa guía bloqueada al 40% de opacidad (no se exporta)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        actions.place_bitmap_role = Some((
+                                            meta.id,
+                                            ImagePlacementRole::Guide,
+                                            ImageFitMode::Contain,
+                                        ));
+                                    }
+                                });
                             });
                         });
                     });
@@ -1808,11 +2902,12 @@ impl InspectorPanel {
         &mut self,
         ui: &mut Ui,
         tokens: &ThemeTokens,
+        lang: Language,
         project: &Project,
         ext: &LoadedExternalLibrary,
         actions: &mut InspectorActions,
     ) {
-        section_card(ui, tokens, "EXPLORADOR MAESTRO", |ui| {
+        section_card(ui, tokens, lang.t("MASTER BROWSER", "EXPLORADOR MAESTRO"), |ui| {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(&ext.name)
@@ -1822,8 +2917,11 @@ impl InspectorPanel {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .small_button("Cerrar")
-                        .on_hover_text("Cerrar esta biblioteca externa de la vista")
+                        .small_button(lang.t("Close", "Cerrar"))
+                        .on_hover_text(lang.t(
+                            "Close this external library from view",
+                            "Cerrar esta biblioteca externa de la vista",
+                        ))
                         .clicked()
                     {
                         actions.close_external_library = Some(ext.id);
@@ -1839,28 +2937,39 @@ impl InspectorPanel {
             );
             ui.add_space(4.0);
 
-            ui.checkbox(&mut self.external_import_linked, "Importar enlazado (Maestra)")
-                .on_hover_text(
-                    "Si está activo, el símbolo importado guarda enlace a este archivo maestro para poder sincronizar cambios futuros.",
-                );
+            ui.checkbox(
+                &mut self.external_import_linked,
+                lang.t("Import linked (Master)", "Importar enlazado (Maestra)"),
+            )
+            .on_hover_text(lang.t(
+                "When enabled, the imported symbol keeps a link to this master file so future changes can be synced.",
+                "Si está activo, el símbolo importado guarda enlace a este archivo maestro para poder sincronizar cambios futuros.",
+            ));
 
             ui.add_space(4.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.external_search)
                     .desired_width(ui.available_width())
-                    .hint_text("Buscar símbolo..."),
+                    .hint_text(lang.t("Search symbol...", "Buscar símbolo...")),
             );
 
             if !ext.project.library.swatches.is_empty() {
                 ui.add_space(4.0);
                 if ui
-                    .small_button(format!(
-                        "Importar paleta de colores ({})",
-                        ext.project.library.swatches.len()
-                    ))
-                    .on_hover_text(
+                    .small_button(match lang {
+                        Language::English => format!(
+                            "Import color palette ({})",
+                            ext.project.library.swatches.len()
+                        ),
+                        Language::Spanish => format!(
+                            "Importar paleta de colores ({})",
+                            ext.project.library.swatches.len()
+                        ),
+                    })
+                    .on_hover_text(lang.t(
+                        "Imports all color swatches from this master library into the current project",
                         "Importa todas las muestras de color de esta biblioteca maestra al proyecto actual",
-                    )
+                    ))
                     .clicked()
                 {
                     actions.import_external_palette =
@@ -1869,7 +2978,7 @@ impl InspectorPanel {
             }
         });
 
-        section_card(ui, tokens, "SÍMBOLOS EN MAESTRA", |ui| {
+        section_card(ui, tokens, lang.t("SYMBOLS IN MASTER", "SÍMBOLOS EN MAESTRA"), |ui| {
             let query = self.external_search.trim().to_lowercase();
             let mut syms: Vec<(SymbolId, String, SymbolKind)> = ext
                 .project
@@ -1883,9 +2992,12 @@ impl InspectorPanel {
 
             if syms.is_empty() {
                 ui.label(
-                    RichText::new("No hay símbolos que coincidan en esta biblioteca.")
-                        .size(11.0)
-                        .color(tokens.text_muted),
+                    RichText::new(lang.t(
+                        "No matching symbols in this library.",
+                        "No hay símbolos que coincidan en esta biblioteca.",
+                    ))
+                    .size(11.0)
+                    .color(tokens.text_muted),
                 );
                 return;
             }
@@ -1902,7 +3014,7 @@ impl InspectorPanel {
                     .and_then(|lid| project.library.find_linked_symbol(lid, sym_id))
                     .is_some();
                 let kind_tag = match kind {
-                    SymbolKind::Graphic => "Gráfico",
+                    SymbolKind::Graphic => lang.t("Graphic", "Gráfico"),
                     SymbolKind::MovieClip => "Clip",
                 };
 
@@ -1921,7 +3033,7 @@ impl InspectorPanel {
                             );
                             if already_linked {
                                 ui.label(
-                                    RichText::new("🔗 Enlazado")
+                                    RichText::new(lang.t("🔗 Linked", "🔗 Enlazado"))
                                         .size(10.0)
                                         .color(tokens.accent),
                                 );
@@ -1934,10 +3046,11 @@ impl InspectorPanel {
                         );
                         ui.horizontal(|ui| {
                             if ui
-                                .small_button("Importar")
-                                .on_hover_text(
+                                .small_button(lang.t("Import", "Importar"))
+                                .on_hover_text(lang.t(
+                                    "Imports the symbol (and its dependencies) into the project library",
                                     "Importa el símbolo (y sus dependencias) a la biblioteca del proyecto",
-                                )
+                                ))
                                 .clicked()
                             {
                                 actions.import_external_symbol = Some((
@@ -1948,10 +3061,11 @@ impl InspectorPanel {
                                 ));
                             }
                             if ui
-                                .small_button("+ Escenario")
-                                .on_hover_text(
+                                .small_button(lang.t("+ Stage", "+ Escenario"))
+                                .on_hover_text(lang.t(
+                                    "Imports the symbol and places an instance in the current scene",
                                     "Importa el símbolo y coloca una instancia en la escena actual",
-                                )
+                                ))
                                 .clicked()
                             {
                                 actions.import_external_symbol = Some((
@@ -2025,6 +3139,664 @@ impl InspectorPanel {
     }
 }
 
+fn paint_visual_stroke_preview(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    lang: Language,
+    tools: &mut ToolController,
+    swatches: &HashMap<ColorSwatchId, ColorSwatch>,
+    stage_bg: celari_model::project::ColorRgba8,
+) {
+    let w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 68.0), Sense::click_and_drag());
+    if resp.dragged() {
+        let dx = f64::from(resp.drag_delta().x) * 0.25;
+        if tools.active_tool == ToolKind::Brush {
+            let next_max = (tools.settings.brush_config.max_width + dx).clamp(1.0, 64.0);
+            tools.settings.brush_config.max_width = next_max;
+            if tools.settings.brush_config.min_width > next_max {
+                tools.settings.brush_config.min_width = next_max;
+            }
+        } else {
+            tools.settings.stroke_width = (tools.settings.stroke_width + dx).clamp(0.5, 48.0);
+        }
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text(
+        lang.t(
+            "Drag horizontally to resize stroke",
+            "Arrastra horizontalmente para ajustar el grosor",
+        ),
+    );
+
+    let painter = ui.painter_at(rect);
+    if stage_bg.a < 255 {
+        let cell = 8.0_f32;
+        let c1 = Color32::from_rgb(0x2B, 0x30, 0x3B);
+        let c2 = Color32::from_rgb(0x3B, 0x42, 0x52);
+        let cols = (rect.width() / cell).ceil() as usize;
+        let rows = (rect.height() / cell).ceil() as usize;
+        for r in 0..rows {
+            for c in 0..cols {
+                let x0 = rect.left() + c as f32 * cell;
+                let y0 = rect.top() + r as f32 * cell;
+                let tile = Rect::from_min_max(
+                    pos2(x0, y0),
+                    pos2((x0 + cell).min(rect.right()), (y0 + cell).min(rect.bottom())),
+                );
+                painter.rect_filled(tile, CornerRadius::ZERO, if (r + c) % 2 == 0 { c1 } else { c2 });
+            }
+        }
+    } else {
+        painter.rect_filled(rect, CornerRadius::same(6), rgba8_to_color32(stage_bg));
+    }
+
+    let stroke_c32 = rgba8_to_color32(tools.settings.stroke_color.resolve(swatches));
+    let fill_c32 = rgba8_to_color32(tools.settings.fill_color.resolve(swatches));
+    let max_vis_w = rect.height() * 0.56;
+    let vis_w = (tools.settings.stroke_width as f32).clamp(0.8, max_vis_w);
+    let inner = rect.shrink2(vec2(22.0, 14.0));
+
+    let badge_text = match tools.active_tool {
+        ToolKind::Brush => {
+            let min_w = tools.settings.brush_config.min_width;
+            let max_w = tools.settings.brush_config.max_width;
+            let brush_c = if tools.settings.use_fill {
+                fill_c32
+            } else {
+                stroke_c32
+            };
+            let steps = 28usize;
+            let mut upper = Vec::with_capacity(steps + 1);
+            let mut lower = Vec::with_capacity(steps + 1);
+            let p0 = pos2(inner.left(), inner.center().y + 5.0);
+            let p1 = pos2(inner.left() + inner.width() * 0.35, inner.top() - 6.0);
+            let p2 = pos2(inner.left() + inner.width() * 0.65, inner.bottom() + 6.0);
+            let p3 = pos2(inner.right(), inner.center().y - 5.0);
+            let eval_cubic = |t: f32| -> Pos2 {
+                let u = 1.0 - t;
+                pos2(
+                    u * u * u * p0.x
+                        + 3.0 * u * u * t * p1.x
+                        + 3.0 * u * t * t * p2.x
+                        + t * t * t * p3.x,
+                    u * u * u * p0.y
+                        + 3.0 * u * u * t * p1.y
+                        + 3.0 * u * t * t * p2.y
+                        + t * t * t * p3.y,
+                )
+            };
+            let eval_tan = |t: f32| -> egui::Vec2 {
+                let u = 1.0 - t;
+                let tx = 3.0 * u * u * (p1.x - p0.x)
+                    + 6.0 * u * t * (p2.x - p1.x)
+                    + 3.0 * t * t * (p3.x - p2.x);
+                let ty = 3.0 * u * u * (p1.y - p0.y)
+                    + 6.0 * u * t * (p2.y - p1.y)
+                    + 3.0 * t * t * (p3.y - p2.y);
+                let v = vec2(tx, ty);
+                let len = v.length().max(1e-4);
+                v / len
+            };
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let c = eval_cubic(t);
+                let tan = eval_tan(t);
+                let normal = vec2(-tan.y, tan.x);
+                let pressure = (std::f32::consts::PI * t).sin().max(0.0);
+                let half_w = ((min_w + (max_w - min_w) * f64::from(pressure)) as f32 * 0.5)
+                    .clamp(0.6, max_vis_w * 0.5);
+                upper.push(c + normal * half_w);
+                lower.push(c - normal * half_w);
+            }
+            for i in 0..steps {
+                let quad = vec![upper[i], upper[i + 1], lower[i + 1], lower[i]];
+                painter.add(egui::Shape::convex_polygon(quad, brush_c, Stroke::NONE));
+            }
+            Some(format!("{min_w:.0}–{max_w:.0} px"))
+        }
+        ToolKind::Line => {
+            if tools.settings.line_mode == LineMode::Polyline {
+                let mid_y = inner.center().y;
+                let pts = [
+                    pos2(inner.left() + 6.0, mid_y + 10.0),
+                    pos2(inner.left() + inner.width() * 0.34, mid_y - 12.0),
+                    pos2(inner.left() + inner.width() * 0.66, mid_y + 10.0),
+                    pos2(inner.right() - 6.0, mid_y - 10.0),
+                ];
+                let seg_w = vis_w.min(14.0);
+                if tools.settings.stroke_cap == StrokeCap::Square {
+                    let ext = seg_w * 0.5;
+                    let d0 = (pts[1] - pts[0]).normalized();
+                    let d1 = (pts[3] - pts[2]).normalized();
+                    let mut draw_pts = pts.to_vec();
+                    draw_pts[0] -= d0 * ext;
+                    draw_pts[3] += d1 * ext;
+                    painter.add(egui::Shape::line(draw_pts, Stroke::new(seg_w, stroke_c32)));
+                } else {
+                    painter.add(egui::Shape::line(pts.to_vec(), Stroke::new(seg_w, stroke_c32)));
+                }
+                if tools.settings.stroke_cap == StrokeCap::Round {
+                    painter.circle_filled(pts[0], seg_w * 0.5, stroke_c32);
+                    painter.circle_filled(pts[3], seg_w * 0.5, stroke_c32);
+                }
+                for ep in pts {
+                    painter.circle_filled(ep, 2.2, Color32::WHITE);
+                    painter.circle_stroke(
+                        ep,
+                        2.2,
+                        Stroke::new(1.0, Color32::from_rgb(0x18, 0x1B, 0x22)),
+                    );
+                }
+            } else {
+                let p0 = pos2(inner.left() + 6.0, inner.center().y);
+                let p1 = pos2(inner.right() - 6.0, inner.center().y);
+                let (d0, d1) = match tools.settings.stroke_cap {
+                    StrokeCap::Butt => (p0, p1),
+                    StrokeCap::Round => (p0, p1),
+                    StrokeCap::Square => {
+                        let ext = vis_w * 0.5;
+                        (pos2(p0.x - ext, p0.y), pos2(p1.x + ext, p1.y))
+                    }
+                };
+                painter.line_segment([d0, d1], Stroke::new(vis_w, stroke_c32));
+                if tools.settings.stroke_cap == StrokeCap::Round {
+                    painter.circle_filled(p0, vis_w * 0.5, stroke_c32);
+                    painter.circle_filled(p1, vis_w * 0.5, stroke_c32);
+                }
+                for ep in [p0, p1] {
+                    painter.circle_filled(ep, 2.2, Color32::WHITE);
+                    painter.circle_stroke(ep, 2.2, Stroke::new(1.0, Color32::from_rgb(0x18, 0x1B, 0x22)));
+                }
+            }
+            Some(format!("{:.1} px", tools.settings.stroke_width))
+        }
+        ToolKind::Rectangle => {
+            if !tools.settings.use_stroke && !tools.settings.use_fill {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    lang.t("No stroke / fill", "Sin trazo ni relleno"),
+                    egui::FontId::proportional(11.0),
+                    tokens.text_muted,
+                );
+                None
+            } else {
+                let r = Rect::from_center_size(
+                    rect.center(),
+                    vec2(inner.width().min(92.0), (rect.height() - 26.0).max(22.0)),
+                );
+                let cr = (tools.settings.rect_corner_radius as f32 * 0.5).clamp(0.0, r.height() * 0.5);
+                if tools.settings.use_fill {
+                    painter.rect_filled(r, CornerRadius::same(cr as u8), fill_c32);
+                }
+                if tools.settings.use_stroke {
+                    painter.rect_stroke(
+                        r,
+                        CornerRadius::same(cr as u8),
+                        Stroke::new(vis_w.min(18.0), stroke_c32),
+                        StrokeKind::Middle,
+                    );
+                }
+                tools
+                    .settings
+                    .use_stroke
+                    .then(|| format!("{:.1} px", tools.settings.stroke_width))
+            }
+        }
+        ToolKind::Oval => {
+            if !tools.settings.use_stroke && !tools.settings.use_fill {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    lang.t("No stroke / fill", "Sin trazo ni relleno"),
+                    egui::FontId::proportional(11.0),
+                    tokens.text_muted,
+                );
+                None
+            } else {
+                let rx = (inner.width() * 0.36).min(48.0);
+                let ry = ((rect.height() - 24.0) * 0.5).max(12.0);
+                let center = rect.center();
+                let segs = 32usize;
+                let pts: Vec<Pos2> = (0..segs)
+                    .map(|i| {
+                        let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                        pos2(center.x + a.cos() * rx, center.y + a.sin() * ry)
+                    })
+                    .collect();
+                if tools.settings.use_fill {
+                    painter.add(egui::Shape::convex_polygon(pts.clone(), fill_c32, Stroke::NONE));
+                }
+                if tools.settings.use_stroke {
+                    let mut closed = pts;
+                    if let Some(&first) = closed.first() {
+                        closed.push(first);
+                    }
+                    painter.add(egui::Shape::line(closed, Stroke::new(vis_w.min(18.0), stroke_c32)));
+                }
+                tools
+                    .settings
+                    .use_stroke
+                    .then(|| format!("{:.1} px", tools.settings.stroke_width))
+            }
+        }
+        _ => {
+            if !tools.settings.use_stroke && !tools.settings.use_fill {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    lang.t("No stroke / fill", "Sin trazo ni relleno"),
+                    egui::FontId::proportional(11.0),
+                    tokens.text_muted,
+                );
+                None
+            } else {
+                if tools.settings.use_stroke {
+                    let p0 = pos2(inner.left(), inner.center().y + 6.0);
+                    let p1 = pos2(inner.left() + inner.width() * 0.33, inner.top() - 8.0);
+                    let p2 = pos2(inner.left() + inner.width() * 0.67, inner.bottom() + 8.0);
+                    let p3 = pos2(inner.right(), inner.center().y - 6.0);
+                    let steps = 28usize;
+                    let mut pts = Vec::with_capacity(steps + 1);
+                    for i in 0..=steps {
+                        let t = i as f32 / steps as f32;
+                        let u = 1.0 - t;
+                        pts.push(pos2(
+                            u * u * u * p0.x
+                                + 3.0 * u * u * t * p1.x
+                                + 3.0 * u * t * t * p2.x
+                                + t * t * t * p3.x,
+                            u * u * u * p0.y
+                                + 3.0 * u * u * t * p1.y
+                                + 3.0 * u * t * t * p2.y
+                                + t * t * t * p3.y,
+                        ));
+                    }
+                    if tools.settings.stroke_cap == StrokeCap::Square {
+                        let ext = vis_w * 0.5;
+                        let d0 = (pts[1] - pts[0]).normalized();
+                        let d1 = (pts[steps] - pts[steps - 1]).normalized();
+                        pts[0] -= d0 * ext;
+                        pts[steps] += d1 * ext;
+                    }
+                    painter.add(egui::Shape::line(pts, Stroke::new(vis_w, stroke_c32)));
+                    if tools.settings.stroke_cap == StrokeCap::Round {
+                        painter.circle_filled(p0, vis_w * 0.5, stroke_c32);
+                        painter.circle_filled(p3, vis_w * 0.5, stroke_c32);
+                    }
+                }
+                if tools.settings.use_fill {
+                    let dot = pos2(rect.left() + 12.0, rect.bottom() - 12.0);
+                    painter.circle_filled(dot, 5.5, fill_c32);
+                    painter.circle_stroke(dot, 5.5, Stroke::new(1.0, tokens.divider_color()));
+                }
+                tools
+                    .settings
+                    .use_stroke
+                    .then(|| format!("{:.1} px", tools.settings.stroke_width))
+            }
+        }
+    };
+
+    if let Some(txt) = badge_text {
+        let pill_pos = pos2(rect.right() - 6.0, rect.top() + 5.0);
+        let galley = painter.layout_no_wrap(txt, egui::FontId::monospace(9.5), tokens.text_primary);
+        let pill_rect = Rect::from_min_size(
+            pos2(pill_pos.x - galley.size().x - 8.0, pill_pos.y),
+            vec2(galley.size().x + 8.0, galley.size().y + 3.0),
+        );
+        painter.rect_filled(
+            pill_rect,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(19, 21, 26, 195),
+        );
+        painter.galley(pill_rect.min + vec2(4.0, 1.5), galley, tokens.text_primary);
+    }
+
+    let border_color = if resp.hovered() || resp.dragged() {
+        tokens.accent
+    } else {
+        tokens.divider_color()
+    };
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, border_color),
+        StrokeKind::Inside,
+    );
+}
+
+/// Collects all unique opaque custom (`ColorRef::Literal`) colors currently used by shapes
+/// across all scenes, layers, keyframes, and library symbols, excluding colors already stored
+/// as saved swatches in `project.library.swatches`.
+pub fn collect_project_custom_colors(project: &Project) -> Vec<ColorRgba8> {
+    let saved_colors: HashSet<ColorRgba8> = project
+        .library
+        .swatches
+        .values()
+        .map(|s| s.color)
+        .collect();
+    let mut seen: HashSet<ColorRgba8> = HashSet::new();
+    let mut out: Vec<ColorRgba8> = Vec::new();
+
+    let mut push_ref = |c_ref: ColorRef| {
+        if let ColorRef::Literal(c) = c_ref
+            && c.a > 0
+            && !saved_colors.contains(&c)
+            && seen.insert(c)
+        {
+            out.push(c);
+        }
+    };
+
+    let mut collect_from_shape = |shape: &celari_model::elements::VectorShape| {
+        match &shape.fill {
+            Some(FillStyle::Solid(c_ref)) => push_ref(*c_ref),
+            Some(FillStyle::LinearGradient { stops, .. })
+            | Some(FillStyle::RadialGradient { stops, .. }) => {
+                for stop in stops {
+                    push_ref(stop.color);
+                }
+            }
+            None => {}
+        }
+        if let Some(stroke) = &shape.stroke {
+            push_ref(stroke.color);
+        }
+    };
+
+    let mut collect_from_timeline = |timeline: &celari_model::timeline::Timeline| {
+        for layer in &timeline.layers {
+            for kf in layer.keyframes.values() {
+                if let KeyframeContent::Vector(elements) = &kf.content {
+                    for el in elements {
+                        match el {
+                            DisplayElement::VectorObject(group) => {
+                                for shape in &group.shapes {
+                                    collect_from_shape(shape);
+                                }
+                            }
+                            DisplayElement::PlanarCanvas(sg) => {
+                                for shape in sg.faces.iter().chain(sg.edges.iter()) {
+                                    collect_from_shape(shape);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    for scene in &project.scenes {
+        collect_from_timeline(&scene.timeline);
+    }
+
+    let mut symbols: Vec<_> = project.library.symbols.values().collect();
+    symbols.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.0.cmp(&b.id.0)));
+    for sym in symbols {
+        collect_from_timeline(&sym.timeline);
+    }
+
+    out
+}
+
+fn paint_quick_swatch_strip(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    lang: Language,
+    tools: &mut ToolController,
+    swatches: &HashMap<ColorSwatchId, ColorSwatch>,
+    used_colors: &[ColorRgba8],
+) {
+    if swatches.is_empty() && used_colors.is_empty() {
+        return;
+    }
+    let mut sorted: Vec<&ColorSwatch> = swatches.values().collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let fill_primary = matches!(tools.active_tool, ToolKind::Brush | ToolKind::PaintBucket);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        let entries = sorted
+            .into_iter()
+            .map(|sw| (ColorRef::Swatch(sw.id), sw.color, sw.name.clone()))
+            .chain(used_colors.iter().map(|&c| {
+                let hex = c.to_hex_rgb();
+                let label = match lang {
+                    Language::English => format!("{hex} (In use)"),
+                    Language::Spanish => format!("{hex} (En uso)"),
+                };
+                (ColorRef::Literal(c), c, label)
+            }));
+        for (color_ref, color, label) in entries {
+            let is_stroke = tools.settings.stroke_color == color_ref;
+            let is_fill = tools.settings.fill_color == color_ref;
+            let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, CornerRadius::same(4), rgba8_to_color32(color));
+            let border = if is_stroke || is_fill {
+                Stroke::new(1.8, tokens.accent)
+            } else if resp.hovered() {
+                Stroke::new(1.2, tokens.text_primary)
+            } else {
+                Stroke::new(1.0, tokens.divider_color())
+            };
+            painter.rect_stroke(rect, CornerRadius::same(4), border, StrokeKind::Inside);
+
+            let tip = if fill_primary {
+                match lang {
+                    Language::English => format!("{label} — Click: Fill · Right-click: Stroke"),
+                    Language::Spanish => format!("{label} — Clic: Relleno · Clic der.: Trazo"),
+                }
+            } else {
+                match lang {
+                    Language::English => format!("{label} — Click: Stroke · Right-click: Fill"),
+                    Language::Spanish => format!("{label} — Clic: Trazo · Clic der.: Relleno"),
+                }
+            };
+            let resp = resp.on_hover_text(tip);
+            let shift = ui.input(|i| i.modifiers.shift);
+            if resp.clicked() {
+                let to_fill = if fill_primary { !shift } else { shift };
+                if to_fill {
+                    tools.settings.fill_color = color_ref;
+                    tools.settings.use_fill = true;
+                } else {
+                    tools.settings.stroke_color = color_ref;
+                    tools.settings.use_stroke = true;
+                }
+            } else if resp.secondary_clicked() {
+                let to_fill = !fill_primary;
+                if to_fill {
+                    tools.settings.fill_color = color_ref;
+                    tools.settings.use_fill = true;
+                } else {
+                    tools.settings.stroke_color = color_ref;
+                    tools.settings.use_stroke = true;
+                }
+            }
+        }
+    });
+}
+
+fn paint_cap_selector(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    lang: Language,
+    cap: &mut StrokeCap,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(lang.t("Cap", "Extremo"))
+                .size(11.0)
+                .color(tokens.text_secondary),
+        );
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (value, tip) in [
+            (StrokeCap::Butt, lang.t("Butt", "Plano")),
+            (StrokeCap::Round, lang.t("Round", "Redondo")),
+            (StrokeCap::Square, lang.t("Square", "Cuadrado")),
+        ] {
+            let selected = *cap == value;
+            let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 24.0), Sense::click());
+            let p = ui.painter_at(rect);
+            p.rect_filled(
+                rect,
+                CornerRadius::same(4),
+                if selected {
+                    tokens.bg_hover
+                } else {
+                    tokens.bg_panel
+                },
+            );
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(
+                    if selected { 1.4 } else { 1.0 },
+                    if selected {
+                        tokens.accent
+                    } else {
+                        tokens.divider_color()
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            let y = rect.center().y;
+            let start = pos2(rect.left() + 6.0, y);
+            let end = pos2(rect.right() - 12.0, y);
+            let bar_w = 8.0_f32;
+            match value {
+                StrokeCap::Butt => {
+                    p.line_segment([start, end], Stroke::new(bar_w, tokens.text_primary));
+                }
+                StrokeCap::Round => {
+                    p.line_segment([start, end], Stroke::new(bar_w, tokens.text_primary));
+                    p.circle_filled(end, bar_w * 0.5, tokens.text_primary);
+                }
+                StrokeCap::Square => {
+                    p.line_segment(
+                        [start, pos2(end.x + bar_w * 0.5, y)],
+                        Stroke::new(bar_w, tokens.text_primary),
+                    );
+                }
+            }
+            p.circle_filled(end, 1.8, tokens.accent);
+            if resp.on_hover_text(tip).clicked() && *cap != value {
+                *cap = value;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn paint_join_selector(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    lang: Language,
+    join: &mut StrokeJoin,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(lang.t("Join", "Unión"))
+                .size(11.0)
+                .color(tokens.text_secondary),
+        );
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (value, tip) in [
+            (StrokeJoin::Miter, lang.t("Miter", "Inglete")),
+            (StrokeJoin::Round, lang.t("Round", "Redonda")),
+            (StrokeJoin::Bevel, lang.t("Bevel", "Bisel")),
+        ] {
+            let selected = *join == value;
+            let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 24.0), Sense::click());
+            let p = ui.painter_at(rect);
+            p.rect_filled(
+                rect,
+                CornerRadius::same(4),
+                if selected {
+                    tokens.bg_hover
+                } else {
+                    tokens.bg_panel
+                },
+            );
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(
+                    if selected { 1.4 } else { 1.0 },
+                    if selected {
+                        tokens.accent
+                    } else {
+                        tokens.divider_color()
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            let corner = pos2(rect.left() + 12.0, rect.top() + 8.0);
+            let right_end = pos2(rect.right() - 7.0, corner.y);
+            let bot_end = pos2(corner.x, rect.bottom() - 5.0);
+            let fg = tokens.text_primary;
+            let hw = 3.2_f32;
+            match value {
+                StrokeJoin::Miter => {
+                    let poly_outer = vec![
+                        pos2(corner.x - hw, corner.y - hw),
+                        pos2(right_end.x, corner.y - hw),
+                        pos2(right_end.x, corner.y + hw),
+                        pos2(corner.x + hw, corner.y + hw),
+                    ];
+                    let poly_down = vec![
+                        pos2(corner.x - hw, corner.y - hw),
+                        pos2(corner.x + hw, corner.y - hw),
+                        pos2(corner.x + hw, bot_end.y),
+                        pos2(corner.x - hw, bot_end.y),
+                    ];
+                    p.add(egui::Shape::convex_polygon(poly_outer, fg, Stroke::NONE));
+                    p.add(egui::Shape::convex_polygon(poly_down, fg, Stroke::NONE));
+                }
+                StrokeJoin::Round => {
+                    p.line_segment([corner, right_end], Stroke::new(hw * 2.0, fg));
+                    p.line_segment([corner, bot_end], Stroke::new(hw * 2.0, fg));
+                    p.circle_filled(corner, hw, fg);
+                }
+                StrokeJoin::Bevel => {
+                    let horiz = vec![
+                        pos2(corner.x, corner.y - hw),
+                        pos2(right_end.x, corner.y - hw),
+                        pos2(right_end.x, corner.y + hw),
+                        pos2(corner.x, corner.y + hw),
+                    ];
+                    let vert = vec![
+                        pos2(corner.x - hw, corner.y),
+                        pos2(corner.x + hw, corner.y),
+                        pos2(corner.x + hw, bot_end.y),
+                        pos2(corner.x - hw, bot_end.y),
+                    ];
+                    let chamfer = vec![
+                        pos2(corner.x - hw, corner.y),
+                        pos2(corner.x, corner.y - hw),
+                        pos2(corner.x + hw, corner.y + hw),
+                    ];
+                    p.add(egui::Shape::convex_polygon(horiz, fg, Stroke::NONE));
+                    p.add(egui::Shape::convex_polygon(vert, fg, Stroke::NONE));
+                    p.add(egui::Shape::convex_polygon(chamfer, fg, Stroke::NONE));
+                }
+            }
+            p.circle_filled(corner, 1.4, tokens.accent);
+            if resp.on_hover_text(tip).clicked() && *join != value {
+                *join = value;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
 fn section_card(ui: &mut Ui, tokens: &ThemeTokens, title: &str, body: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
         .fill(tokens.bg_elevated)
@@ -2032,7 +3804,9 @@ fn section_card(ui: &mut Ui, tokens: &ThemeTokens, title: &str, body: impl FnOnc
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.set_max_width(w);
             ui.label(
                 RichText::new(title)
                     .size(11.0)
@@ -2047,9 +3821,11 @@ fn section_card(ui: &mut Ui, tokens: &ThemeTokens, title: &str, body: impl FnOnc
 
 fn color_ref_picker(
     ui: &mut Ui,
+    lang: Language,
     label: &str,
     color_ref: &mut ColorRef,
     swatches: &HashMap<ColorSwatchId, ColorSwatch>,
+    used_colors: &[ColorRgba8],
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -2070,19 +3846,61 @@ fn color_ref_picker(
                 .unwrap_or_else(|| "🔗 Swatch".to_string()),
         };
         egui::ComboBox::from_id_salt(("color_ref_swatch", label, ui.next_auto_id()))
-            .width(105.0)
+            .width(88.0)
             .selected_text(RichText::new(tag).size(11.0))
             .show_ui(ui, |ui| {
                 let mut sorted: Vec<&ColorSwatch> = swatches.values().collect();
                 sorted.sort_by(|a, b| a.name.cmp(&b.name));
                 for sw in sorted {
-                    if ui
-                        .selectable_label(*color_ref == ColorRef::Swatch(sw.id), &sw.name)
-                        .clicked()
-                    {
-                        *color_ref = ColorRef::Swatch(sw.id);
-                        changed = true;
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                        ui.painter_at(r).rect_filled(
+                            r,
+                            CornerRadius::same(2),
+                            rgba8_to_color32(sw.color),
+                        );
+                        if ui
+                            .selectable_label(*color_ref == ColorRef::Swatch(sw.id), &sw.name)
+                            .clicked()
+                        {
+                            *color_ref = ColorRef::Swatch(sw.id);
+                            changed = true;
+                        }
+                    });
+                }
+                if !used_colors.is_empty() {
+                    if !swatches.is_empty() {
+                        ui.separator();
                     }
+                    ui.label(
+                        RichText::new(lang.t("In use", "En uso"))
+                            .size(10.5)
+                            .weak(),
+                    );
+                    for &c in used_colors {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                            ui.painter_at(r).rect_filled(
+                                r,
+                                CornerRadius::same(2),
+                                rgba8_to_color32(c),
+                            );
+                            if ui
+                                .selectable_label(*color_ref == ColorRef::Literal(c), c.to_hex_rgb())
+                                .clicked()
+                            {
+                                *color_ref = ColorRef::Literal(c);
+                                changed = true;
+                            }
+                        });
+                    }
+                }
+                if swatches.is_empty() && used_colors.is_empty() {
+                    ui.label(
+                        RichText::new(lang.t("No palette colors yet", "Sin colores en paleta"))
+                            .size(11.0)
+                            .weak(),
+                    );
                 }
             });
     });
@@ -2475,4 +4293,13 @@ pub(crate) fn render_symbol_thumbnail(
         [thumb_w as usize, thumb_h as usize],
         &pixels,
     ))
+}
+
+fn gap_close_label(size: GapCloseSize, lang: Language) -> &'static str {
+    match size {
+        GapCloseSize::None => lang.t("None", "Ninguno"),
+        GapCloseSize::Small => lang.t("Small", "Pequeño"),
+        GapCloseSize::Medium => lang.t("Medium", "Medio"),
+        GapCloseSize::Large => lang.t("Large", "Grande"),
+    }
 }

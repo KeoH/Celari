@@ -767,3 +767,104 @@ fn clr_save_load_roundtrip_and_version_check() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn layer_kind_extend_and_element_appearance_commands_roundtrip() {
+    let mut project = Project::new_default();
+    let mut history = CommandHistory::new();
+    let scene_id = project.scenes[0].id;
+    let layer_id = project.scenes[0].timeline.layers[0].id;
+
+    // 1. Toggle LayerKind Normal -> Guide -> Normal via Undo/Redo.
+    assert_eq!(project.scenes[0].timeline.layers[0].kind, LayerKind::Normal);
+    history
+        .execute(
+            Box::new(UpdateLayerStateCommand::new(
+                scene_id,
+                layer_id,
+                LayerStateChange::Kind(LayerKind::Guide),
+            )),
+            &mut project,
+        )
+        .unwrap();
+    assert_eq!(project.scenes[0].timeline.layers[0].kind, LayerKind::Guide);
+    history.undo(&mut project).unwrap();
+    assert_eq!(project.scenes[0].timeline.layers[0].kind, LayerKind::Normal);
+    history.redo(&mut project).unwrap();
+    assert_eq!(project.scenes[0].timeline.layers[0].kind, LayerKind::Guide);
+
+    // 2. ExtendLayerToFrameCommand extends last keyframe and undoes cleanly.
+    assert_eq!(project.scenes[0].timeline.layers[0].total_frames(), 1);
+    history
+        .execute(
+            Box::new(ExtendLayerToFrameCommand::new(scene_id, layer_id, 24)),
+            &mut project,
+        )
+        .unwrap();
+    assert_eq!(project.scenes[0].timeline.layers[0].total_frames(), 24);
+    history.undo(&mut project).unwrap();
+    assert_eq!(project.scenes[0].timeline.layers[0].total_frames(), 1);
+    history.redo(&mut project).unwrap();
+    assert_eq!(project.scenes[0].timeline.layers[0].total_frames(), 24);
+
+    // 3. UpdateElementAppearanceCommand updates BitmapInstance ColorEffect + BlendMode.
+    let asset_id = BitmapAssetId::new();
+    let bmp_id = ElementId::new();
+    let bmp = BitmapInstance {
+        id: bmp_id,
+        asset_id,
+        transform: Transform2D::IDENTITY,
+        color_effect: ColorEffect::default(),
+        blend_mode: BlendMode::Normal,
+    };
+    history
+        .execute(
+            Box::new(AddElementCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                DisplayElement::BitmapInstance(bmp),
+            )),
+            &mut project,
+        )
+        .unwrap();
+
+    let new_effect = ColorEffect {
+        alpha: 0.45,
+        brightness: -0.2,
+        tint_color: None,
+        tint_amount: 0.0,
+    };
+    history
+        .execute(
+            Box::new(UpdateElementAppearanceCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                bmp_id,
+                new_effect,
+                BlendMode::Multiply,
+            )),
+            &mut project,
+        )
+        .unwrap();
+
+    let check = |p: &Project| match &p.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+    {
+        DisplayElement::BitmapInstance(b) => (b.color_effect, b.blend_mode),
+        _ => panic!("expected BitmapInstance"),
+    };
+    assert_eq!(check(&project), (new_effect, BlendMode::Multiply));
+
+    history.undo(&mut project).unwrap();
+    assert_eq!(check(&project), (ColorEffect::default(), BlendMode::Normal));
+
+    history.redo(&mut project).unwrap();
+    assert_eq!(check(&project), (new_effect, BlendMode::Multiply));
+}

@@ -7,6 +7,7 @@ pub mod eraser;
 pub mod error;
 pub(crate) mod geom;
 pub mod paint_bucket;
+pub mod path_join;
 pub mod pencil;
 pub mod primitives;
 pub mod spatial;
@@ -24,6 +25,11 @@ pub use error::VectorError;
 pub use paint_bucket::{
     GapCloseSize, PaintBucketAction, PaintBucketHit, Phase3BPlanarFloodFillStub, PlanarFloodFill,
     apply_paint_bucket, find_fill_target, resolve_paint_bucket,
+};
+pub use path_join::{
+    EndpointEnd, JoinPathsReport, OpenPathEndpoints, can_close_open_subpath,
+    close_open_path_welding_ends, join_open_vector_groups, open_subpath_endpoints,
+    reverse_open_path, transform_serializable_path, weld_open_paths,
 };
 pub use pencil::{
     RawSample, StabilizerConfig, StrokeStabilizer, fit_polyline_to_bezpath, stabilize_and_fit,

@@ -5,6 +5,8 @@
 
 use egui::{Context, Key, Modifiers};
 
+use crate::i18n::Language;
+
 /// Active interactive tool in the left toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ToolKind {
@@ -36,17 +38,21 @@ impl ToolKind {
     ];
 
     pub fn label(self) -> &'static str {
+        self.label_for(Language::English)
+    }
+
+    pub fn label_for(self, lang: Language) -> &'static str {
         match self {
-            Self::Selection => "Selección",
-            Self::Subselection => "Subselección",
-            Self::FreeTransform => "Transformación Libre",
-            Self::Pencil => "Lápiz",
-            Self::Brush => "Pincel",
-            Self::Line => "Línea",
-            Self::Oval => "Óvalo",
-            Self::Rectangle => "Rectángulo",
-            Self::PaintBucket => "Bote de Pintura",
-            Self::Eraser => "Borrador",
+            Self::Selection => lang.t("Selection", "Selección"),
+            Self::Subselection => lang.t("Subselection", "Subselección"),
+            Self::FreeTransform => lang.t("Free Transform", "Transformación Libre"),
+            Self::Pencil => lang.t("Pencil", "Lápiz"),
+            Self::Brush => lang.t("Brush", "Pincel"),
+            Self::Line => lang.t("Line", "Línea"),
+            Self::Oval => lang.t("Oval", "Óvalo"),
+            Self::Rectangle => lang.t("Rectangle", "Rectángulo"),
+            Self::PaintBucket => lang.t("Paint Bucket", "Bote de Pintura"),
+            Self::Eraser => lang.t("Eraser", "Borrador"),
         }
     }
 
@@ -66,7 +72,11 @@ impl ToolKind {
     }
 
     pub fn tooltip(self) -> String {
-        format!("{} ({})", self.label(), self.shortcut_key())
+        self.tooltip_for(Language::English)
+    }
+
+    pub fn tooltip_for(self, lang: Language) -> String {
+        format!("{} ({})", self.label_for(lang), self.shortcut_key())
     }
 }
 
@@ -84,6 +94,11 @@ pub enum ShortcutAction {
     ConvertToSymbol,
     DuplicateSelection,
     BreakApartSymbol,
+    JoinPaths,
+    BringToFront,
+    BringForward,
+    SendBackward,
+    SendToBack,
     ToggleOnionSkin,
     ToggleFocusMode,
     Undo,
@@ -113,9 +128,20 @@ pub fn resolve_key_shortcut(
             Key::S => return Some(ShortcutAction::SaveProject),
             Key::O => return Some(ShortcutAction::OpenProject),
             Key::N => return Some(ShortcutAction::NewProject),
+            Key::J if modifiers.shift => {
+                return (!text_editing).then_some(ShortcutAction::JoinPaths);
+            }
             Key::J => return Some(ShortcutAction::DocumentSettings),
             Key::D if !text_editing => return Some(ShortcutAction::DuplicateSelection),
             Key::B if !text_editing => return Some(ShortcutAction::BreakApartSymbol),
+            Key::ArrowUp if !text_editing && modifiers.shift => {
+                return Some(ShortcutAction::BringToFront);
+            }
+            Key::ArrowUp if !text_editing => return Some(ShortcutAction::BringForward),
+            Key::ArrowDown if !text_editing && modifiers.shift => {
+                return Some(ShortcutAction::SendToBack);
+            }
+            Key::ArrowDown if !text_editing => return Some(ShortcutAction::SendBackward),
             _ => {}
         }
     }
@@ -175,8 +201,11 @@ pub fn collect_frame_shortcuts(ctx: &Context) -> (Vec<ShortcutAction>, bool) {
                 ..
             } = event
             {
-                // Allow key repeat for frame stepping (, / .) and undo/redo, skip repeat for toggles/tools.
-                let allow_repeat = matches!(key, Key::Comma | Key::Period | Key::Z | Key::Y);
+                // Allow key repeat for frame stepping (, / .), undo/redo, and z-order stepping.
+                let allow_repeat = matches!(
+                    key,
+                    Key::Comma | Key::Period | Key::Z | Key::Y | Key::ArrowUp | Key::ArrowDown
+                );
                 if *repeat && !allow_repeat {
                     continue;
                 }

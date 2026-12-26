@@ -178,6 +178,40 @@ fn shortcuts_enforce_audit_c03_and_flash_keymap() {
         resolve_key_shortcut(Key::S, ctrl, false),
         Some(ShortcutAction::SaveProject)
     );
+    assert_eq!(
+        resolve_key_shortcut(Key::J, ctrl, false),
+        Some(ShortcutAction::DocumentSettings)
+    );
+    let ctrl_shift = Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Modifiers::NONE
+    };
+    assert_eq!(
+        resolve_key_shortcut(Key::J, ctrl_shift, false),
+        Some(ShortcutAction::JoinPaths)
+    );
+    assert_eq!(resolve_key_shortcut(Key::J, ctrl_shift, true), None);
+    assert_eq!(
+        resolve_key_shortcut(Key::ArrowUp, ctrl, false),
+        Some(ShortcutAction::BringForward)
+    );
+    assert_eq!(
+        resolve_key_shortcut(Key::ArrowDown, ctrl, false),
+        Some(ShortcutAction::SendBackward)
+    );
+    assert_eq!(
+        resolve_key_shortcut(Key::ArrowUp, ctrl_shift, false),
+        Some(ShortcutAction::BringToFront)
+    );
+    assert_eq!(
+        resolve_key_shortcut(Key::ArrowDown, ctrl_shift, false),
+        Some(ShortcutAction::SendToBack)
+    );
+    assert_eq!(resolve_key_shortcut(Key::ArrowUp, ctrl, true), None);
+    assert_eq!(resolve_key_shortcut(Key::ArrowDown, ctrl, true), None);
+    assert_eq!(resolve_key_shortcut(Key::ArrowUp, ctrl_shift, true), None);
+    assert_eq!(resolve_key_shortcut(Key::ArrowDown, ctrl_shift, true), None);
 
     // Suppress tool keys when editing text.
     assert_eq!(resolve_key_shortcut(Key::V, none, true), None);
@@ -220,8 +254,8 @@ fn headless_app_tools_curve_bend_paint_eraser_symbol_and_clr_roundtrip() {
     assert!(committed);
     assert_eq!(app.tools.selected_ids.len(), 1);
 
-    // 2. Direct curve edge bending (`V` Selection on top edge x=200, y=100)
-    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Selection));
+    // 2. Direct curve edge bending (`A` Subselection on top edge x=200, y=100)
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Subselection));
     app.tools.on_pointer_down(
         Point::new(200.0, 100.0),
         false,
@@ -1176,10 +1210,10 @@ fn scene_panel_management_and_undo_redo_work_end_to_end() {
 
     app.handle_scene_action(ScenePanelAction::DuplicateScene(1));
     assert_eq!(app.project.scenes.len(), 3);
-    assert_eq!(app.project.scenes[2].name, "Intro (copia)");
+    assert_eq!(app.project.scenes[2].name, "Intro (copy)");
 
     app.handle_scene_action(ScenePanelAction::ReorderScene { from: 2, to: 0 });
-    assert_eq!(app.project.scenes[0].name, "Intro (copia)");
+    assert_eq!(app.project.scenes[0].name, "Intro (copy)");
     assert_eq!(app.scene_idx, 0);
 
     app.handle_scene_action(ScenePanelAction::DeleteScene(0));
@@ -1351,4 +1385,1537 @@ fn external_master_library_import_sync_unlink_and_clr_roundtrip() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn language_defaults_to_english_switches_to_spanish_and_persists_preferences() {
+    use crate::i18n::{AppPreferences, Language, load_preferences_from, save_preferences_to};
+    use crate::scene_panel::ScenePanelAction;
+
+    let mut app = CelariApp::new_headless();
+    assert_eq!(app.language, Language::English);
+    assert_eq!(ToolKind::Selection.label_for(app.language), "Selection");
+    assert_eq!(ToolKind::PaintBucket.label_for(app.language), "Paint Bucket");
+    assert_eq!(
+        ThemeMode::GrafitoSuave.label_for(app.language),
+        "Soft Graphite"
+    );
+
+    // Switch to Spanish and verify labels & scene actions follow the selected language.
+    app.set_language(Language::Spanish);
+    assert_eq!(app.language, Language::Spanish);
+    assert_eq!(ToolKind::Selection.label_for(app.language), "Selección");
+    assert_eq!(
+        ToolKind::PaintBucket.label_for(app.language),
+        "Bote de Pintura"
+    );
+    assert_eq!(
+        ThemeMode::GrafitoSuave.label_for(app.language),
+        "Grafito Suave"
+    );
+
+    app.handle_scene_action(ScenePanelAction::AddScene);
+    assert_eq!(app.project.scenes[1].name, "Escena 2");
+
+    // Verify code parsing & native names.
+    assert_eq!(Language::from_code("en"), Some(Language::English));
+    assert_eq!(Language::from_code("ES"), Some(Language::Spanish));
+    assert_eq!(Language::from_code("es-ES"), Some(Language::Spanish));
+    assert_eq!(Language::from_code("unknown"), None);
+    assert_eq!(Language::English.native_name(), "English");
+    assert_eq!(Language::Spanish.native_name(), "Español");
+
+    // Verify preferences persistence roundtrip on disk.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "celari_prefs_test_{}",
+        celari_model::ElementId::new()
+    ));
+    let prefs_path = tmp_dir.join("preferences.json");
+    assert_eq!(load_preferences_from(&prefs_path).language, Language::English);
+
+    let prefs = AppPreferences {
+        language: Language::Spanish,
+    };
+    save_preferences_to(&prefs_path, &prefs).expect("save preferences");
+    assert_eq!(load_preferences_from(&prefs_path), prefs);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+fn make_solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("write png header");
+        let pixels = rgba.repeat((width * height) as usize);
+        writer.write_image_data(&pixels).expect("write png pixels");
+    }
+    out
+}
+
+#[test]
+fn compute_image_stage_transform_all_fit_modes() {
+    use crate::app::{ImageFitMode, compute_image_stage_transform};
+
+    // Landscape 400x200 image on 1000x1000 stage.
+    let contain = compute_image_stage_transform(400, 200, 1000, 1000, ImageFitMode::Contain);
+    assert!((contain.scale_x - 2.5).abs() < 1e-6);
+    assert!((contain.scale_y - 2.5).abs() < 1e-6);
+    assert!((contain.x - 0.0).abs() < 1e-6);
+    assert!((contain.y - 250.0).abs() < 1e-6);
+
+    let cover = compute_image_stage_transform(400, 200, 1000, 1000, ImageFitMode::Cover);
+    assert!((cover.scale_x - 5.0).abs() < 1e-6);
+    assert!((cover.scale_y - 5.0).abs() < 1e-6);
+    assert!((cover.x - (-500.0)).abs() < 1e-6);
+    assert!((cover.y - 0.0).abs() < 1e-6);
+
+    let stretch = compute_image_stage_transform(400, 200, 1000, 1000, ImageFitMode::Stretch);
+    assert!((stretch.scale_x - 2.5).abs() < 1e-6);
+    assert!((stretch.scale_y - 5.0).abs() < 1e-6);
+    assert!((stretch.x - 0.0).abs() < 1e-6);
+    assert!((stretch.y - 0.0).abs() < 1e-6);
+
+    let orig = compute_image_stage_transform(400, 200, 1000, 1000, ImageFitMode::OriginalCentered);
+    assert!((orig.scale_x - 1.0).abs() < 1e-6);
+    assert!((orig.scale_y - 1.0).abs() < 1e-6);
+    assert!((orig.x - 300.0).abs() < 1e-6);
+    assert!((orig.y - 400.0).abs() < 1e-6);
+
+    // Portrait 200x400 image on 1920x1080 stage.
+    let p_contain = compute_image_stage_transform(200, 400, 1920, 1080, ImageFitMode::Contain);
+    assert!((p_contain.scale_x - 2.7).abs() < 1e-6);
+    assert!((p_contain.scale_y - 2.7).abs() < 1e-6);
+    assert!((p_contain.x - (1920.0 - 540.0) * 0.5).abs() < 1e-6);
+    assert!((p_contain.y - 0.0).abs() < 1e-6);
+}
+
+#[test]
+fn import_png_as_background_and_guide_end_to_end() {
+    use celari_model::timeline::LayerKind;
+    use celari_model::{load_project, save_project};
+    use celari_render::{CpuRenderer, StageRenderOptions};
+    use celari_timeline::evaluate_scene;
+
+    use crate::app::{ImageFitMode, ImagePlacementRole};
+
+    let mut app = CelariApp::new_headless();
+    app.project.settings.width = 400;
+    app.project.settings.height = 200;
+
+    // 1. Import solid red PNG and place as Background (Cover).
+    let bg_png = make_solid_png(200, 200, [255, 0, 0, 255]);
+    let bg_id = app
+        .import_bitmap_bytes("bg.png".to_string(), Some("png"), bg_png)
+        .expect("import bg png");
+    let bg_layer_id = app
+        .place_bitmap_as_role(bg_id, ImagePlacementRole::Background, ImageFitMode::Cover)
+        .expect("place bg");
+
+    assert_eq!(app.project.scenes[0].timeline.layers.len(), 2);
+    let bg_layer = &app.project.scenes[0].timeline.layers[0];
+    assert_eq!(bg_layer.id, bg_layer_id);
+    assert_eq!(bg_layer.kind, LayerKind::Normal);
+    assert!(bg_layer.locked);
+    assert!((bg_layer.opacity - 1.0).abs() < 1e-6);
+    // Active layer focus stayed on the unlocked normal drawing layer (now at index 1).
+    assert_eq!(app.timeline_panel.active_layer_idx, 1);
+    assert!(!app.project.scenes[0].timeline.layers[1].locked);
+
+    let bg_el = &bg_layer.keyframe_at(0).unwrap().1.content.as_vector().unwrap()[0];
+    let DisplayElement::BitmapInstance(bg_bmp) = bg_el else {
+        panic!("expected BitmapInstance on background layer");
+    };
+    assert!((bg_bmp.transform.scale_x - 2.0).abs() < 1e-6);
+    assert!((bg_bmp.transform.y - (-100.0)).abs() < 1e-6);
+
+    // Undo/redo background insertion.
+    app.handle_shortcut(ShortcutAction::Undo);
+    assert_eq!(app.project.scenes[0].timeline.layers.len(), 1);
+    app.handle_shortcut(ShortcutAction::Redo);
+    assert_eq!(app.project.scenes[0].timeline.layers.len(), 2);
+    app.timeline_panel.active_layer_idx = 1;
+
+    // 2. Import solid blue PNG and place as Guide (Contain).
+    let guide_png = make_solid_png(100, 200, [0, 0, 255, 255]);
+    let guide_id = app
+        .import_bitmap_bytes("sketch.png".to_string(), Some("png"), guide_png)
+        .expect("import guide png");
+    let guide_layer_id = app
+        .place_bitmap_as_role(guide_id, ImagePlacementRole::Guide, ImageFitMode::Contain)
+        .expect("place guide");
+
+    // Layers must be ordered: [0] Background, [1] Guide, [2] Layer 1 (active drawing layer).
+    let layers = &app.project.scenes[0].timeline.layers;
+    assert_eq!(layers.len(), 3);
+    assert_eq!(layers[0].id, bg_layer_id);
+    assert_eq!(layers[1].id, guide_layer_id);
+    assert_eq!(layers[1].kind, LayerKind::Guide);
+    assert!(layers[1].locked);
+    assert!((layers[1].opacity - 0.40).abs() < 1e-5);
+    assert_eq!(layers[2].kind, LayerKind::Normal);
+    assert!(!layers[2].locked);
+    assert_eq!(app.timeline_panel.active_layer_idx, 2);
+
+    // Verify Contain transform centers the 100x200 image at x=150, y=0, scale=1.0.
+    let guide_el = &layers[1].keyframe_at(0).unwrap().1.content.as_vector().unwrap()[0];
+    let DisplayElement::BitmapInstance(guide_bmp) = guide_el else {
+        panic!("expected BitmapInstance on guide layer");
+    };
+    assert!((guide_bmp.transform.scale_x - 1.0).abs() < 1e-6);
+    assert!((guide_bmp.transform.x - 150.0).abs() < 1e-6);
+    assert!((guide_bmp.transform.y - 0.0).abs() < 1e-6);
+
+    // 3. Save to .clr and reload verifying both PNG bitmaps roundtrip cleanly.
+    let dir = temp_test_dir("bg_guide_png");
+    let path = dir.join("scene_bg_guide.clr");
+    save_project(&path, &app.project, &app.assets).expect("save .clr");
+
+    let (reloaded_project, reloaded_assets) = load_project(&path).expect("load .clr");
+    let mut reloaded = CelariApp::new_headless();
+    reloaded.project = reloaded_project;
+    reloaded.assets = reloaded_assets;
+    reloaded.rebuild_runtime_caches();
+
+    assert_eq!(reloaded.bitmaps.len(), 2);
+    assert_eq!(reloaded.bitmaps[&bg_id].width, 200);
+    assert_eq!(reloaded.bitmaps[&guide_id].width, 100);
+
+    // 4. Render with CpuRenderer: editor shows blended guide, export excludes guide.
+    let eval = evaluate_scene(&reloaded.project, 0, 0).expect("evaluate scene");
+    let mut cpu = CpuRenderer::new(400, 200).expect("cpu renderer");
+
+    let editor_px = cpu
+        .render_to_premul_rgba8(
+            &eval,
+            None,
+            Some(&reloaded.bitmaps),
+            &StageRenderOptions::editor_default(),
+        )
+        .expect("render editor");
+    let export_px = cpu
+        .render_to_premul_rgba8(
+            &eval,
+            None,
+            Some(&reloaded.bitmaps),
+            &StageRenderOptions::export(false),
+        )
+        .expect("render export");
+
+    let idx = (100 * 400 + 200) * 4; // center of stage (200, 100)
+    assert!(
+        editor_px[idx + 2] > 60 && editor_px[idx] < 200,
+        "expected blue guide blended over red bg in editor, got {:?}",
+        &editor_px[idx..idx + 4]
+    );
+    assert_eq!(
+        &export_px[idx..idx + 4],
+        &[255, 0, 0, 255],
+        "expected pure red background with guide excluded in export"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn line_tool_curved_with_subselection_promotes_to_cubic_with_handles_and_undo() {
+    use celari_model::elements::{PathElement, StrokeCap, StrokeJoin};
+    use kurbo::{CubicBez, ParamCurve};
+
+    use crate::tools::NodePointKind;
+
+    let mut app = CelariApp::new_headless();
+    app.tools.settings.stroke_width = 10.0;
+    app.tools.settings.stroke_cap = StrokeCap::Square;
+    app.tools.settings.stroke_join = StrokeJoin::Bevel;
+
+    // 1. Draw a horizontal line with the Line tool.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Line));
+    app.tools.on_pointer_down(
+        Point::new(100.0, 200.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools.on_pointer_drag(
+        Point::new(400.0, 200.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.1,
+    );
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .expect("commit line")
+    );
+
+    let get_shape = |p: &celari_model::Project| match &p.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+    {
+        DisplayElement::VectorObject(g) => g.shapes[0].clone(),
+        _ => panic!("expected VectorObject"),
+    };
+
+    let line_shape = get_shape(&app.project);
+    let st = line_shape.stroke.as_ref().expect("line stroke");
+    assert_eq!(st.width, 10.0);
+    assert_eq!(st.cap, StrokeCap::Square);
+    assert_eq!(st.join, StrokeJoin::Bevel);
+    assert_eq!(
+        line_shape.path.elements,
+        vec![
+            PathElement::MoveTo([100.0, 200.0]),
+            PathElement::LineTo([400.0, 200.0]),
+        ]
+    );
+
+    // 2. Switch to Subselection (A): verify 2 anchors and 1 bendable midpoint cue.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Subselection));
+    let ov = app.tools.build_overlay(&app.project, 0, 0, 0);
+    assert_eq!(ov.subselection_nodes.len(), 2);
+    assert_eq!(ov.subselection_line_midpoints.len(), 1);
+    assert!((ov.subselection_line_midpoints[0].x - 250.0).abs() < 1e-6);
+    assert!((ov.subselection_line_midpoints[0].y - 200.0).abs() < 1e-6);
+
+    // Hover on the thick stroke body registers hovered_edge.
+    app.tools
+        .on_hover(Point::new(250.0, 204.0), 8.0, &app.project, 0, 0, 0);
+    assert!(app.tools.hovered_edge.is_some());
+
+    // 3. Pull line downward from midpoint to bend into a cubic Bezier curve.
+    app.tools.on_pointer_down(
+        Point::new(250.0, 200.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.2,
+    );
+    app.tools.on_pointer_drag(
+        Point::new(250.0, 280.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.3,
+    );
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .expect("commit bend")
+    );
+
+    let bent_shape = get_shape(&app.project);
+    let [p0, c1, c2, p3] = match bent_shape.path.elements.as_slice() {
+        [PathElement::MoveTo(p0), PathElement::CurveTo(c1, c2, p3)] => [*p0, *c1, *c2, *p3],
+        other => panic!("expected MoveTo + CurveTo after Subselection bend, got {other:?}"),
+    };
+    assert_eq!(p0, [100.0, 200.0]);
+    assert_eq!(p3, [400.0, 200.0]);
+    let mid_eval = CubicBez::new(
+        (p0[0], p0[1]),
+        (c1[0], c1[1]),
+        (c2[0], c2[1]),
+        (p3[0], p3[1]),
+    )
+    .eval(0.5);
+    assert!(
+        mid_eval.y > 265.0,
+        "expected curved midpoint near y=280, got {}",
+        mid_eval.y
+    );
+
+    let ov_bent = app.tools.build_overlay(&app.project, 0, 0, 0);
+    assert_eq!(ov_bent.subselection_nodes.len(), 4);
+    assert!(ov_bent.subselection_line_midpoints.is_empty());
+
+    // 4. Drag Control1 handle to create an S-curve.
+    let ctrl1_node = ov_bent
+        .subselection_nodes
+        .iter()
+        .find(|n| n.node_ref.kind == NodePointKind::Control1)
+        .expect("Control1 handle")
+        .world_pos;
+    app.tools.on_pointer_down(
+        ctrl1_node,
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.4,
+    );
+    app.tools.on_pointer_drag(
+        Point::new(180.0, 120.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.5,
+    );
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .expect("commit handle drag")
+    );
+
+    let s_shape = get_shape(&app.project);
+    match s_shape.path.elements.as_slice() {
+        [PathElement::MoveTo(_), PathElement::CurveTo(nc1, _, _)] => {
+            assert!((nc1[0] - 180.0).abs() < 1e-6);
+            assert!((nc1[1] - 120.0).abs() < 1e-6);
+        }
+        other => panic!("expected cubic after Control1 drag, got {other:?}"),
+    }
+
+    // 5. Drag start anchor by (+20, +10): outgoing handle c1 must move with it.
+    app.tools.on_pointer_down(
+        Point::new(100.0, 200.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.6,
+    );
+    app.tools.on_pointer_drag(
+        Point::new(120.0, 210.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.7,
+    );
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .expect("commit anchor drag")
+    );
+
+    let moved_shape = get_shape(&app.project);
+    match moved_shape.path.elements.as_slice() {
+        [PathElement::MoveTo(np0), PathElement::CurveTo(nc1, _, _)] => {
+            assert!((np0[0] - 120.0).abs() < 1e-6);
+            assert!((np0[1] - 210.0).abs() < 1e-6);
+            assert!((nc1[0] - 200.0).abs() < 1e-6);
+            assert!((nc1[1] - 130.0).abs() < 1e-6);
+        }
+        other => panic!("expected cubic after anchor drag, got {other:?}"),
+    }
+
+    // 6. Undo 3 times reverts cleanly to the original straight line.
+    app.handle_shortcut(ShortcutAction::Undo);
+    app.handle_shortcut(ShortcutAction::Undo);
+    app.handle_shortcut(ShortcutAction::Undo);
+    assert_eq!(
+        get_shape(&app.project).path.elements,
+        vec![
+            PathElement::MoveTo([100.0, 200.0]),
+            PathElement::LineTo([400.0, 200.0]),
+        ]
+    );
+}
+
+#[test]
+fn line_polyline_mode_draw_close_and_bend_segments_with_subselection() {
+    use celari_model::elements::{PathElement, StrokeJoin};
+    use crate::tools::LineMode;
+
+    let mut app = CelariApp::new_headless();
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Line));
+    app.tools.settings.line_mode = LineMode::Polyline;
+    app.tools.settings.stroke_width = 6.0;
+    app.tools.settings.stroke_join = StrokeJoin::Miter;
+
+    let click = |app: &mut CelariApp, x: f64, y: f64, t: f64| {
+        app.tools.on_pointer_down(
+            Point::new(x, y),
+            false,
+            8.0,
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            t,
+        )
+    };
+
+    // 1. Open 3-segment polyline + Backspace vertex undo + Enter finish.
+    click(&mut app, 50.0, 100.0, 0.0);
+    click(&mut app, 200.0, 100.0, 0.5);
+    click(&mut app, 300.0, 220.0, 1.0);
+    click(&mut app, 420.0, 180.0, 1.5);
+    assert!(app.tools.has_active_polyline());
+    assert_eq!(app.tools.active_polyline_vertex_count(), 4);
+
+    // Backspace pops last vertex instead of deleting canvas elements.
+    app.handle_shortcut(ShortcutAction::DeleteSelection);
+    assert_eq!(app.tools.active_polyline_vertex_count(), 3);
+
+    click(&mut app, 350.0, 100.0, 2.0);
+    assert_eq!(app.tools.active_polyline_vertex_count(), 4);
+
+    // Enter finishes polyline without toggling playback.
+    app.handle_shortcut(ShortcutAction::PlayPause);
+    assert!(!app.is_playing);
+    assert!(!app.tools.has_active_polyline());
+
+    let get_shape = |p: &celari_model::Project, idx: usize| match &p.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[idx]
+    {
+        DisplayElement::VectorObject(g) => g.shapes[0].clone(),
+        _ => panic!("expected VectorObject"),
+    };
+
+    let s0 = get_shape(&app.project, 0);
+    assert!(s0.fill.is_none());
+    assert_eq!(s0.stroke.as_ref().unwrap().join, StrokeJoin::Miter);
+    assert_eq!(
+        s0.path.elements,
+        vec![
+            PathElement::MoveTo([50.0, 100.0]),
+            PathElement::LineTo([200.0, 100.0]),
+            PathElement::LineTo([300.0, 220.0]),
+            PathElement::LineTo([350.0, 100.0]),
+        ]
+    );
+
+    // 2. Edit individual segments with Subselection (A).
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Subselection));
+    let ov0 = app.tools.build_overlay(&app.project, 0, 0, 0);
+    assert_eq!(ov0.subselection_nodes.len(), 4);
+    assert_eq!(ov0.subselection_line_midpoints.len(), 3);
+
+    // Bend segment 0 from (125, 100) down to (125, 160).
+    click(&mut app, 125.0, 100.0, 2.5);
+    app.tools
+        .on_pointer_drag(Point::new(125.0, 160.0), false, &mut app.project, 0, 0, 0, 2.6);
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .expect("bend seg 0")
+    );
+    let ov1 = app.tools.build_overlay(&app.project, 0, 0, 0);
+    assert_eq!(ov1.subselection_line_midpoints.len(), 2);
+    assert!(matches!(
+        get_shape(&app.project, 0).path.elements[1],
+        PathElement::CurveTo(_, _, _)
+    ));
+
+    // Bend segment 1 from (250, 160) to (280, 120).
+    click(&mut app, 250.0, 160.0, 3.0);
+    app.tools
+        .on_pointer_drag(Point::new(280.0, 120.0), false, &mut app.project, 0, 0, 0, 3.1);
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .expect("bend seg 1")
+    );
+    let ov2 = app.tools.build_overlay(&app.project, 0, 0, 0);
+    assert_eq!(ov2.subselection_line_midpoints.len(), 1);
+    let before_move = get_shape(&app.project, 0).path.elements;
+    let (old_c2, old_c1) = match (&before_move[1], &before_move[2]) {
+        (PathElement::CurveTo(_, c2, _), PathElement::CurveTo(c1, _, _)) => (*c2, *c1),
+        other => panic!("expected two CurveTo segments, got {other:?}"),
+    };
+
+    // Drag shared vertex (200, 100) by (+15, -10): both tangent handles shift with it.
+    click(&mut app, 200.0, 100.0, 3.5);
+    app.tools
+        .on_pointer_drag(Point::new(215.0, 90.0), false, &mut app.project, 0, 0, 0, 3.6);
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .expect("drag shared vertex")
+    );
+    let after_move = get_shape(&app.project, 0).path.elements;
+    match (&after_move[1], &after_move[2]) {
+        (PathElement::CurveTo(_, nc2, p1), PathElement::CurveTo(nc1, _, _)) => {
+            assert!((p1[0] - 215.0).abs() < 1e-6);
+            assert!((p1[1] - 90.0).abs() < 1e-6);
+            assert!((nc2[0] - (old_c2[0] + 15.0)).abs() < 1e-6);
+            assert!((nc2[1] - (old_c2[1] - 10.0)).abs() < 1e-6);
+            assert!((nc1[0] - (old_c1[0] + 15.0)).abs() < 1e-6);
+            assert!((nc1[1] - (old_c1[1] - 10.0)).abs() < 1e-6);
+        }
+        other => panic!("expected two CurveTo segments after vertex drag, got {other:?}"),
+    }
+
+    // Undo restores before vertex move.
+    app.handle_shortcut(ShortcutAction::Undo);
+    assert_eq!(get_shape(&app.project, 0).path.elements, before_move);
+
+    // 3. Closed polyline (click start vertex to close + fill).
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Line));
+    click(&mut app, 500.0, 100.0, 4.0);
+    click(&mut app, 650.0, 100.0, 4.5);
+    click(&mut app, 575.0, 220.0, 5.0);
+    let closed_committed = click(&mut app, 502.0, 101.0, 5.5);
+    assert!(closed_committed);
+    assert!(!app.tools.has_active_polyline());
+    let closed_shape = get_shape(&app.project, 1);
+    assert!(matches!(closed_shape.path.elements.last(), Some(PathElement::ClosePath)));
+    assert!(closed_shape.fill.is_some());
+
+    // 4. Switching tools auto-commits an in-progress polyline and exposes Subselection nodes.
+    click(&mut app, 10.0, 10.0, 6.0);
+    click(&mut app, 90.0, 10.0, 6.5);
+    click(&mut app, 90.0, 90.0, 7.0);
+    assert!(app.tools.has_active_polyline());
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Subselection));
+    assert!(!app.tools.has_active_polyline());
+    let ov_auto = app.tools.build_overlay(&app.project, 0, 0, 0);
+    assert_eq!(ov_auto.subselection_nodes.len(), 3);
+    assert_eq!(ov_auto.subselection_line_midpoints.len(), 2);
+}
+
+#[test]
+fn recent_projects_store_records_deduplicates_orders_and_persists() {
+    use crate::recent_projects::{MAX_RECENT_PROJECTS, RecentProjectsStore};
+    use celari_model::Project;
+
+    let dir = temp_test_dir("recents");
+    let store_path = dir.join("recent_projects.json");
+    let mut store = RecentProjectsStore::load_from(store_path.clone());
+    assert!(store.entries().is_empty());
+
+    let mut p1 = Project::new_default();
+    p1.metadata.title = "Alpha".to_string();
+    p1.settings.width = 1280;
+    p1.settings.height = 720;
+
+    let mut p2 = Project::new_default();
+    p2.metadata.title = "Beta".to_string();
+
+    let path1 = dir.join("alpha.clr");
+    let path2 = dir.join("beta.clr");
+
+    store.record_project_at(&path1, &p1, 100);
+    store.record_project_at(&path2, &p2, 200);
+    assert_eq!(store.entries().len(), 2);
+    assert_eq!(store.entries()[0].title, "Beta");
+    assert_eq!(store.entries()[1].title, "Alpha");
+
+    // Re-recording path1 updates metadata, deduplicates, and moves to top.
+    p1.metadata.title = "Alpha v2".to_string();
+    store.record_project_at(&path1, &p1, 300);
+    assert_eq!(store.entries().len(), 2);
+    assert_eq!(store.entries()[0].title, "Alpha v2");
+    assert_eq!(store.entries()[0].last_opened_at, 300);
+
+    // Persistence roundtrip.
+    let reloaded = RecentProjectsStore::load_from(store_path.clone());
+    assert_eq!(reloaded.entries().len(), 2);
+    assert_eq!(reloaded.entries()[0].title, "Alpha v2");
+    assert_eq!(reloaded.entries()[1].title, "Beta");
+
+    // Cap at MAX_RECENT_PROJECTS.
+    for i in 0..(MAX_RECENT_PROJECTS + 5) {
+        let mut p = Project::new_default();
+        p.metadata.title = format!("Project {i}");
+        store.record_project_at(&dir.join(format!("p_{i}.clr")), &p, 1000 + i as u64);
+    }
+    assert_eq!(store.entries().len(), MAX_RECENT_PROJECTS);
+    assert_eq!(
+        store.entries()[0].title,
+        format!("Project {}", MAX_RECENT_PROJECTS + 4)
+    );
+
+    // Remove & clear.
+    let first_path = store.entries()[0].path.clone();
+    store.remove_by_path(&first_path);
+    assert_eq!(store.entries().len(), MAX_RECENT_PROJECTS - 1);
+    store.clear();
+    assert!(store.entries().is_empty());
+
+    let reloaded_empty = RecentProjectsStore::load_from(store_path);
+    assert!(reloaded_empty.entries().is_empty());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn format_recent_directory_and_fps() {
+    use crate::recent_projects::{format_fps_compact, format_recent_directory_with_home};
+    use std::path::Path;
+
+    assert_eq!(
+        format_recent_directory_with_home(
+            Path::new("/home/alice/projects/demo/scene.clr"),
+            Some("/home/alice"),
+        ),
+        "~/projects/demo"
+    );
+    assert_eq!(
+        format_recent_directory_with_home(
+            Path::new("/home/alice/scene.clr"),
+            Some("/home/alice"),
+        ),
+        "~"
+    );
+    assert_eq!(
+        format_recent_directory_with_home(
+            Path::new("/opt/studio/shot01.clr"),
+            Some("/home/alice"),
+        ),
+        "/opt/studio"
+    );
+    assert_eq!(
+        format_recent_directory_with_home(
+            Path::new("/Users/bob/art/clip.clr"),
+            None,
+        ),
+        "~/art"
+    );
+
+    assert_eq!(format_fps_compact(24, 1), "24 fps");
+    assert_eq!(format_fps_compact(60, 1), "60 fps");
+    assert_eq!(format_fps_compact(24_000, 1001), "23.98 fps");
+    assert_eq!(format_fps_compact(30_000, 1001), "29.97 fps");
+    assert_eq!(format_fps_compact(0, 1), "— fps");
+}
+
+#[test]
+fn welcome_screen_startup_and_project_transitions() {
+    use crate::app::PendingProjectTransition;
+    use celari_model::project::{FrameRate, ProjectMetadata, StageSettings};
+
+    let mut app = CelariApp::new_headless_welcome();
+    assert!(!app.has_active_project);
+
+    // Editor shortcuts are ignored while rendering the Welcome screen UI.
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0)));
+    raw.events.push(egui::Event::Key {
+        key: Key::F5,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    raw.events.push(egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    raw.events.push(egui::Event::Key {
+        key: Key::B,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let mut out = ctx.run_ui(raw, |ui| {
+        app.show_ui(ui);
+    });
+    out.textures_delta.clear();
+    assert!(!app.is_playing);
+    assert_eq!(app.tools.active_tool, ToolKind::Selection);
+    assert_eq!(app.scene_total_frames(), 1);
+
+    // create_project_with_settings activates the editor with the chosen settings.
+    let settings = StageSettings {
+        width: 800,
+        height: 600,
+        fps: FrameRate::FPS_30,
+        background_color: ColorRgba8::new(0x10, 0x20, 0x30, 0xFF),
+        audio_sample_rate: 48_000,
+    };
+    let meta = ProjectMetadata {
+        title: "Custom Shot".to_string(),
+        author: "Tester".to_string(),
+        description: String::new(),
+        created_at: String::new(),
+        modified_at: String::new(),
+    };
+    app.create_project_with_settings(settings, meta, true);
+    assert!(app.has_active_project);
+    assert_eq!(app.project.metadata.title, "Custom Shot");
+    assert_eq!(app.project.settings.width, 800);
+    assert_eq!(app.project.settings.height, 600);
+    assert!(app.stage.clip_to_stage);
+
+    // Saving and loading record into recent_projects and activate the project.
+    let dir = temp_test_dir("welcome_transitions");
+    let file_path = dir.join("custom_shot.clr");
+    app.save_to_path(&file_path).expect("save project");
+    assert_eq!(app.recent_projects.entries().len(), 1);
+    assert_eq!(app.recent_projects.entries()[0].title, "Custom Shot");
+
+    // Clean GoWelcome transition returns immediately.
+    app.request_project_transition(PendingProjectTransition::GoWelcome);
+    assert!(!app.has_active_project);
+    assert!(app.pending_transition.is_none());
+
+    // Loading restores active state.
+    app.load_from_path(&file_path).expect("load project");
+    assert!(app.has_active_project);
+
+    // Dirty project queues pending_transition instead of closing immediately.
+    app.handle_shortcut(ShortcutAction::InsertFrame);
+    assert!(app.history.is_dirty());
+    app.request_project_transition(PendingProjectTransition::GoWelcome);
+    assert!(app.has_active_project);
+    assert_eq!(
+        app.pending_transition,
+        Some(PendingProjectTransition::GoWelcome)
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn demo_project_is_valid_and_evaluates_all_frames() {
+    use crate::i18n::Language;
+    use crate::welcome::build_demo_project;
+    use celari_timeline::evaluate_scene;
+
+    for lang in Language::ALL {
+        let project = build_demo_project(lang);
+        project
+            .validate_invariants()
+            .expect("demo project invariants must hold");
+        assert_eq!(project.scenes[0].timeline.total_frames(), 24);
+        assert_eq!(project.settings.width, 1280);
+        assert_eq!(project.settings.height, 720);
+
+        for frame in [0, 6, 12, 18, 23] {
+            let eval = evaluate_scene(&project, 0, frame).expect("evaluate demo frame");
+            assert_eq!(eval.layers.len(), 3);
+        }
+    }
+}
+
+#[test]
+fn welcome_screen_renders_cleanly_in_egui_dark_and_light() {
+    use crate::i18n::Language;
+    use crate::welcome::RecoveryCandidate;
+    use celari_model::Project;
+
+    let mut populated = Project::new_default();
+    populated.metadata.title = "Episode 01 — Opening Sequence".to_string();
+
+    for theme in [ThemeMode::GrafitoSuave, ThemeMode::ModoClaroNeutro] {
+        for is_populated in [false, true] {
+            let mut app = CelariApp::new_headless_welcome();
+            app.theme_mode = theme;
+            app.language = if is_populated {
+                Language::Spanish
+            } else {
+                Language::English
+            };
+            if is_populated {
+                for i in 0..12 {
+                    let mut p = populated.clone();
+                    p.metadata.title = format!("Project {i} — Animation");
+                    app.recent_projects.record_project_at(
+                        &std::path::PathBuf::from(format!("/home/user/animations/proj_{i}.clr")),
+                        &p,
+                        1000 + i as u64,
+                    );
+                }
+                app.welcome_state.pending_recovery = Some(RecoveryCandidate {
+                    path: std::path::PathBuf::from("/tmp/celari_recovery/demo_recovery.clr"),
+                    title: "Recovered Scene".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    modified_secs: Some(1_700_000_000),
+                });
+            }
+
+            let ctx = egui::Context::default();
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.show_ui(ui);
+            });
+            out.textures_delta.clear();
+            assert!(!out.shapes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn arrange_z_order_step_by_step_multi_select_locked_and_undo() {
+    use crate::stage::StageContextAction;
+
+    let mut app = CelariApp::new_headless();
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+    for i in 0..4 {
+        let offset = i as f64 * 20.0;
+        app.tools.on_pointer_down(
+            Point::new(100.0 + offset, 100.0 + offset),
+            false,
+            5.0,
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            0.0,
+        );
+        app.tools.on_pointer_drag(
+            Point::new(200.0 + offset, 200.0 + offset),
+            false,
+            &mut app.project,
+            0,
+            0,
+            0,
+            0.1,
+        );
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .expect("rect commit");
+    }
+
+    let ids = |app: &CelariApp| -> Vec<_> {
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .iter()
+            .map(|e| e.id())
+            .collect()
+    };
+
+    let initial = ids(&app);
+    assert_eq!(initial.len(), 4);
+    let [id0, id1, id2, id3] = [initial[0], initial[1], initial[2], initial[3]];
+
+    // Single-selection step forward / backward / front / back
+    app.tools.select_only(id0);
+    app.handle_shortcut(ShortcutAction::BringForward);
+    assert_eq!(ids(&app), vec![id1, id0, id2, id3]);
+
+    app.handle_stage_context_action(StageContextAction::BringForward);
+    assert_eq!(ids(&app), vec![id1, id2, id0, id3]);
+
+    app.handle_shortcut(ShortcutAction::SendBackward);
+    assert_eq!(ids(&app), vec![id1, id0, id2, id3]);
+
+    app.handle_stage_context_action(StageContextAction::SendBackward);
+    assert_eq!(ids(&app), vec![id0, id1, id2, id3]);
+
+    // Boundary no-ops when already at back must NOT push undo entries
+    let undo_before = app.history.undo_len();
+    app.handle_shortcut(ShortcutAction::SendBackward);
+    app.handle_shortcut(ShortcutAction::SendToBack);
+    assert_eq!(app.history.undo_len(), undo_before);
+    assert_eq!(ids(&app), vec![id0, id1, id2, id3]);
+
+    // Bring to front + boundary no-ops at front
+    app.handle_shortcut(ShortcutAction::BringToFront);
+    assert_eq!(ids(&app), vec![id1, id2, id3, id0]);
+    let undo_before = app.history.undo_len();
+    app.handle_shortcut(ShortcutAction::BringForward);
+    app.handle_shortcut(ShortcutAction::BringToFront);
+    assert_eq!(app.history.undo_len(), undo_before);
+
+    // Send back to [id0, id1, id2, id3]
+    app.handle_shortcut(ShortcutAction::SendToBack);
+    assert_eq!(ids(&app), vec![id0, id1, id2, id3]);
+
+    // Multi-selection [id0, id2]: preserve relative order across step and extreme moves
+    app.tools.selected_ids = vec![id0, id2];
+    app.handle_shortcut(ShortcutAction::BringForward);
+    assert_eq!(ids(&app), vec![id1, id0, id3, id2]);
+
+    app.handle_shortcut(ShortcutAction::SendBackward);
+    assert_eq!(ids(&app), vec![id0, id1, id2, id3]);
+
+    app.handle_shortcut(ShortcutAction::BringToFront);
+    assert_eq!(ids(&app), vec![id1, id3, id0, id2]);
+
+    let before_undo = ids(&app);
+    app.handle_shortcut(ShortcutAction::SendToBack);
+    assert_eq!(ids(&app), vec![id0, id2, id1, id3]);
+
+    // Locked layer blocks arrangement and does not push undo entries
+    app.project.scenes[0].timeline.layers[0].locked = true;
+    let undo_before_lock = app.history.undo_len();
+    app.handle_shortcut(ShortcutAction::BringToFront);
+    app.handle_stage_context_action(StageContextAction::BringForward);
+    assert_eq!(app.history.undo_len(), undo_before_lock);
+    assert_eq!(ids(&app), vec![id0, id2, id1, id3]);
+
+    // Unlock and verify Undo / Redo restore exact order
+    app.project.scenes[0].timeline.layers[0].locked = false;
+    app.handle_shortcut(ShortcutAction::Undo);
+    assert_eq!(ids(&app), before_undo);
+    app.handle_shortcut(ShortcutAction::Redo);
+    assert_eq!(ids(&app), vec![id0, id2, id1, id3]);
+}
+
+#[test]
+fn join_paths_and_subselection_drag_to_weld_end_to_end() {
+    use celari_model::PathElement;
+
+    let draw_line = |app: &mut CelariApp, p0: Point, p1: Point| -> celari_model::ElementId {
+        app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Line));
+        app.tools.on_pointer_down(
+            p0,
+            false,
+            5.0,
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            0.0,
+        );
+        app.tools
+            .on_pointer_drag(p1, false, &mut app.project, 0, 0, 0, 0.1);
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .expect("line commit");
+        app.tools.selected_ids[0]
+    };
+
+    // 1. Batch JoinPaths (Ctrl+Shift+J) on 3 separate lines forming a triangle with small gaps
+    let mut app = CelariApp::new_headless();
+    let l1 = draw_line(&mut app, Point::new(100.0, 100.0), Point::new(220.0, 100.0));
+    let l2 = draw_line(&mut app, Point::new(224.0, 103.0), Point::new(160.0, 210.0));
+    let l3 = draw_line(&mut app, Point::new(157.0, 206.0), Point::new(103.0, 104.0));
+    app.tools.selected_ids = vec![l1, l2, l3];
+    app.handle_shortcut(ShortcutAction::JoinPaths);
+
+    {
+        let els = app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap();
+        assert_eq!(els.len(), 1);
+        let DisplayElement::VectorObject(g) = &els[0] else {
+            panic!("expected VectorObject");
+        };
+        assert_eq!(g.shapes.len(), 1);
+        assert!(matches!(
+            g.shapes[0].path.elements.last(),
+            Some(PathElement::ClosePath)
+        ));
+        assert!(g.shapes[0].fill.is_some());
+        assert_eq!(app.tools.selected_ids, vec![g.id]);
+    }
+
+    // Undo restores all 3 separate lines cleanly
+    app.handle_shortcut(ShortcutAction::Undo);
+    assert_eq!(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // 2. Subselection drag-to-weld between 2 lines, then weld 3rd line to auto-close
+    let mut app = CelariApp::new_headless();
+    let a = draw_line(&mut app, Point::new(100.0, 100.0), Point::new(220.0, 100.0));
+    let b = draw_line(&mut app, Point::new(260.0, 120.0), Point::new(160.0, 220.0));
+    let _ = a;
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Subselection));
+    app.tools.select_only(b);
+
+    // Drag start of line `b` (260,120) onto end of line `a` (220,100)
+    app.tools.on_pointer_down(
+        Point::new(260.0, 120.0),
+        false,
+        10.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools.on_pointer_drag(
+        Point::new(223.0, 102.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.1,
+    );
+    let overlay = app.tools.build_overlay(&app.project, 0, 0, 0);
+    assert!(
+        overlay.live_weld_snap.is_some(),
+        "expected magnetic weld snap indicator during drag"
+    );
+    let welded = app
+        .tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .expect("weld commit");
+    assert!(welded);
+
+    let merged_id = {
+        let els = app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap();
+        assert_eq!(els.len(), 1);
+        let DisplayElement::VectorObject(g) = &els[0] else {
+            panic!("expected VectorObject");
+        };
+        assert_eq!(g.shapes[0].path.elements.len(), 3);
+        g.id
+    };
+
+    // Undo restores both lines cleanly
+    app.handle_shortcut(ShortcutAction::Undo);
+    assert_eq!(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        2
+    );
+    app.handle_shortcut(ShortcutAction::Redo);
+
+    // Draw a 3rd line starting at (160, 220) and ending at (120, 125), then drag its end onto (100, 100)
+    let c = draw_line(&mut app, Point::new(160.0, 220.0), Point::new(120.0, 125.0));
+    let _ = merged_id;
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Subselection));
+    app.tools.select_only(c);
+    app.tools.on_pointer_down(
+        Point::new(120.0, 125.0),
+        false,
+        10.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools.on_pointer_drag(
+        Point::new(102.0, 101.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.1,
+    );
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .expect("auto-close weld commit");
+
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els.len(), 1);
+    let DisplayElement::VectorObject(g) = &els[0] else {
+        panic!("expected VectorObject");
+    };
+    assert!(matches!(
+        g.shapes[0].path.elements.last(),
+        Some(PathElement::ClosePath)
+    ));
+    assert!(g.shapes[0].fill.is_some());
+}
+
+#[test]
+fn selection_tool_moves_unfilled_shapes_without_bending_strokes() {
+    let mut app = CelariApp::new_headless();
+    app.tools.settings.use_fill = false;
+    app.tools.settings.use_stroke = true;
+    app.tools.settings.stroke_width = 4.0;
+
+    // 1. Draw an unfilled rectangle (100,100)-(300,220)
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools.on_pointer_drag(
+        Point::new(300.0, 220.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.1,
+    );
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .expect("rect commit");
+    let rect_id = app.tools.selected_ids[0];
+
+    let rect_snapshot = |app: &CelariApp| {
+        let els = app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap();
+        let DisplayElement::VectorObject(g) = els.iter().find(|e| e.id() == rect_id).unwrap()
+        else {
+            panic!("expected VectorObject");
+        };
+        (g.transform, g.shapes[0].path.elements.clone())
+    };
+    let (rect_tr0, rect_path0) = rect_snapshot(&app);
+
+    // 2. Draw a line (400,100)-(550,200)
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Line));
+    app.tools.on_pointer_down(
+        Point::new(400.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.2,
+    );
+    app.tools.on_pointer_drag(
+        Point::new(550.0, 200.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.3,
+    );
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .expect("line commit");
+    let line_id = app.tools.selected_ids[0];
+
+    let line_snapshot = |app: &CelariApp| {
+        let els = app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap();
+        let DisplayElement::VectorObject(g) = els.iter().find(|e| e.id() == line_id).unwrap()
+        else {
+            panic!("expected VectorObject");
+        };
+        (g.transform, g.shapes[0].path.elements.clone())
+    };
+    let (line_tr0, line_path0) = line_snapshot(&app);
+
+    // 3. Selection tool: hovering on the unfilled rectangle's stroke does NOT highlight edge bend
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Selection));
+    app.tools
+        .on_hover(Point::new(200.0, 100.0), 8.0, &app.project, 0, 0, 0);
+    assert!(app.tools.hovered_edge.is_none());
+
+    // Dragging on the unfilled rectangle's top stroke translates the whole object cleanly
+    app.tools.clear_selection();
+    app.tools.on_pointer_down(
+        Point::new(200.0, 100.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.4,
+    );
+    app.tools.on_pointer_drag(
+        Point::new(235.0, 150.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.5,
+    );
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .expect("move unfilled rect")
+    );
+    let (rect_tr1, rect_path1) = rect_snapshot(&app);
+    assert!((rect_tr1.x - (rect_tr0.x + 35.0)).abs() < 1e-6);
+    assert!((rect_tr1.y - (rect_tr0.y + 50.0)).abs() < 1e-6);
+    assert_eq!(rect_path1, rect_path0);
+
+    // Dragging on the line's stroke translates the whole line cleanly without bending it
+    app.tools.on_pointer_down(
+        Point::new(475.0, 150.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.6,
+    );
+    app.tools.on_pointer_drag(
+        Point::new(455.0, 190.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.7,
+    );
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .expect("move line")
+    );
+    let (line_tr1, line_path1) = line_snapshot(&app);
+    assert!((line_tr1.x - (line_tr0.x - 20.0)).abs() < 1e-6);
+    assert!((line_tr1.y - (line_tr0.y + 40.0)).abs() < 1e-6);
+    assert_eq!(line_path1, line_path0);
+
+    // 4. Subselection tool: hovering on the stroke STILL highlights hovered_edge for path editing
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Subselection));
+    app.tools
+        .on_hover(Point::new(455.0, 190.0), 8.0, &app.project, 0, 0, 0);
+    assert!(app.tools.hovered_edge.is_some());
+}
+
+#[test]
+fn project_custom_colors_appear_in_palette_and_survive_clr_reload() {
+    use crate::inspector::{InspectorTab, collect_project_custom_colors};
+    use celari_model::ids::ColorSwatchId;
+    use celari_model::project::{ColorRef, ColorRgba8, ColorSwatch};
+    use celari_model::{AddSwatchCommand, AssetStore, load_project, save_project};
+
+    let c_blue = ColorRgba8::from_hex("#3A86FF").unwrap();
+    let c_pink = ColorRgba8::from_hex("#FF006E").unwrap();
+    let c_purple = ColorRgba8::from_hex("#8338EC").unwrap();
+
+    let mut app = CelariApp::new_headless();
+    app.tools.settings.use_fill = true;
+    app.tools.settings.use_stroke = true;
+    app.tools.settings.stroke_width = 2.0;
+
+    let draw_rect = |app: &mut CelariApp,
+                     x0: f64,
+                     y0: f64,
+                     x1: f64,
+                     y1: f64,
+                     fill: ColorRgba8,
+                     stroke: ColorRgba8|
+     -> celari_model::ElementId {
+        app.tools.settings.fill_color = ColorRef::Literal(fill);
+        app.tools.settings.stroke_color = ColorRef::Literal(stroke);
+        app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+        app.tools.on_pointer_down(
+            Point::new(x0, y0),
+            false,
+            5.0,
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            0.0,
+        );
+        app.tools.on_pointer_drag(
+            Point::new(x1, y1),
+            false,
+            &mut app.project,
+            0,
+            0,
+            0,
+            0.1,
+        );
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .expect("rect commit");
+        app.tools.selected_ids[0]
+    };
+
+    // Draw shapes with #3A86FF, #FF006E, duplicate #3A86FF, and #8338EC (converted to symbol).
+    let _r1 = draw_rect(&mut app, 20.0, 20.0, 100.0, 100.0, c_blue, c_blue);
+    let r2 = draw_rect(&mut app, 120.0, 20.0, 200.0, 100.0, c_pink, c_blue);
+    let _r3 = draw_rect(&mut app, 220.0, 20.0, 300.0, 100.0, c_blue, c_blue);
+    let r_sym = draw_rect(&mut app, 320.0, 20.0, 400.0, 100.0, c_purple, c_blue);
+
+    let (sid, lid) = (app.project.scenes[0].id, app.project.scenes[0].timeline.layers[0].id);
+    app.history
+        .execute(
+            Box::new(celari_model::ConvertSelectionToSymbolCommand::new(
+                sid,
+                lid,
+                0,
+                vec![r_sym],
+                "PurpleSym".to_string(),
+                celari_model::SymbolKind::Graphic,
+                [360.0, 60.0],
+            )),
+            &mut app.project,
+        )
+        .expect("convert to symbol");
+
+    // 1. Exact deduplicated extraction including colors inside symbols.
+    assert_eq!(
+        collect_project_custom_colors(&app.project),
+        vec![c_blue, c_pink, c_purple]
+    );
+
+    // 2. Save .clr and reload fresh — all 3 custom colors survive reload.
+    let tmp = std::env::temp_dir().join(format!(
+        "celari_custom_colors_{}.clr",
+        celari_model::ElementId::new().0
+    ));
+    save_project(&tmp, &app.project, &AssetStore::default()).expect("save .clr");
+    let (reloaded, _) = load_project(&tmp).expect("load .clr");
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(
+        collect_project_custom_colors(&reloaded),
+        vec![c_blue, c_pink, c_purple]
+    );
+
+    // 3. Promoting #3A86FF into a saved linked swatch removes it from "in use" duplicates.
+    app.history
+        .execute(
+            Box::new(AddSwatchCommand::new(ColorSwatch {
+                id: ColorSwatchId::new(),
+                name: "#3A86FF".to_string(),
+                color: c_blue,
+                source_link: None,
+            })),
+            &mut app.project,
+        )
+        .expect("add swatch");
+    assert_eq!(
+        collect_project_custom_colors(&app.project),
+        vec![c_pink, c_purple]
+    );
+
+    // 4. Removing the shape using #FF006E removes it from "in use" automatically.
+    app.tools.select_only(r2);
+    app.handle_shortcut(ShortcutAction::DeleteSelection);
+    assert_eq!(collect_project_custom_colors(&app.project), vec![c_purple]);
+
+    // 5. Headless UI render of both Propiedades and Biblioteca tabs succeeds cleanly.
+    for tab in [InspectorTab::Propiedades, InspectorTab::Biblioteca] {
+        app.inspector_panel.active_tab = tab;
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.show_ui(ui);
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+    }
+}
+
+#[test]
+fn timeline_and_inspector_layer_rename_with_undo_redo() {
+    let mut app = CelariApp::new_headless();
+    let layer_id = app.project.scenes[0].timeline.layers[0].id;
+    let original_name = app.project.scenes[0].timeline.layers[0].name.clone();
+
+    // 1. Blank / whitespace-only rename is ignored and does not push undo
+    let undo_before = app.history.undo_len();
+    app.timeline_panel
+        .start_layer_rename(layer_id, &original_name, 0);
+    app.timeline_panel.rename_buf = "   ".to_string();
+    assert!(
+        !app.timeline_panel
+            .commit_layer_rename(&mut app.project, &mut app.history, 0)
+    );
+    assert_eq!(app.project.scenes[0].timeline.layers[0].name, original_name);
+    assert_eq!(app.history.undo_len(), undo_before);
+
+    // 2. Valid rename updates layer name, supports Undo/Redo
+    app.timeline_panel
+        .start_layer_rename(layer_id, &original_name, 0);
+    app.timeline_panel.rename_buf = "  Background Sketch  ".to_string();
+    assert!(
+        app.timeline_panel
+            .commit_layer_rename(&mut app.project, &mut app.history, 0)
+    );
+    assert_eq!(
+        app.project.scenes[0].timeline.layers[0].name,
+        "Background Sketch"
+    );
+
+    app.handle_shortcut(ShortcutAction::Undo);
+    assert_eq!(app.project.scenes[0].timeline.layers[0].name, original_name);
+    app.handle_shortcut(ShortcutAction::Redo);
+    assert_eq!(
+        app.project.scenes[0].timeline.layers[0].name,
+        "Background Sketch"
+    );
+
+    // 3. Headless egui render pass with inline rename active does not panic
+    app.timeline_panel
+        .start_layer_rename(layer_id, "Background Sketch", 0);
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+    let mut out = ctx.run_ui(raw, |ui| {
+        app.show_ui(ui);
+    });
+    out.textures_delta.clear();
+    assert!(!out.shapes.is_empty());
 }
