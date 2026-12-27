@@ -542,6 +542,41 @@ pub fn paint_tool_vector_icon(painter: &Painter, c: Pos2, tool: ToolKind, color:
             painter.add(Shape::line(body, s));
             painter.circle_filled(pos2(c.x + 4.4, c.y - 4.4), 2.3, color);
         }
+        ToolKind::GradientTransform => {
+            let box_rect = Rect::from_center_size(c, vec2(11.0, 9.0));
+            painter.rect_stroke(box_rect, CornerRadius::same(1), s, StrokeKind::Middle);
+            painter.line_segment(
+                [pos2(c.x - 5.5, c.y), pos2(c.x + 5.5, c.y)],
+                Stroke::new(1.1, color),
+            );
+            painter.circle_filled(pos2(c.x - 3.0, c.y), 1.9, color);
+            painter.circle_stroke(pos2(c.x + 3.0, c.y), 1.9, s);
+            painter.line_segment([pos2(c.x - 1.0, c.y - 4.5), pos2(c.x - 1.0, c.y + 4.5)], Stroke::new(0.9, color));
+            painter.line_segment([pos2(c.x + 1.8, c.y - 4.5), pos2(c.x + 1.8, c.y + 4.5)], Stroke::new(0.9, color));
+        }
+        ToolKind::WidthTool => {
+            // Tapered variable-width ribbon + cross handle bar
+            let top = vec![
+                pos2(c.x - 6.0, c.y + 0.2),
+                pos2(c.x - 2.0, c.y - 3.2),
+                pos2(c.x + 2.0, c.y - 3.2),
+                pos2(c.x + 6.0, c.y + 0.2),
+            ];
+            let bot = vec![
+                pos2(c.x - 6.0, c.y + 0.8),
+                pos2(c.x - 2.0, c.y + 4.2),
+                pos2(c.x + 2.0, c.y + 4.2),
+                pos2(c.x + 6.0, c.y + 0.8),
+            ];
+            painter.add(Shape::line(top, s));
+            painter.add(Shape::line(bot, s));
+            painter.line_segment(
+                [pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 6.5)],
+                Stroke::new(1.1, color),
+            );
+            painter.circle_filled(pos2(c.x, c.y - 5.2), 1.5, color);
+            painter.circle_filled(pos2(c.x, c.y + 6.2), 1.5, color);
+        }
         ToolKind::Pencil => {
             // Angled pencil body + pointed tip
             let pts = vec![

@@ -383,6 +383,9 @@ fn shape_group(
             join: StrokeJoin::Round,
             miter_limit: 4.0,
             segment_colors: Default::default(),
+            width_profile: Vec::new(),
+            dash_pattern: Vec::new(),
+            dash_offset: 0.0,
         }),
         fill_rule: FillRule::NonZero,
     };

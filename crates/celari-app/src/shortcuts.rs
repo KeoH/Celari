@@ -24,6 +24,8 @@ pub enum ToolKind {
     PaintBucket,
     InkBottle,
     Eyedropper,
+    GradientTransform,
+    WidthTool,
     Eraser,
 }
 
@@ -35,7 +37,7 @@ impl ToolKind {
         Self::Lasso,
     ];
 
-    pub const CREATION_GROUP: [Self; 10] = [
+    pub const CREATION_GROUP: [Self; 12] = [
         Self::Pen,
         Self::Pencil,
         Self::Brush,
@@ -45,6 +47,8 @@ impl ToolKind {
         Self::PaintBucket,
         Self::InkBottle,
         Self::Eyedropper,
+        Self::GradientTransform,
+        Self::WidthTool,
         Self::Eraser,
     ];
 
@@ -67,6 +71,10 @@ impl ToolKind {
             Self::PaintBucket => lang.t("Paint Bucket", "Bote de Pintura"),
             Self::InkBottle => lang.t("Ink Bottle", "Bote de Tinta"),
             Self::Eyedropper => lang.t("Eyedropper", "Cuentagotas"),
+            Self::GradientTransform => {
+                lang.t("Gradient Transform", "Transformación de Degradado")
+            }
+            Self::WidthTool => lang.t("Width Tool", "Herramienta de Anchura"),
             Self::Eraser => lang.t("Eraser", "Borrador"),
         }
     }
@@ -86,6 +94,8 @@ impl ToolKind {
             Self::PaintBucket => "K",
             Self::InkBottle => "S",
             Self::Eyedropper => "I",
+            Self::GradientTransform => "F",
+            Self::WidthTool => "U",
             Self::Eraser => "E",
         }
     }
@@ -223,6 +233,8 @@ pub fn resolve_key_shortcut(
             Key::K => return Some(ShortcutAction::SelectTool(ToolKind::PaintBucket)),
             Key::S => return Some(ShortcutAction::SelectTool(ToolKind::InkBottle)),
             Key::I => return Some(ShortcutAction::SelectTool(ToolKind::Eyedropper)),
+            Key::F => return Some(ShortcutAction::SelectTool(ToolKind::GradientTransform)),
+            Key::U => return Some(ShortcutAction::SelectTool(ToolKind::WidthTool)),
             Key::E => return Some(ShortcutAction::SelectTool(ToolKind::Eraser)),
             // Audit C-03: Space is strictly reserved for Pan/Hand, NEVER Play/Pause.
             Key::Space => return None,

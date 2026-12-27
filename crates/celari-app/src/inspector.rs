@@ -8,8 +8,9 @@ use std::path::PathBuf;
 
 use celari_audio::WaveformPeaks;
 use celari_model::elements::{
-    BitmapInstance, ColorEffect, DisplayElement, FillStyle, PathElement, StrokeCap, StrokeJoin,
-    StrokeStyle, SymbolInstance, SymbolKind, SymbolPlayback, Transform2D, TweenConfig,
+    BitmapInstance, ColorEffect, DisplayElement, FillStyle, GradientExtend, GradientStop,
+    PathElement, StrokeCap, StrokeJoin, StrokeStyle, StrokeWidthPoint, SymbolInstance, SymbolKind,
+    SymbolPlayback, Transform2D, TweenConfig,
 };
 use celari_model::ids::{
     AudioAssetId, BitmapAssetId, ColorSwatchId, ExternalLibraryId, LayerId, SymbolId,
@@ -32,6 +33,7 @@ use egui::{
     Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, TextureHandle,
     TextureOptions, Ui, pos2, vec2,
 };
+use kurbo::Shape;
 use peniko::ImageData;
 
 use crate::align::{
@@ -50,7 +52,7 @@ use crate::path_actions::{
 };
 use crate::shortcuts::ToolKind;
 use crate::tablet::PressureCurve;
-use crate::tools::{BrushPaintMode, LassoMode};
+use crate::tools::{BrushPaintMode, FillKind, LassoMode};
 use celari_vector::{BooleanOp, BrushTipShape, NodeCornerMode};
 use crate::theme::{
     ThemeTokens, color32_to_rgba8, format_hex_rgb, format_hex_rgba_label, rgba8_to_color32,
@@ -1071,16 +1073,29 @@ impl InspectorPanel {
                         let mut stroke_width_changed = false;
                         let mut stroke_cap_changed = false;
                         let mut stroke_join_changed = false;
+                        let mut stroke_dash_changed = false;
+                        let mut stroke_profile_changed = false;
                         let mut reset_all_segments = false;
                         let mut swapped_fill_stroke = false;
                         let mut segment_edit_target: Option<(usize, Option<ColorRef>)> = None;
 
-                        // Fill toggle + straight-alpha color picker + Swap button
+                        // Fill toggle + Solid/Linear/Radial selector + Swap button
                         let mut has_fill = new_fill.is_some();
                         ui.horizontal(|ui| {
                             if ui.checkbox(&mut has_fill, lang.t("Fill", "Relleno")).changed() {
-                                new_fill = has_fill
-                                    .then_some(FillStyle::Solid(tools.settings.fill_color));
+                                new_fill = has_fill.then(|| {
+                                    let bb = shape.path.to_kurbo().bounding_box();
+                                    let stage_bb = kurbo::Rect::new(
+                                        0.0,
+                                        0.0,
+                                        f64::from(project.settings.width),
+                                        f64::from(project.settings.height),
+                                    );
+                                    tools
+                                        .settings
+                                        .build_fill_for_bounds(bb, stage_bb)
+                                        .unwrap_or(FillStyle::Solid(tools.settings.fill_color))
+                                });
                                 tools.settings.use_fill = has_fill;
                                 fill_changed = true;
                             }
@@ -1140,6 +1155,96 @@ impl InspectorPanel {
                                 }
                             });
                         });
+
+                        if has_fill {
+                            let cur_kind = match &new_fill {
+                                Some(FillStyle::LinearGradient { .. }) => FillKind::LinearGradient,
+                                Some(FillStyle::RadialGradient { .. }) => FillKind::RadialGradient,
+                                _ => FillKind::Solid,
+                            };
+                            let mut next_kind = cur_kind;
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut next_kind, FillKind::Solid, lang.t("Solid", "Sólido"));
+                                ui.selectable_value(&mut next_kind, FillKind::LinearGradient, lang.t("Linear", "Lineal"));
+                                ui.selectable_value(&mut next_kind, FillKind::RadialGradient, lang.t("Radial", "Radial"));
+                            });
+                            if next_kind != cur_kind {
+                                let bb = shape.path.to_kurbo().bounding_box();
+                                let existing_stops = match &new_fill {
+                                    Some(FillStyle::LinearGradient { stops, .. })
+                                    | Some(FillStyle::RadialGradient { stops, .. })
+                                        if stops.len() >= 2 =>
+                                    {
+                                        stops.clone()
+                                    }
+                                    Some(FillStyle::Solid(c)) => vec![
+                                        GradientStop { offset: 0.0, color: *c },
+                                        GradientStop {
+                                            offset: 1.0,
+                                            color: ColorRef::Literal(ColorRgba8::new(0x3A, 0x5B, 0xA0, 255)),
+                                        },
+                                    ],
+                                    _ => tools.settings.gradient_stops.clone(),
+                                };
+                                let existing_extend = match &new_fill {
+                                    Some(FillStyle::LinearGradient { extend, .. })
+                                    | Some(FillStyle::RadialGradient { extend, .. }) => *extend,
+                                    _ => tools.settings.gradient_extend,
+                                };
+                                new_fill = Some(match next_kind {
+                                    FillKind::Solid => FillStyle::Solid(
+                                        existing_stops
+                                            .first()
+                                            .map(|s| s.color)
+                                            .unwrap_or(tools.settings.fill_color),
+                                    ),
+                                    FillKind::LinearGradient => {
+                                        let mid_y = (bb.y0 + bb.y1) * 0.5;
+                                        FillStyle::LinearGradient {
+                                            start: [bb.x0, mid_y],
+                                            end: [bb.x1.max(bb.x0 + 16.0), mid_y],
+                                            stops: existing_stops,
+                                            extend: existing_extend,
+                                        }
+                                    }
+                                    FillKind::RadialGradient => FillStyle::RadialGradient {
+                                        center: [(bb.x0 + bb.x1) * 0.5, (bb.y0 + bb.y1) * 0.5],
+                                        radius: (bb.width().max(bb.height()) * 0.5).max(16.0),
+                                        focal_point: None,
+                                        stops: existing_stops,
+                                        extend: existing_extend,
+                                    },
+                                });
+                                tools.settings.fill_kind = next_kind;
+                                fill_changed = true;
+                            }
+                            match &mut new_fill {
+                                Some(FillStyle::LinearGradient { stops, extend, .. })
+                                | Some(FillStyle::RadialGradient { stops, extend, .. }) => {
+                                    if paint_gradient_editor(
+                                        ui,
+                                        tokens,
+                                        lang,
+                                        ("sel_grad", group.id, shape.id),
+                                        stops,
+                                        extend,
+                                        &project.library.swatches,
+                                        &used_colors,
+                                    ) {
+                                        tools.settings.gradient_stops = stops.clone();
+                                        tools.settings.gradient_extend = *extend;
+                                        fill_changed = true;
+                                    }
+                                    if ui
+                                        .small_button(lang.t("Edit handles (F)", "Editar tiradores (F)"))
+                                        .clicked()
+                                    {
+                                        tools.active_tool = ToolKind::GradientTransform;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
 
                         // Stroke toggle + straight-alpha color picker + width presets/slider + cap/join
                         let mut has_stroke = new_stroke.is_some();
@@ -1278,6 +1383,20 @@ impl InspectorPanel {
                             if paint_join_selector(ui, tokens, lang, &mut st.join) {
                                 tools.settings.stroke_join = st.join;
                                 stroke_join_changed = true;
+                            }
+                            if paint_dash_presets(ui, tokens, lang, &mut st.dash_pattern) {
+                                tools.settings.stroke_dash_pattern = st.dash_pattern.clone();
+                                stroke_dash_changed = true;
+                            }
+                            if paint_width_profile_presets(ui, tokens, lang, &mut st.width_profile) {
+                                tools.settings.stroke_width_profile = st.width_profile.clone();
+                                stroke_profile_changed = true;
+                            }
+                            if ui
+                                .small_button(lang.t("Width Tool (U)", "Herramienta de Anchura (U)"))
+                                .clicked()
+                            {
+                                tools.active_tool = ToolKind::WidthTool;
                             }
 
                             // Per-Segment Stroke Color Editor
@@ -1579,6 +1698,8 @@ impl InspectorPanel {
                             || stroke_width_changed
                             || stroke_cap_changed
                             || stroke_join_changed
+                            || stroke_dash_changed
+                            || stroke_profile_changed
                             || reset_all_segments;
 
                         if (fill_changed || any_bulk_stroke_edit || swapped_fill_stroke)
@@ -1640,6 +1761,12 @@ impl InspectorPanel {
                                             }
                                             if stroke_join_changed {
                                                 st.join = proto.join;
+                                            }
+                                            if stroke_dash_changed {
+                                                st.dash_pattern = proto.dash_pattern.clone();
+                                            }
+                                            if stroke_profile_changed {
+                                                st.width_profile = proto.width_profile.clone();
                                             }
                                             if reset_all_segments {
                                                 st.clear_all_segment_colors();
@@ -1855,6 +1982,120 @@ impl InspectorPanel {
                         {
                             inst.playback = playback;
                             inst.first_frame = first_frame;
+                        }
+
+                        // Color Effects & Blend Mode (Animate parity)
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(lang.t("Color Effect & Blend", "Efecto de Color y Fusión"))
+                                .size(11.0)
+                                .color(tokens.text_secondary),
+                        );
+                        let mut new_effect = sym_inst.color_effect;
+                        let mut new_blend = sym_inst.blend_mode;
+                        let mut opacity_pct = (new_effect.alpha.clamp(0.0, 1.0) * 100.0).round();
+                        let mut brightness_pct =
+                            (new_effect.brightness.clamp(-1.0, 1.0) * 100.0).round();
+                        let mut tint_pct = (new_effect.tint_amount.clamp(0.0, 1.0) * 100.0).round();
+                        let mut app_changed = false;
+
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut opacity_pct, 0.0..=100.0)
+                                    .suffix("%")
+                                    .text(lang.t("Opacity", "Opacidad")),
+                            )
+                            .changed()
+                        {
+                            new_effect.alpha = opacity_pct / 100.0;
+                            app_changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut brightness_pct, -100.0..=100.0)
+                                    .suffix("%")
+                                    .text(lang.t("Brightness", "Brillo")),
+                            )
+                            .changed()
+                        {
+                            new_effect.brightness = brightness_pct / 100.0;
+                            app_changed = true;
+                        }
+                        let mut has_tint = new_effect.tint_color.is_some();
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut has_tint, lang.t("Tint", "Tinte")).changed() {
+                                new_effect.tint_color =
+                                    has_tint.then_some(tools.settings.fill_color);
+                                if has_tint && new_effect.tint_amount <= 0.0 {
+                                    new_effect.tint_amount = 0.5;
+                                    tint_pct = 50.0;
+                                }
+                                app_changed = true;
+                            }
+                            if let Some(ref mut tint_ref) = new_effect.tint_color
+                                && color_ref_picker(
+                                    ui,
+                                    lang,
+                                    ("sym_tint", sym_inst.id),
+                                    "",
+                                    tint_ref,
+                                    &project.library.swatches,
+                                    &used_colors,
+                                    true,
+                                )
+                            {
+                                app_changed = true;
+                            }
+                        });
+                        if has_tint
+                            && ui
+                                .add(
+                                    egui::Slider::new(&mut tint_pct, 0.0..=100.0)
+                                        .suffix("%")
+                                        .text(lang.t("Tint %", "Tinte %")),
+                                )
+                                .changed()
+                        {
+                            new_effect.tint_amount = tint_pct / 100.0;
+                            app_changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(lang.t("Blend:", "Fusión:"));
+                            egui::ComboBox::from_id_salt(("sym_blend", sym_inst.id))
+                                .selected_text(format!("{new_blend:?}"))
+                                .show_ui(ui, |ui| {
+                                    for mode in [
+                                        BlendMode::Normal,
+                                        BlendMode::Multiply,
+                                        BlendMode::Screen,
+                                        BlendMode::Add,
+                                        BlendMode::Overlay,
+                                        BlendMode::Darken,
+                                        BlendMode::Lighten,
+                                    ] {
+                                        if ui
+                                            .selectable_label(new_blend == mode, format!("{mode:?}"))
+                                            .clicked()
+                                        {
+                                            new_blend = mode;
+                                            app_changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                        if app_changed
+                            && let Some((scene_id, layer_id)) =
+                                scene_layer_ids(project, scene_idx, layer_idx)
+                        {
+                            let cmd = UpdateElementAppearanceCommand::new(
+                                scene_id,
+                                layer_id,
+                                current_frame,
+                                primary_id,
+                                new_effect,
+                                new_blend,
+                            );
+                            let _ = history.execute(Box::new(cmd), project);
                         }
                     }
 
@@ -2177,21 +2418,67 @@ impl InspectorPanel {
                         {
                             paint_join_selector(ui, tokens, lang, &mut tools.settings.stroke_join);
                         }
+                        paint_dash_presets(
+                            ui,
+                            tokens,
+                            lang,
+                            &mut tools.settings.stroke_dash_pattern,
+                        );
+                        paint_width_profile_presets(
+                            ui,
+                            tokens,
+                            lang,
+                            &mut tools.settings.stroke_width_profile,
+                        );
                     }
                 }
 
                 match tools.active_tool {
                     ToolKind::PaintBucket => {
-                        color_ref_picker(
-                            ui,
-                            lang,
-                            "tool_bucket_fill",
-                            lang.t("Fill", "Relleno"),
-                            &mut tools.settings.fill_color,
-                            &project.library.swatches,
-                            &used_colors,
-                            true,
-                        );
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut tools.settings.fill_kind,
+                                FillKind::Solid,
+                                lang.t("Solid", "Sólido"),
+                            );
+                            ui.selectable_value(
+                                &mut tools.settings.fill_kind,
+                                FillKind::LinearGradient,
+                                lang.t("Linear", "Lineal"),
+                            );
+                            ui.selectable_value(
+                                &mut tools.settings.fill_kind,
+                                FillKind::RadialGradient,
+                                lang.t("Radial", "Radial"),
+                            );
+                        });
+                        if tools.settings.fill_kind == FillKind::Solid {
+                            color_ref_picker(
+                                ui,
+                                lang,
+                                "tool_bucket_fill",
+                                lang.t("Fill", "Relleno"),
+                                &mut tools.settings.fill_color,
+                                &project.library.swatches,
+                                &used_colors,
+                                true,
+                            );
+                        } else {
+                            paint_gradient_editor(
+                                ui,
+                                tokens,
+                                lang,
+                                "tool_bucket_grad",
+                                &mut tools.settings.gradient_stops,
+                                &mut tools.settings.gradient_extend,
+                                &project.library.swatches,
+                                &used_colors,
+                            );
+                            ui.checkbox(
+                                &mut tools.settings.lock_fill,
+                                lang.t("Lock Fill (stage coords)", "Bloquear Relleno (escenario)"),
+                            );
+                        }
                         paint_quick_swatch_strip(
                             ui,
                             tokens,
@@ -2570,6 +2857,36 @@ impl InspectorPanel {
                             RichText::new(lang.t(
                                 "Click any vector shape to apply the current stroke style without changing its fill.",
                                 "Haz clic en una forma vectorial para aplicar el trazo actual sin alterar su relleno.",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::GradientTransform => {
+                        ui.checkbox(
+                            &mut tools.settings.lock_fill,
+                            lang.t("Lock Fill (stage coords)", "Bloquear Relleno (escenario)"),
+                        );
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Select a shape with a gradient fill and drag its Start/End or Center/Radius handles on the Stage.",
+                                "Selecciona una forma con degradado y arrastra sus tiradores de Inicio/Fin o Centro/Radio en el escenario.",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::WidthTool => {
+                        paint_width_profile_presets(
+                            ui,
+                            tokens,
+                            lang,
+                            &mut tools.settings.stroke_width_profile,
+                        );
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Drag any stroke edge to widen or pinch it. Hold Alt to adjust one side asymmetrically.",
+                                "Arrastra cualquier borde del trazo para ensanchar o estrechar. Mantén Alt para ajustar un solo lado.",
                             ))
                             .size(11.0)
                             .color(tokens.text_secondary),
@@ -5792,4 +6109,198 @@ fn gap_close_label(size: GapCloseSize, lang: Language) -> &'static str {
         GapCloseSize::Medium => lang.t("Medium", "Medio"),
         GapCloseSize::Large => lang.t("Large", "Grande"),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_gradient_editor<Id: Hash + Copy + std::fmt::Debug>(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    lang: Language,
+    id_salt: Id,
+    stops: &mut Vec<GradientStop>,
+    extend: &mut GradientExtend,
+    swatches: &HashMap<ColorSwatchId, ColorSwatch>,
+    used_colors: &[ColorRgba8],
+) -> bool {
+    let mut changed = false;
+    // Preview strip
+    let strip_w = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(strip_w, 16.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let segments = 24usize;
+    let mut sorted = stops.clone();
+    sorted.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+    for i in 0..segments {
+        let t = (i as f32 + 0.5) / segments as f32;
+        let col = sample_gradient_stop_color(&sorted, t, swatches);
+        let x0 = rect.left() + (i as f32 / segments as f32) * rect.width();
+        let x1 = rect.left() + ((i + 1) as f32 / segments as f32) * rect.width();
+        painter.rect_filled(
+            Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom())),
+            CornerRadius::ZERO,
+            rgba8_to_color32(col),
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0, tokens.divider_color()),
+        StrokeKind::Inside,
+    );
+
+    // Stop rows
+    let mut remove_idx: Option<usize> = None;
+    let can_remove = stops.len() > 2;
+    for (idx, stop) in stops.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            let mut pct = (stop.offset.clamp(0.0, 1.0) * 100.0).round();
+            if ui
+                .add(egui::DragValue::new(&mut pct).range(0.0..=100.0).suffix("%"))
+                .changed()
+            {
+                stop.offset = pct / 100.0;
+                changed = true;
+            }
+            if color_ref_picker(
+                ui,
+                lang,
+                (id_salt, idx),
+                "",
+                &mut stop.color,
+                swatches,
+                used_colors,
+                true,
+            ) {
+                changed = true;
+            }
+            if can_remove && ui.small_button("×").clicked() {
+                remove_idx = Some(idx);
+            }
+        });
+    }
+    if let Some(i) = remove_idx {
+        stops.remove(i);
+        changed = true;
+    }
+
+    ui.horizontal(|ui| {
+        if ui.small_button(lang.t("+ Stop", "+ Parada")).clicked() {
+            let mid_col = sample_gradient_stop_color(&sorted, 0.5, swatches);
+            stops.push(GradientStop {
+                offset: 0.5,
+                color: ColorRef::Literal(mid_col),
+            });
+            stops.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+            changed = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            for (mode, label) in [
+                (GradientExtend::Reflect, lang.t("Ref", "Ref")),
+                (GradientExtend::Repeat, lang.t("Rep", "Rep")),
+                (GradientExtend::Pad, lang.t("Pad", "Pad")),
+            ] {
+                if ui.selectable_label(*extend == mode, label).clicked() && *extend != mode {
+                    *extend = mode;
+                    changed = true;
+                }
+            }
+        });
+    });
+
+    if changed {
+        stops.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    changed
+}
+
+fn sample_gradient_stop_color(
+    sorted_stops: &[GradientStop],
+    t: f32,
+    swatches: &HashMap<ColorSwatchId, ColorSwatch>,
+) -> ColorRgba8 {
+    let Some(first) = sorted_stops.first() else {
+        return ColorRgba8::WHITE;
+    };
+    if sorted_stops.len() == 1 || t <= first.offset {
+        return first.color.resolve(swatches);
+    }
+    let last = sorted_stops[sorted_stops.len() - 1].clone();
+    if t >= last.offset {
+        return last.color.resolve(swatches);
+    }
+    for pair in sorted_stops.windows(2) {
+        let a = &pair[0];
+        let b = &pair[1];
+        if t >= a.offset && t <= b.offset {
+            let span = (b.offset - a.offset).max(1e-6);
+            let u = ((t - a.offset) / span).clamp(0.0, 1.0);
+            let ca = a.color.resolve(swatches);
+            let cb = b.color.resolve(swatches);
+            let lerp = |x: u8, y: u8| -> u8 {
+                (f32::from(x) + (f32::from(y) - f32::from(x)) * u).round() as u8
+            };
+            return ColorRgba8::new(lerp(ca.r, cb.r), lerp(ca.g, cb.g), lerp(ca.b, cb.b), lerp(ca.a, cb.a));
+        }
+    }
+    last.color.resolve(swatches)
+}
+
+fn paint_dash_presets(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    lang: Language,
+    dash_pattern: &mut Vec<f64>,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(lang.t("Dash:", "Guiones:"))
+                .size(11.0)
+                .color(tokens.text_secondary),
+        );
+        let presets: [(&str, &[f64]); 4] = [
+            (lang.t("Solid", "Sólido"), &[]),
+            (lang.t("Dashed", "Discont."), &[12.0, 8.0]),
+            (lang.t("Dotted", "Puntos"), &[2.0, 6.0]),
+            (lang.t("Dash-Dot", "Guion-Punto"), &[14.0, 6.0, 2.0, 6.0]),
+        ];
+        for (label, pat) in presets {
+            let selected = dash_pattern.as_slice() == pat;
+            if ui.selectable_label(selected, label).clicked() && !selected {
+                *dash_pattern = pat.to_vec();
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn paint_width_profile_presets(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    lang: Language,
+    profile: &mut Vec<StrokeWidthPoint>,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(lang.t("Profile:", "Perfil:"))
+                .size(11.0)
+                .color(tokens.text_secondary),
+        );
+        let presets = [
+            (lang.t("Uniform", "Uniforme"), Vec::new()),
+            (lang.t("Spindle", "Huso"), StrokeStyle::profile_taper_both()),
+            (lang.t("Taper End", "Punta Fin"), StrokeStyle::profile_taper_end()),
+            (lang.t("Taper Start", "Punta Inicio"), StrokeStyle::profile_taper_start()),
+        ];
+        for (label, prof) in presets {
+            let selected = *profile == prof;
+            if ui.selectable_label(selected, label).clicked() && !selected {
+                *profile = prof;
+                changed = true;
+            }
+        }
+    });
+    changed
 }

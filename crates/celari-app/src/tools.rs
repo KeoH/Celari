@@ -4,8 +4,9 @@ use std::collections::HashSet;
 
 use celari_model::{
     AddElementCommand, ColorRef, ColorRgba8, CommandHistory, DisplayElement, ElementId, FillRule,
-    FillStyle, LayerId, PathElement, Project, ReplaceKeyframeElementsCommand, SceneId,
-    SerializableBezPath, StrokeCap, StrokeJoin, StrokeStyle, SymbolId, SymbolPlayback, Transform2D,
+    FillStyle, GradientExtend, GradientStop, LayerId, PathElement, Project,
+    ReplaceKeyframeElementsCommand, SceneId, SerializableBezPath, StrokeCap, StrokeJoin,
+    StrokeStyle, StrokeWidthPoint, SymbolId, SymbolPlayback, Transform2D,
     UpdateElementTransformCommand, UpdateShapeStyleCommand, VectorGroup, VectorShape,
 };
 use celari_vector::{
@@ -51,16 +52,31 @@ pub enum LineMode {
     Polyline,
 }
 
+/// Fill mode for newly drawn shapes and Paint Bucket fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FillKind {
+    #[default]
+    Solid,
+    LinearGradient,
+    RadialGradient,
+}
+
 /// Shared configurable tool parameters edited in the Inspector and applied when drawing.
 #[derive(Debug, Clone)]
 pub struct ToolSettings {
     pub stroke_color: ColorRef,
     pub fill_color: ColorRef,
+    pub fill_kind: FillKind,
+    pub gradient_stops: Vec<GradientStop>,
+    pub gradient_extend: GradientExtend,
+    pub lock_fill: bool,
     pub use_stroke: bool,
     pub use_fill: bool,
     pub stroke_width: f64,
     pub stroke_cap: StrokeCap,
     pub stroke_join: StrokeJoin,
+    pub stroke_dash_pattern: Vec<f64>,
+    pub stroke_width_profile: Vec<StrokeWidthPoint>,
     pub line_mode: LineMode,
     pub lasso_mode: LassoMode,
     pub eyedropper_auto_switch_bucket: bool,
@@ -81,11 +97,26 @@ impl Default for ToolSettings {
         Self {
             stroke_color: ColorRef::Literal(ColorRgba8::new(0x18, 0x1B, 0x22, 255)),
             fill_color: ColorRef::Literal(ColorRgba8::new(0xE5, 0x90, 0x4D, 255)),
+            fill_kind: FillKind::Solid,
+            gradient_stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: ColorRef::Literal(ColorRgba8::new(0xE5, 0x90, 0x4D, 255)),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: ColorRef::Literal(ColorRgba8::new(0x3A, 0x5B, 0xA0, 255)),
+                },
+            ],
+            gradient_extend: GradientExtend::Pad,
+            lock_fill: false,
             use_stroke: true,
             use_fill: true,
             stroke_width: 4.0,
             stroke_cap: StrokeCap::Round,
             stroke_join: StrokeJoin::Round,
+            stroke_dash_pattern: Vec::new(),
+            stroke_width_profile: Vec::new(),
             line_mode: LineMode::Single,
             lasso_mode: LassoMode::Freehand,
             eyedropper_auto_switch_bucket: false,
@@ -115,11 +146,70 @@ impl ToolSettings {
             join: self.stroke_join,
             miter_limit: 4.0,
             segment_colors: Default::default(),
+            width_profile: self.stroke_width_profile.clone(),
+            dash_pattern: self.stroke_dash_pattern.clone(),
+            dash_offset: 0.0,
         })
     }
 
     pub fn build_fill(&self) -> Option<FillStyle> {
-        self.use_fill.then_some(FillStyle::Solid(self.fill_color))
+        self.build_fill_for_bounds(
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+        )
+    }
+
+    /// Builds a fill style sized to `bounds` (or `stage_bounds` when `lock_fill` is enabled).
+    pub fn build_fill_for_bounds(&self, bounds: Rect, stage_bounds: Rect) -> Option<FillStyle> {
+        if !self.use_fill {
+            return None;
+        }
+        let target = if self.lock_fill { stage_bounds } else { bounds };
+        let stops = if self.gradient_stops.len() >= 2 {
+            let mut s = self.gradient_stops.clone();
+            s.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+            s
+        } else {
+            vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: self.fill_color,
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: ColorRef::Literal(ColorRgba8::new(0x3A, 0x5B, 0xA0, 255)),
+                },
+            ]
+        };
+        match self.fill_kind {
+            FillKind::Solid => Some(FillStyle::Solid(self.fill_color)),
+            FillKind::LinearGradient => {
+                let mid_y = (target.y0 + target.y1) * 0.5;
+                let (x0, x1) = if target.width() > 1.0 {
+                    (target.x0, target.x1)
+                } else {
+                    (target.x0 - 50.0, target.x0 + 50.0)
+                };
+                Some(FillStyle::LinearGradient {
+                    start: [x0, mid_y],
+                    end: [x1, mid_y],
+                    stops,
+                    extend: self.gradient_extend,
+                })
+            }
+            FillKind::RadialGradient => {
+                let cx = (target.x0 + target.x1) * 0.5;
+                let cy = (target.y0 + target.y1) * 0.5;
+                let radius = (target.width().max(target.height()) * 0.5).max(16.0);
+                Some(FillStyle::RadialGradient {
+                    center: [cx, cy],
+                    radius,
+                    focal_point: None,
+                    stops,
+                    extend: self.gradient_extend,
+                })
+            }
+        }
     }
 }
 
@@ -188,6 +278,37 @@ pub struct WeldSnapTarget {
     pub world_pos: Point,
 }
 
+/// Draggable handle kind on the Gradient Transform (`F`) overlay gizmo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientHandleKind {
+    Start,
+    End,
+    Center,
+    Radius,
+    Focal,
+}
+
+/// Overlay geometry for the Gradient Transform (`F`) tool.
+#[derive(Debug, Clone)]
+pub struct GradientGizmoOverlay {
+    pub is_radial: bool,
+    pub start_world: Point,
+    pub end_world: Point,
+    pub radius_world: Option<Point>,
+    pub focal_world: Option<Point>,
+}
+
+/// Overlay geometry for a single variable-width handle on the Width Tool (`U`).
+#[derive(Debug, Clone, Copy)]
+pub struct WidthHandleOverlay {
+    pub t: f64,
+    pub spine_world: Point,
+    pub left_world: Point,
+    pub right_world: Point,
+    pub group_id: ElementId,
+    pub shape_id: ElementId,
+}
+
 /// Overlay geometry passed from `ToolController` to `StageViewport` for crisp 2D drawing.
 #[derive(Debug, Clone, Default)]
 pub struct ToolOverlayData {
@@ -215,6 +336,8 @@ pub struct ToolOverlayData {
     pub live_pen_nodes: Vec<(Point, Option<Point>, Option<Point>)>,
     pub live_pen_close_snap: Option<Point>,
     pub pen_hover_cue: Option<(Point, bool)>,
+    pub gradient_gizmo: Option<GradientGizmoOverlay>,
+    pub width_handles: Vec<WidthHandleOverlay>,
 }
 
 #[derive(Debug, Clone)]
@@ -294,6 +417,25 @@ enum ActiveDrag {
         start_world: Point,
         current_world: Point,
         shift: bool,
+    },
+    GradientTransform {
+        group_id: ElementId,
+        shape_id: ElementId,
+        handle: GradientHandleKind,
+        initial_fill: FillStyle,
+        inv_affine: Affine,
+    },
+    WidthEdit {
+        group_id: ElementId,
+        shape_id: ElementId,
+        t: f64,
+        spine_local: Point,
+        normal_local: Vec2,
+        base_width: f64,
+        initial_stroke: StrokeStyle,
+        /// `0` = both sides symmetric, `1` = left only, `-1` = right only (Alt).
+        side: i8,
+        inv_affine: Affine,
     },
     Eraser {
         points: Vec<Point>,
@@ -445,7 +587,14 @@ impl ToolController {
             .build_stroke()
             .unwrap_or_else(|| StrokeStyle::new(self.settings.stroke_color, 3.0));
         let fill = if closed {
-            self.settings.build_fill()
+            let stage_bounds = Rect::new(
+                0.0,
+                0.0,
+                f64::from(project.settings.width),
+                f64::from(project.settings.height),
+            );
+            self.settings
+                .build_fill_for_bounds(path.bounding_box(), stage_bounds)
         } else {
             None
         };
@@ -694,7 +843,14 @@ impl ToolController {
             .build_stroke()
             .unwrap_or_else(|| StrokeStyle::new(self.settings.stroke_color, 3.0));
         let fill = if closed {
-            self.settings.build_fill()
+            let stage_bounds = Rect::new(
+                0.0,
+                0.0,
+                f64::from(project.settings.width),
+                f64::from(project.settings.height),
+            );
+            self.settings
+                .build_fill_for_bounds(path.bounding_box(), stage_bounds)
         } else {
             None
         };
@@ -1672,12 +1828,26 @@ impl ToolController {
                 else {
                     return false;
                 };
-                let new_fill = Some(FillStyle::Solid(self.settings.fill_color));
+                let stage_bounds = Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(project.settings.width),
+                    f64::from(project.settings.height),
+                );
                 match action {
                     PaintBucketAction::RecolorShape(hit) => {
-                        let existing_stroke = groups[hit.group_index].shapes[hit.shape_index]
-                            .stroke
-                            .clone();
+                        let group = &groups[hit.group_index];
+                        let shape = &group.shapes[hit.shape_index];
+                        let existing_stroke = shape.stroke.clone();
+                        let inv = group.transform.to_affine().inverse();
+                        let local_stage = Rect::from_points(
+                            inv * Point::new(stage_bounds.x0, stage_bounds.y0),
+                            inv * Point::new(stage_bounds.x1, stage_bounds.y1),
+                        );
+                        let new_fill = self.settings.build_fill_for_bounds(
+                            shape.path.to_kurbo().bounding_box(),
+                            local_stage,
+                        );
                         let cmd = UpdateShapeStyleCommand::new(
                             scene_id,
                             layer_id,
@@ -1696,6 +1866,15 @@ impl ToolController {
                         hit,
                         closed_local_path,
                     } => {
+                        let group = &groups[hit.group_index];
+                        let inv = group.transform.to_affine().inverse();
+                        let local_stage = Rect::from_points(
+                            inv * Point::new(stage_bounds.x0, stage_bounds.y0),
+                            inv * Point::new(stage_bounds.x1, stage_bounds.y1),
+                        );
+                        let new_fill = self
+                            .settings
+                            .build_fill_for_bounds(closed_local_path.bounding_box(), local_stage);
                         let mut updated = elements;
                         if let Some(shape) = find_shape_mut(&mut updated, hit.group_id, hit.shape_id)
                         {
@@ -1713,6 +1892,9 @@ impl ToolController {
                         world_path,
                         insert_index,
                     } => {
+                        let new_fill = self
+                            .settings
+                            .build_fill_for_bounds(world_path.bounding_box(), stage_bounds);
                         let fill_shape = VectorShape {
                             id: ElementId::new(),
                             path: SerializableBezPath::from(&world_path),
@@ -1736,6 +1918,155 @@ impl ToolController {
                             return true;
                         }
                     }
+                }
+            }
+            ToolKind::GradientTransform => {
+                let elements = active_elements(project, scene_idx, layer_idx, frame)
+                    .unwrap_or(&[])
+                    .to_vec();
+                if let Some((group_id, shape_id, fill, affine)) =
+                    find_selected_gradient_shape(&elements, &self.selected_ids)
+                {
+                    let gizmo = build_gradient_gizmo(&fill, affine);
+                    if let Some(handle) =
+                        hit_test_gradient_handle(&gizmo, world_pt, tolerance_world)
+                    {
+                        self.drag = Some(ActiveDrag::GradientTransform {
+                            group_id,
+                            shape_id,
+                            handle,
+                            initial_fill: fill,
+                            inv_affine: affine.inverse(),
+                        });
+                        return false;
+                    }
+                }
+                let groups = collect_groups(&elements);
+                let index = SpatialIndex::build(&groups);
+                if let Some(hit) = index.hit_test_point(world_pt, tolerance_world).first() {
+                    self.select_only(hit.group_id);
+                } else {
+                    self.clear_selection();
+                }
+            }
+            ToolKind::WidthTool => {
+                let elements = active_elements(project, scene_idx, layer_idx, frame)
+                    .unwrap_or(&[])
+                    .to_vec();
+                let existing = collect_width_handles(&elements, &self.selected_ids);
+                for h in &existing {
+                    if (h.left_world.distance(world_pt) <= tolerance_world
+                        || h.right_world.distance(world_pt) <= tolerance_world
+                        || h.spine_world.distance(world_pt) <= tolerance_world)
+                        && let Some(group) = find_group(&elements, h.group_id)
+                        && let Some(shape) = group.shapes.iter().find(|s| s.id == h.shape_id)
+                        && let Some(stroke) = &shape.stroke
+                        && let Some((spine_local, normal_local)) =
+                            sample_path_at_t(&shape.path.to_kurbo(), h.t)
+                    {
+                        let side = if self.alt_held {
+                            if h.left_world.distance(world_pt) <= h.right_world.distance(world_pt) {
+                                1
+                            } else {
+                                -1
+                            }
+                        } else {
+                            0
+                        };
+                        self.drag = Some(ActiveDrag::WidthEdit {
+                            group_id: h.group_id,
+                            shape_id: h.shape_id,
+                            t: h.t,
+                            spine_local,
+                            normal_local,
+                            base_width: stroke.width.max(1.0),
+                            initial_stroke: stroke.clone(),
+                            side,
+                            inv_affine: group.transform.to_affine().inverse(),
+                        });
+                        return false;
+                    }
+                }
+                let groups = collect_groups(&elements);
+                let mut best: Option<(
+                    f64,
+                    ElementId,
+                    ElementId,
+                    f64,
+                    Point,
+                    Vec2,
+                    StrokeStyle,
+                    Affine,
+                )> = None;
+                for group in &groups {
+                    let affine = group.transform.to_affine();
+                    let inv = affine.inverse();
+                    let local_pt = inv * world_pt;
+                    for shape in &group.shapes {
+                        let Some(stroke) = &shape.stroke else {
+                            continue;
+                        };
+                        if stroke.width <= 0.0 {
+                            continue;
+                        }
+                        let kurbo_path = shape.path.to_kurbo();
+                        if let Some((t, spine, normal, _dist_local)) =
+                            nearest_point_on_path_with_t(&kurbo_path, local_pt)
+                        {
+                            let dist_world = (affine * spine).distance(world_pt);
+                            let threshold = (tolerance_world * 1.4).max(stroke.width * 0.6);
+                            if dist_world <= threshold
+                                && best.as_ref().is_none_or(|b| dist_world < b.0)
+                            {
+                                best = Some((
+                                    dist_world,
+                                    group.id,
+                                    shape.id,
+                                    t,
+                                    spine,
+                                    normal,
+                                    stroke.clone(),
+                                    inv,
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some((
+                    _,
+                    group_id,
+                    shape_id,
+                    t,
+                    spine_local,
+                    normal_local,
+                    initial_stroke,
+                    inv_affine,
+                )) = best
+                {
+                    self.select_only(group_id);
+                    let side = if self.alt_held {
+                        let d_local = inv_affine * world_pt - spine_local;
+                        if d_local.dot(normal_local) >= 0.0 {
+                            1
+                        } else {
+                            -1
+                        }
+                    } else {
+                        0
+                    };
+                    self.drag = Some(ActiveDrag::WidthEdit {
+                        group_id,
+                        shape_id,
+                        t,
+                        spine_local,
+                        normal_local,
+                        base_width: initial_stroke.width.max(1.0),
+                        initial_stroke,
+                        side,
+                        inv_affine,
+                    });
+                } else {
+                    self.clear_selection();
                 }
             }
             ToolKind::Eraser => {
@@ -2110,6 +2441,57 @@ impl ToolController {
                 *current_world = snapped.point;
                 self.live_smart_guides = snapped.guide_lines;
                 *drag_shift = shift;
+            }
+            ActiveDrag::GradientTransform {
+                group_id,
+                shape_id,
+                handle,
+                initial_fill,
+                inv_affine,
+            } => {
+                let local_pt = *inv_affine * world_pt;
+                let updated_fill = apply_gradient_handle_drag(initial_fill, *handle, local_pt);
+                if let Some(elements) = active_elements_mut(project, scene_idx, layer_idx, frame)
+                    && let Some(shape) = find_shape_mut(elements, *group_id, *shape_id)
+                {
+                    shape.fill = Some(updated_fill);
+                }
+            }
+            ActiveDrag::WidthEdit {
+                group_id,
+                shape_id,
+                t,
+                spine_local,
+                normal_local,
+                base_width,
+                initial_stroke,
+                side,
+                inv_affine,
+            } => {
+                let local_pt = *inv_affine * world_pt;
+                let proj = (local_pt - *spine_local).dot(*normal_local);
+                let ratio = ((proj.abs() * 2.0) / (*base_width).max(1.0)).clamp(0.05, 6.0);
+                let (mut l_ratio, mut r_ratio) =
+                    sample_width_profile_app(&initial_stroke.width_profile, *t);
+                if *side == 0 {
+                    l_ratio = ratio;
+                    r_ratio = ratio;
+                } else if *side > 0 {
+                    l_ratio = ratio;
+                } else {
+                    r_ratio = ratio;
+                }
+                let mut updated = initial_stroke.clone();
+                updated.upsert_width_point(StrokeWidthPoint {
+                    t: *t,
+                    left_ratio: l_ratio,
+                    right_ratio: r_ratio,
+                });
+                if let Some(elements) = active_elements_mut(project, scene_idx, layer_idx, frame)
+                    && let Some(shape) = find_shape_mut(elements, *group_id, *shape_id)
+                {
+                    shape.stroke = Some(updated);
+                }
             }
             ActiveDrag::Eraser { points } => {
                 if points
@@ -2545,7 +2927,14 @@ impl ToolController {
                     .build_stroke()
                     .unwrap_or_else(|| StrokeStyle::new(self.settings.stroke_color, 3.0));
                 let fill = if auto_closed {
-                    self.settings.build_fill()
+                    let stage_bounds = Rect::new(
+                        0.0,
+                        0.0,
+                        f64::from(project.settings.width),
+                        f64::from(project.settings.height),
+                    );
+                    self.settings
+                        .build_fill_for_bounds(bez.bounding_box(), stage_bounds)
                 } else {
                     None
                 };
@@ -2740,7 +3129,14 @@ impl ToolController {
                 let fill = if is_line {
                     None
                 } else {
-                    self.settings.build_fill()
+                    let stage_bounds = Rect::new(
+                        0.0,
+                        0.0,
+                        f64::from(project.settings.width),
+                        f64::from(project.settings.height),
+                    );
+                    self.settings
+                        .build_fill_for_bounds(path.bounding_box(), stage_bounds)
                 };
                 let stroke = if is_line {
                     Some(
@@ -2777,6 +3173,86 @@ impl ToolController {
                     .execute(Box::new(cmd), project)
                     .map_err(|e| e.to_string())?;
                 self.select_only(group_id);
+                Ok(true)
+            }
+            ActiveDrag::GradientTransform {
+                group_id,
+                shape_id,
+                initial_fill,
+                ..
+            } => {
+                let Some(elements) = active_elements(project, scene_idx, layer_idx, frame) else {
+                    return Ok(false);
+                };
+                let Some(group) = find_group(elements, group_id) else {
+                    return Ok(false);
+                };
+                let Some(shape) = group.shapes.iter().find(|s| s.id == shape_id) else {
+                    return Ok(false);
+                };
+                let final_fill = shape.fill.clone();
+                let existing_stroke = shape.stroke.clone();
+                if final_fill.as_ref() == Some(&initial_fill) {
+                    return Ok(false);
+                }
+                if let Some(elements_mut) =
+                    active_elements_mut(project, scene_idx, layer_idx, frame)
+                    && let Some(shape_mut) = find_shape_mut(elements_mut, group_id, shape_id)
+                {
+                    shape_mut.fill = Some(initial_fill);
+                }
+                let cmd = UpdateShapeStyleCommand::new(
+                    scene_id,
+                    layer_id,
+                    frame,
+                    group_id,
+                    shape_id,
+                    final_fill,
+                    existing_stroke,
+                );
+                history
+                    .execute(Box::new(cmd), project)
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+            ActiveDrag::WidthEdit {
+                group_id,
+                shape_id,
+                initial_stroke,
+                ..
+            } => {
+                let Some(elements) = active_elements(project, scene_idx, layer_idx, frame) else {
+                    return Ok(false);
+                };
+                let Some(group) = find_group(elements, group_id) else {
+                    return Ok(false);
+                };
+                let Some(shape) = group.shapes.iter().find(|s| s.id == shape_id) else {
+                    return Ok(false);
+                };
+                let final_stroke = shape.stroke.clone();
+                let existing_fill = shape.fill.clone();
+                if final_stroke.as_ref() == Some(&initial_stroke) {
+                    return Ok(false);
+                }
+                if let Some(elements_mut) =
+                    active_elements_mut(project, scene_idx, layer_idx, frame)
+                    && let Some(shape_mut) = find_shape_mut(elements_mut, group_id, shape_id)
+                {
+                    shape_mut.stroke = Some(initial_stroke);
+                }
+                let cmd = UpdateShapeStyleCommand::new(
+                    scene_id,
+                    layer_id,
+                    frame,
+                    group_id,
+                    shape_id,
+                    existing_fill,
+                    final_stroke,
+                );
+                history
+                    .execute(Box::new(cmd), project)
+                    .map_err(|e| e.to_string())?;
                 Ok(true)
             }
             ActiveDrag::Eraser { points } => {
@@ -2852,6 +3328,17 @@ impl ToolController {
             overlay.subselection_nodes = collect_subselection_nodes(elements, &self.selected_ids);
             overlay.subselection_line_midpoints =
                 collect_subselection_line_midpoints(elements, &self.selected_ids);
+        }
+
+        if self.active_tool == ToolKind::GradientTransform
+            && let Some((_, _, fill, affine)) =
+                find_selected_gradient_shape(elements, &self.selected_ids)
+        {
+            overlay.gradient_gizmo = Some(build_gradient_gizmo(&fill, affine));
+        }
+
+        if self.active_tool == ToolKind::WidthTool {
+            overlay.width_handles = collect_width_handles(elements, &self.selected_ids);
         }
 
         if let Some(seg_ref) = self.selected_segment
@@ -3109,8 +3596,376 @@ fn restore_drag_initial(
                 *t = initial;
             }
         }
+        ActiveDrag::GradientTransform {
+            group_id,
+            shape_id,
+            initial_fill,
+            ..
+        } => {
+            if let Some(elements) = active_elements_mut(project, scene_idx, layer_idx, frame)
+                && let Some(shape) = find_shape_mut(elements, group_id, shape_id)
+            {
+                shape.fill = Some(initial_fill);
+            }
+        }
+        ActiveDrag::WidthEdit {
+            group_id,
+            shape_id,
+            initial_stroke,
+            ..
+        } => {
+            if let Some(elements) = active_elements_mut(project, scene_idx, layer_idx, frame)
+                && let Some(shape) = find_shape_mut(elements, group_id, shape_id)
+            {
+                shape.stroke = Some(initial_stroke);
+            }
+        }
         _ => {}
     }
+}
+
+fn find_selected_gradient_shape(
+    elements: &[DisplayElement],
+    selected_ids: &[ElementId],
+) -> Option<(ElementId, ElementId, FillStyle, Affine)> {
+    for el in elements {
+        let DisplayElement::VectorObject(group) = el else {
+            continue;
+        };
+        if !selected_ids.contains(&group.id) {
+            continue;
+        }
+        for shape in &group.shapes {
+            if matches!(
+                shape.fill,
+                Some(FillStyle::LinearGradient { .. } | FillStyle::RadialGradient { .. })
+            ) {
+                return Some((
+                    group.id,
+                    shape.id,
+                    shape.fill.clone().unwrap(),
+                    group.transform.to_affine(),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn build_gradient_gizmo(fill: &FillStyle, affine: Affine) -> GradientGizmoOverlay {
+    match fill {
+        FillStyle::LinearGradient { start, end, .. } => GradientGizmoOverlay {
+            is_radial: false,
+            start_world: affine * Point::new(start[0], start[1]),
+            end_world: affine * Point::new(end[0], end[1]),
+            radius_world: None,
+            focal_world: None,
+        },
+        FillStyle::RadialGradient {
+            center,
+            radius,
+            focal_point,
+            ..
+        } => {
+            let c = Point::new(center[0], center[1]);
+            let r_pt = Point::new(center[0] + *radius, center[1]);
+            GradientGizmoOverlay {
+                is_radial: true,
+                start_world: affine * c,
+                end_world: affine * r_pt,
+                radius_world: Some(affine * r_pt),
+                focal_world: focal_point.map(|f| affine * Point::new(f[0], f[1])),
+            }
+        }
+        FillStyle::Solid(_) => GradientGizmoOverlay {
+            is_radial: false,
+            start_world: affine * Point::ZERO,
+            end_world: affine * Point::new(100.0, 0.0),
+            radius_world: None,
+            focal_world: None,
+        },
+    }
+}
+
+fn hit_test_gradient_handle(
+    gizmo: &GradientGizmoOverlay,
+    world_pt: Point,
+    tol: f64,
+) -> Option<GradientHandleKind> {
+    if gizmo.is_radial {
+        if let Some(fp) = gizmo.focal_world
+            && fp.distance(world_pt) <= tol
+        {
+            return Some(GradientHandleKind::Focal);
+        }
+        if let Some(rp) = gizmo.radius_world
+            && rp.distance(world_pt) <= tol
+        {
+            return Some(GradientHandleKind::Radius);
+        }
+        if gizmo.start_world.distance(world_pt) <= tol {
+            return Some(GradientHandleKind::Center);
+        }
+        None
+    } else if gizmo.start_world.distance(world_pt) <= tol {
+        Some(GradientHandleKind::Start)
+    } else if gizmo.end_world.distance(world_pt) <= tol {
+        Some(GradientHandleKind::End)
+    } else {
+        None
+    }
+}
+
+fn apply_gradient_handle_drag(
+    initial: &FillStyle,
+    handle: GradientHandleKind,
+    local_pt: Point,
+) -> FillStyle {
+    match initial {
+        FillStyle::LinearGradient {
+            start,
+            end,
+            stops,
+            extend,
+        } => {
+            let (mut s, mut e) = (*start, *end);
+            match handle {
+                GradientHandleKind::Start => s = [local_pt.x, local_pt.y],
+                GradientHandleKind::End => e = [local_pt.x, local_pt.y],
+                _ => {}
+            }
+            FillStyle::LinearGradient {
+                start: s,
+                end: e,
+                stops: stops.clone(),
+                extend: *extend,
+            }
+        }
+        FillStyle::RadialGradient {
+            center,
+            radius,
+            focal_point,
+            stops,
+            extend,
+        } => {
+            let mut c = *center;
+            let mut r = *radius;
+            let mut f = *focal_point;
+            match handle {
+                GradientHandleKind::Center => {
+                    let dx = local_pt.x - c[0];
+                    let dy = local_pt.y - c[1];
+                    c = [local_pt.x, local_pt.y];
+                    if let Some(fp) = f {
+                        f = Some([fp[0] + dx, fp[1] + dy]);
+                    }
+                }
+                GradientHandleKind::Radius => {
+                    r = Point::new(c[0], c[1]).distance(local_pt).max(2.0);
+                }
+                GradientHandleKind::Focal => {
+                    f = Some([local_pt.x, local_pt.y]);
+                }
+                _ => {}
+            }
+            FillStyle::RadialGradient {
+                center: c,
+                radius: r,
+                focal_point: f,
+                stops: stops.clone(),
+                extend: *extend,
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn sample_width_profile_app(profile: &[StrokeWidthPoint], t: f64) -> (f64, f64) {
+    if profile.is_empty() {
+        return (1.0, 1.0);
+    }
+    let t = t.clamp(0.0, 1.0);
+    if t <= profile[0].t {
+        return (profile[0].left_ratio, profile[0].right_ratio);
+    }
+    let last = profile[profile.len() - 1];
+    if t >= last.t {
+        return (last.left_ratio, last.right_ratio);
+    }
+    for pair in profile.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if t >= a.t && t <= b.t {
+            let span = b.t - a.t;
+            if span <= 1e-9 {
+                return (b.left_ratio, b.right_ratio);
+            }
+            let u = ((t - a.t) / span).clamp(0.0, 1.0);
+            let s = u * u * (3.0 - 2.0 * u);
+            return (
+                a.left_ratio + (b.left_ratio - a.left_ratio) * s,
+                a.right_ratio + (b.right_ratio - a.right_ratio) * s,
+            );
+        }
+    }
+    (last.left_ratio, last.right_ratio)
+}
+
+fn flatten_first_subpath(path: &BezPath) -> (Vec<Point>, bool) {
+    let mut pts: Vec<Point> = Vec::new();
+    let mut closed = false;
+    kurbo::flatten(path.elements().iter().copied(), 0.5, |el| match el {
+        PathEl::MoveTo(p) => {
+            if pts.is_empty() {
+                pts.push(p);
+            }
+        }
+        PathEl::LineTo(p) => {
+            if pts.last().is_none_or(|prev| prev.distance(p) > 1e-4) {
+                pts.push(p);
+            }
+        }
+        PathEl::ClosePath => closed = true,
+        _ => {}
+    });
+    if closed && pts.len() >= 2 && pts[0].distance(pts[pts.len() - 1]) <= 1e-4 {
+        pts.pop();
+    }
+    (pts, closed)
+}
+
+fn sample_path_at_t(path: &BezPath, t: f64) -> Option<(Point, Vec2)> {
+    let (pts, closed) = flatten_first_subpath(path);
+    let n = pts.len();
+    if n < 2 {
+        return None;
+    }
+    let seg_count = if closed { n } else { n - 1 };
+    let mut cum = vec![0.0; seg_count + 1];
+    for i in 0..seg_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        cum[i + 1] = cum[i] + a.distance(b);
+    }
+    let total = cum[seg_count];
+    if total <= 1e-6 {
+        return None;
+    }
+    let target = t.clamp(0.0, 1.0) * total;
+    for i in 0..seg_count {
+        if target <= cum[i + 1] || i + 1 == seg_count {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            let seg_len = (cum[i + 1] - cum[i]).max(1e-9);
+            let frac = ((target - cum[i]) / seg_len).clamp(0.0, 1.0);
+            let p = a.lerp(b, frac);
+            let dir = b - a;
+            let len = dir.hypot();
+            let tan = if len > 1e-9 {
+                dir / len
+            } else {
+                Vec2::new(1.0, 0.0)
+            };
+            return Some((p, Vec2::new(-tan.y, tan.x)));
+        }
+    }
+    None
+}
+
+fn nearest_point_on_path_with_t(path: &BezPath, local_pt: Point) -> Option<(f64, Point, Vec2, f64)> {
+    let (pts, closed) = flatten_first_subpath(path);
+    let n = pts.len();
+    if n < 2 {
+        return None;
+    }
+    let seg_count = if closed { n } else { n - 1 };
+    let mut cum = vec![0.0; seg_count + 1];
+    for i in 0..seg_count {
+        cum[i + 1] = cum[i] + pts[i].distance(pts[(i + 1) % n]);
+    }
+    let total = cum[seg_count];
+    if total <= 1e-6 {
+        return None;
+    }
+    let mut best: Option<(f64, f64, Point, Vec2)> = None;
+    for i in 0..seg_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let ab = b - a;
+        let ab_len2 = ab.hypot2();
+        let frac = if ab_len2 > 1e-9 {
+            ((local_pt - a).dot(ab) / ab_len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let proj = a + ab * frac;
+        let dist = proj.distance(local_pt);
+        if best.is_none_or(|b| dist < b.0) {
+            let len = ab_len2.sqrt();
+            let tan = if len > 1e-9 {
+                ab / len
+            } else {
+                Vec2::new(1.0, 0.0)
+            };
+            let t = ((cum[i] + (cum[i + 1] - cum[i]) * frac) / total).clamp(0.0, 1.0);
+            best = Some((dist, t, proj, Vec2::new(-tan.y, tan.x)));
+        }
+    }
+    best.map(|(dist, t, p, normal)| (t, p, normal, dist))
+}
+
+fn collect_width_handles(
+    elements: &[DisplayElement],
+    selected_ids: &[ElementId],
+) -> Vec<WidthHandleOverlay> {
+    let mut out = Vec::new();
+    for el in elements {
+        let DisplayElement::VectorObject(group) = el else {
+            continue;
+        };
+        if !selected_ids.contains(&group.id) {
+            continue;
+        }
+        let affine = group.transform.to_affine();
+        for shape in &group.shapes {
+            let Some(stroke) = &shape.stroke else {
+                continue;
+            };
+            if stroke.width <= 0.0 {
+                continue;
+            }
+            let kurbo_path = shape.path.to_kurbo();
+            let half = stroke.width * 0.5;
+            if stroke.width_profile.is_empty() {
+                for &t in &[0.0, 0.5, 1.0] {
+                    if let Some((spine, normal)) = sample_path_at_t(&kurbo_path, t) {
+                        out.push(WidthHandleOverlay {
+                            t,
+                            spine_world: affine * spine,
+                            left_world: affine * (spine + normal * half),
+                            right_world: affine * (spine - normal * half),
+                            group_id: group.id,
+                            shape_id: shape.id,
+                        });
+                    }
+                }
+            } else {
+                for pt in &stroke.width_profile {
+                    if let Some((spine, normal)) = sample_path_at_t(&kurbo_path, pt.t) {
+                        out.push(WidthHandleOverlay {
+                            t: pt.t,
+                            spine_world: affine * spine,
+                            left_world: affine * (spine + normal * (half * pt.left_ratio)),
+                            right_world: affine * (spine - normal * (half * pt.right_ratio)),
+                            group_id: group.id,
+                            shape_id: shape.id,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn layer_ids(

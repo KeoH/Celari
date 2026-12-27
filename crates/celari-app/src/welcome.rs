@@ -168,6 +168,9 @@ pub fn build_demo_project(lang: Language) -> Project {
         join: StrokeJoin::Round,
         miter_limit: 4.0,
         segment_colors: Default::default(),
+        width_profile: Vec::new(),
+        dash_pattern: Vec::new(),
+        dash_offset: 0.0,
     };
 
     // Layer 0: Background (sky gradient + floor band + ground line)

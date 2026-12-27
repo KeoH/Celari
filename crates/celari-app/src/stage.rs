@@ -1657,6 +1657,60 @@ impl StageViewport {
                 painter.circle_stroke(tip, r_px.max(3.0), Stroke::new(1.5, tokens.onion_prev));
             }
         }
+
+        // Gradient Transform (F) gizmo overlay.
+        if let Some(gizmo) = &overlay.gradient_gizmo {
+            let s = self.coords.stage_to_screen(gizmo.start_world);
+            let e = self.coords.stage_to_screen(gizmo.end_world);
+            if gizmo.is_radial {
+                let rad_px = (e - s).length().max(4.0);
+                paint_dashed_polyline(
+                    painter,
+                    &(0..=32)
+                        .map(|i| {
+                            let a = (i as f32 / 32.0) * std::f32::consts::TAU;
+                            pos2(s.x + a.cos() * rad_px, s.y + a.sin() * rad_px)
+                        })
+                        .collect::<Vec<_>>(),
+                    5.0,
+                    4.0,
+                    Stroke::new(1.2, accent),
+                );
+                painter.line_segment([s, e], Stroke::new(1.2, accent));
+                painter.circle_filled(s, 5.0, Color32::WHITE);
+                painter.circle_stroke(s, 5.0, Stroke::new(1.6, accent));
+                let rrect = Rect::from_center_size(e, vec2(8.0, 8.0));
+                painter.rect_filled(rrect, CornerRadius::same(1), accent);
+                painter.rect_stroke(rrect, CornerRadius::same(1), Stroke::new(1.2, Color32::WHITE), StrokeKind::Outside);
+                if let Some(fw) = gizmo.focal_world {
+                    let f = self.coords.stage_to_screen(fw);
+                    painter.line_segment([s, f], Stroke::new(1.0, tokens.audio_wave));
+                    painter.circle_filled(f, 4.0, tokens.audio_wave);
+                    painter.circle_stroke(f, 4.0, Stroke::new(1.2, Color32::WHITE));
+                }
+            } else {
+                painter.line_segment([s, e], Stroke::new(1.6, accent));
+                painter.circle_filled(s, 5.5, Color32::WHITE);
+                painter.circle_stroke(s, 5.5, Stroke::new(1.8, accent));
+                let erect = Rect::from_center_size(e, vec2(9.0, 9.0));
+                painter.rect_filled(erect, CornerRadius::same(1), accent);
+                painter.rect_stroke(erect, CornerRadius::same(1), Stroke::new(1.4, Color32::WHITE), StrokeKind::Outside);
+            }
+        }
+
+        // Width Tool (U) handles overlay.
+        for wh in &overlay.width_handles {
+            let spine = self.coords.stage_to_screen(wh.spine_world);
+            let left = self.coords.stage_to_screen(wh.left_world);
+            let right = self.coords.stage_to_screen(wh.right_world);
+            painter.line_segment([left, right], Stroke::new(1.2, accent));
+            painter.circle_filled(spine, 3.8, accent);
+            painter.circle_stroke(spine, 3.8, Stroke::new(1.0, Color32::WHITE));
+            painter.circle_filled(left, 4.2, Color32::WHITE);
+            painter.circle_stroke(left, 4.2, Stroke::new(1.4, accent));
+            painter.circle_filled(right, 4.2, Color32::WHITE);
+            painter.circle_stroke(right, 4.2, Stroke::new(1.4, accent));
+        }
     }
 
     fn paint_stage_grid(&self, painter: &egui::Painter, tokens: &ThemeTokens, base_grid: f64) {

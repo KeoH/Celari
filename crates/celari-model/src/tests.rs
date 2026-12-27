@@ -1178,3 +1178,44 @@ fn group_and_ungroup_elements_command_preserve_world_geometry_and_undo() {
     assert_eq!(orig_els[0].id(), id1);
     assert_eq!(orig_els[1].id(), id2);
 }
+
+#[test]
+fn stroke_width_profile_and_dash_serde_backwards_compat() {
+    // Default stroke omits new fields for backwards-compatible JSON.
+    let plain = StrokeStyle::new(ColorRef::Literal(ColorRgba8::BLACK), 4.0);
+    let plain_json = serde_json::to_string(&plain).unwrap();
+    assert!(!plain_json.contains("width_profile"));
+    assert!(!plain_json.contains("dash_pattern"));
+    assert!(!plain_json.contains("dash_offset"));
+
+    // Legacy JSON without Phase 5 fields loads cleanly with empty defaults.
+    let legacy = r#"{"color":{"Literal":{"r":0,"g":0,"b":0,"a":255}},"width":3.0,"cap":"Round","join":"Round","miter_limit":4.0}"#;
+    let parsed: StrokeStyle = serde_json::from_str(legacy).unwrap();
+    assert!(parsed.width_profile.is_empty());
+    assert!(parsed.dash_pattern.is_empty());
+    assert_eq!(parsed.dash_offset, 0.0);
+
+    // Populated width profile & dash pattern roundtrip cleanly and upsert merges/clamps/sorts.
+    let mut styled = StrokeStyle::new(ColorRef::Literal(ColorRgba8::BLACK), 8.0);
+    styled.width_profile = StrokeStyle::profile_taper_both();
+    styled.upsert_width_point(StrokeWidthPoint {
+        t: 0.51,
+        left_ratio: 2.0,
+        right_ratio: 1.5,
+    });
+    assert_eq!(styled.width_profile.len(), 3);
+    assert!((styled.width_profile[1].left_ratio - 2.0).abs() < 1e-6);
+    styled.upsert_width_point(StrokeWidthPoint {
+        t: 0.25,
+        left_ratio: 99.0,
+        right_ratio: -1.0,
+    });
+    assert_eq!(styled.width_profile.len(), 4);
+    assert!((styled.width_profile[1].left_ratio - 6.0).abs() < 1e-6);
+    assert!((styled.width_profile[1].right_ratio - 0.05).abs() < 1e-6);
+    styled.dash_pattern = vec![12.0, 6.0];
+    styled.dash_offset = 3.0;
+
+    let rt: StrokeStyle = serde_json::from_str(&serde_json::to_string(&styled).unwrap()).unwrap();
+    assert_eq!(rt, styled);
+}

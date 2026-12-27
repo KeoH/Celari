@@ -4142,3 +4142,197 @@ fn subselection_multi_node_marquee_and_delete_nodes() {
     };
     assert_eq!(g.shapes[0].path.to_kurbo().segments().count(), 3);
 }
+
+#[test]
+fn phase5_gradient_transform_width_tool_and_symbol_color_effects() {
+    use crate::tools::FillKind;
+    use celari_model::{
+        ColorEffect, DisplayElement, ElementId, FillStyle, Project, Symbol, SymbolInstance,
+        SymbolKind, SymbolPlayback, Timeline, Transform2D, UpdateElementAppearanceCommand,
+    };
+
+    // 1. Shortcuts F & U select GradientTransform & WidthTool.
+    assert_eq!(
+        resolve_key_shortcut(Key::F, Modifiers::NONE, false),
+        Some(ShortcutAction::SelectTool(ToolKind::GradientTransform))
+    );
+    assert_eq!(
+        resolve_key_shortcut(Key::U, Modifiers::NONE, false),
+        Some(ShortcutAction::SelectTool(ToolKind::WidthTool))
+    );
+
+    let mut app = CelariApp::new_headless();
+    app.tools.settings.fill_kind = FillKind::LinearGradient;
+    app.tools.settings.lock_fill = false;
+
+    // 2. Draw a rectangle with a LinearGradient fill & stroke.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(300.0, 200.0), false, &mut app.project, 0, 0, 0, 0.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+
+    let rect_id = app.tools.selected_ids[0];
+    let get_shape = |p: &Project| match &p.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+    {
+        DisplayElement::VectorObject(g) => g.shapes[0].clone(),
+        _ => panic!("expected VectorObject"),
+    };
+    let s0 = get_shape(&app.project);
+    let orig_end = match &s0.fill {
+        Some(FillStyle::LinearGradient { end, .. }) => end,
+        other => panic!("expected LinearGradient, got {other:?}"),
+    };
+    assert!((orig_end[0] - 300.0).abs() < 1e-6);
+
+    // 3. GradientTransform (F): drag End handle to (360, 180) and verify commit + undo.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::GradientTransform));
+    let overlay = app.tools.build_overlay(&app.project, 0, 0, 0);
+    assert!(overlay.gradient_gizmo.is_some());
+    app.tools.on_pointer_down(
+        Point::new(orig_end[0], orig_end[1]),
+        false,
+        10.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.2,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(360.0, 180.0), false, &mut app.project, 0, 0, 0, 0.3);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    match &get_shape(&app.project).fill {
+        Some(FillStyle::LinearGradient { end, .. }) => {
+            assert!((end[0] - 360.0).abs() < 1e-6);
+            assert!((end[1] - 180.0).abs() < 1e-6);
+        }
+        other => panic!("expected LinearGradient after drag, got {other:?}"),
+    }
+    app.history.undo(&mut app.project).unwrap();
+    match &get_shape(&app.project).fill {
+        Some(FillStyle::LinearGradient { end, .. }) => {
+            assert!((end[0] - orig_end[0]).abs() < 1e-6);
+        }
+        other => panic!("expected LinearGradient after undo, got {other:?}"),
+    }
+
+    // 4. WidthTool (U): drag top edge midpoint symmetrically and verify width_profile + undo.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::WidthTool));
+    app.tools.select_only(rect_id);
+    app.tools.alt_held = false;
+    app.tools.on_pointer_down(
+        Point::new(200.0, 100.0),
+        false,
+        12.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.4,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(200.0, 88.0), false, &mut app.project, 0, 0, 0, 0.5);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let widened = get_shape(&app.project).stroke.unwrap();
+    assert!(!widened.width_profile.is_empty());
+    assert!(widened.width_profile[0].left_ratio > 1.5);
+    assert!(
+        (widened.width_profile[0].left_ratio - widened.width_profile[0].right_ratio).abs() < 1e-6
+    );
+    app.history.undo(&mut app.project).unwrap();
+    assert!(get_shape(&app.project).stroke.unwrap().width_profile.is_empty());
+
+    // 5. SymbolInstance ColorEffect (Tint + Alpha) + BlendMode via UpdateElementAppearanceCommand.
+    let sym_id = celari_model::SymbolId::new();
+    app.project.library.symbols.insert(
+        sym_id,
+        Symbol {
+            id: sym_id,
+            name: "FxSym".to_string(),
+            kind: SymbolKind::Graphic,
+            timeline: Timeline::default(),
+            pivot: [0.0, 0.0],
+            folder_id: None,
+            source_link: None,
+        },
+    );
+    let inst_id = ElementId::new();
+    let scene_id = app.project.scenes[0].id;
+    let layer_id = app.project.scenes[0].timeline.layers[0].id;
+    app.history
+        .execute(
+            Box::new(celari_model::AddElementCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                DisplayElement::SymbolInstance(SymbolInstance {
+                    id: inst_id,
+                    symbol_id: sym_id,
+                    transform: Transform2D::IDENTITY,
+                    color_effect: ColorEffect::default(),
+                    playback: SymbolPlayback::Loop,
+                    first_frame: 0,
+                    blend_mode: celari_model::BlendMode::Normal,
+                }),
+            )),
+            &mut app.project,
+        )
+        .unwrap();
+    let fx = ColorEffect {
+        alpha: 0.6,
+        brightness: 0.15,
+        tint_color: Some(ColorRef::Literal(ColorRgba8::new(255, 60, 60, 255))),
+        tint_amount: 0.5,
+    };
+    app.history
+        .execute(
+            Box::new(UpdateElementAppearanceCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                inst_id,
+                fx,
+                celari_model::BlendMode::Screen,
+            )),
+            &mut app.project,
+        )
+        .unwrap();
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    let DisplayElement::SymbolInstance(inst) = els.iter().find(|e| e.id() == inst_id).unwrap()
+    else {
+        panic!("expected SymbolInstance");
+    };
+    assert_eq!(inst.color_effect, fx);
+    assert_eq!(inst.blend_mode, celari_model::BlendMode::Screen);
+}

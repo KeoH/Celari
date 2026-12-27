@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::elements::{ColorEffect, FillRule, GradientExtend, StrokeCap, StrokeJoin};
+use crate::elements::{
+    ColorEffect, FillRule, GradientExtend, StrokeCap, StrokeJoin, StrokeWidthPoint,
+};
 use crate::ids::{BitmapAssetId, ElementId, LayerId, SceneId};
 use crate::project::{BlendMode, ColorRgba8};
 use crate::timeline::LayerKind;
@@ -42,6 +44,9 @@ pub struct ResolvedStroke {
     pub join: StrokeJoin,
     pub miter_limit: f64,
     pub segment_colors: BTreeMap<usize, ColorRgba8>,
+    pub width_profile: Vec<StrokeWidthPoint>,
+    pub dash_pattern: Vec<f64>,
+    pub dash_offset: f64,
 }
 
 impl ResolvedStroke {

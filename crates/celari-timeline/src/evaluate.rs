@@ -601,6 +601,9 @@ fn resolve_stroke(
         join: stroke.join,
         miter_limit: stroke.miter_limit,
         segment_colors,
+        width_profile: stroke.width_profile.clone(),
+        dash_pattern: stroke.dash_pattern.clone(),
+        dash_offset: stroke.dash_offset,
     }
 }
 

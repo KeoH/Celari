@@ -1250,6 +1250,9 @@ fn resolve_stroke_spec(
         join: parse_stroke_join(spec.join.as_deref())?,
         miter_limit,
         segment_colors,
+        width_profile: Vec::new(),
+        dash_pattern: Vec::new(),
+        dash_offset: 0.0,
     })
 }
 

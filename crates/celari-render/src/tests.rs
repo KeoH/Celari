@@ -504,6 +504,9 @@ fn cpu_renders_5000_bezier_curves_benchmark_correctness() {
                 join: StrokeJoin::Round,
                 miter_limit: 4.0,
                 segment_colors: Default::default(),
+                width_profile: Vec::new(),
+                dash_pattern: Vec::new(),
+                dash_offset: 0.0,
             }),
             color_effect: ColorEffect::default(),
             blend_mode: BlendMode::Normal,
@@ -819,6 +822,9 @@ fn cpu_renders_per_segment_and_transparent_stroke_edges() {
                 join: StrokeJoin::Miter,
                 miter_limit: 4.0,
                 segment_colors: seg_colors,
+                width_profile: Vec::new(),
+                dash_pattern: Vec::new(),
+                dash_offset: 0.0,
             }),
             BlendMode::Normal,
         )],
@@ -863,6 +869,9 @@ fn cpu_renders_per_segment_and_transparent_stroke_edges() {
             join: StrokeJoin::Miter,
             miter_limit: 4.0,
             segment_colors: wrap_colors,
+            width_profile: Vec::new(),
+            dash_pattern: Vec::new(),
+            dash_offset: 0.0,
         }),
         BlendMode::Normal,
     )];
@@ -876,4 +885,149 @@ fn cpu_renders_per_segment_and_transparent_stroke_edges() {
     );
     // Bottom edge (60, 102) must show background (transparent stroke).
     assert_eq!(pixel_at(&wrap_img, width, 60, 102), [bg.r, bg.g, bg.b, 255]);
+}
+
+#[test]
+fn cpu_renders_variable_width_profile_and_dashed_strokes() {
+    use std::collections::BTreeMap;
+    let width = 160;
+    let height = 100;
+    let bg = ColorRgba8::new(20, 22, 28, 255);
+    let ink = ColorRgba8::new(240, 160, 70, 255);
+
+    // 1. Variable-width spindle horizontal line: wide at midpoint (80, 30), thin at start (12, 30).
+    let mut line_path = BezPath::new();
+    line_path.move_to((10.0, 30.0));
+    line_path.line_to((150.0, 30.0));
+
+    // 2. Dashed horizontal line at y = 70 with dash=16, gap=16.
+    let mut dash_path = BezPath::new();
+    dash_path.move_to((10.0, 70.0));
+    dash_path.line_to((150.0, 70.0));
+
+    // 3. Closed circle/rect with variable-width profile (verify no winding inversion in interior).
+    let rect_path = Rect::new(20.0, 5.0, 45.0, 20.0).to_path(0.1);
+    let _ = rect_path;
+
+    let scene = EvaluatedScene {
+        scene_id: SceneId::new(),
+        frame: 0,
+        width,
+        height,
+        background_color: bg,
+        camera_transform: Affine::IDENTITY,
+        layers: vec![EvaluatedLayer {
+            layer_id: LayerId::new(),
+            name: "Strokes".to_string(),
+            kind: LayerKind::Normal,
+            visible: true,
+            outline_mode: false,
+            outline_color: ColorRgba8::BLACK,
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+            drawables: vec![
+                EvaluatedDrawable::Vector {
+                    element_id: None,
+                    path: line_path,
+                    transform: Affine::IDENTITY,
+                    fill: None,
+                    fill_rule: FillRule::NonZero,
+                    stroke: Some(ResolvedStroke {
+                        color: ink,
+                        width: 24.0,
+                        cap: StrokeCap::Butt,
+                        join: StrokeJoin::Round,
+                        miter_limit: 4.0,
+                        segment_colors: BTreeMap::new(),
+                        width_profile: celari_model::elements::StrokeStyle::profile_taper_both(),
+                        dash_pattern: Vec::new(),
+                        dash_offset: 0.0,
+                    }),
+                    color_effect: ColorEffect::default(),
+                    blend_mode: BlendMode::Normal,
+                },
+                EvaluatedDrawable::Vector {
+                    element_id: None,
+                    path: dash_path,
+                    transform: Affine::IDENTITY,
+                    fill: None,
+                    fill_rule: FillRule::NonZero,
+                    stroke: Some(ResolvedStroke {
+                        color: ink,
+                        width: 6.0,
+                        cap: StrokeCap::Butt,
+                        join: StrokeJoin::Round,
+                        miter_limit: 4.0,
+                        segment_colors: BTreeMap::new(),
+                        width_profile: Vec::new(),
+                        dash_pattern: vec![16.0, 16.0],
+                        dash_offset: 0.0,
+                    }),
+                    color_effect: ColorEffect::default(),
+                    blend_mode: BlendMode::Normal,
+                },
+            ],
+        }],
+    };
+
+    let mut cpu = CpuRenderer::new(width, height).unwrap();
+    let img = cpu
+        .render_to_straight_rgba8(&scene, None, None, &StageRenderOptions::default())
+        .unwrap();
+
+    // Spindle center at (80, 39) is inside the thick ribbon; start at (14, 39) is background.
+    assert_eq!(pixel_at(&img, width, 80, 39), [ink.r, ink.g, ink.b, 255]);
+    assert_eq!(pixel_at(&img, width, 14, 39), [bg.r, bg.g, bg.b, 255]);
+
+    // Dashed line: x=18 (8 px into first dash) is ink; x=34 (8 px into first gap) is bg.
+    assert_eq!(pixel_at(&img, width, 18, 70), [ink.r, ink.g, ink.b, 255]);
+    assert_eq!(pixel_at(&img, width, 34, 70), [bg.r, bg.g, bg.b, 255]);
+
+    // Verify closed subpath with variable-width profile keeps interior clear (no winding inversion).
+    let closed_scene = EvaluatedScene {
+        scene_id: SceneId::new(),
+        frame: 0,
+        width: 120,
+        height: 120,
+        background_color: bg,
+        camera_transform: Affine::IDENTITY,
+        layers: vec![EvaluatedLayer {
+            layer_id: LayerId::new(),
+            name: "Closed".to_string(),
+            kind: LayerKind::Normal,
+            visible: true,
+            outline_mode: false,
+            outline_color: ColorRgba8::BLACK,
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+            drawables: vec![EvaluatedDrawable::Vector {
+                element_id: None,
+                path: Rect::new(20.0, 20.0, 100.0, 100.0).to_path(0.1),
+                transform: Affine::IDENTITY,
+                fill: None,
+                fill_rule: FillRule::NonZero,
+                stroke: Some(ResolvedStroke {
+                    color: ink,
+                    width: 10.0,
+                    cap: StrokeCap::Round,
+                    join: StrokeJoin::Round,
+                    miter_limit: 4.0,
+                    segment_colors: BTreeMap::new(),
+                    width_profile: celari_model::elements::StrokeStyle::profile_taper_both(),
+                    dash_pattern: Vec::new(),
+                    dash_offset: 0.0,
+                }),
+                color_effect: ColorEffect::default(),
+                blend_mode: BlendMode::Normal,
+            }],
+        }],
+    };
+    let mut cpu2 = CpuRenderer::new(120, 120).unwrap();
+    let closed_img = cpu2
+        .render_to_straight_rgba8(&closed_scene, None, None, &StageRenderOptions::default())
+        .unwrap();
+    // Center (60, 60) must be background (not filled by winding inversion).
+    assert_eq!(pixel_at(&closed_img, 120, 60, 60), [bg.r, bg.g, bg.b, 255]);
+    // Bottom edge (60, 100) must be stroked with ink.
+    assert_eq!(pixel_at(&closed_img, 120, 60, 100), [ink.r, ink.g, ink.b, 255]);
 }
