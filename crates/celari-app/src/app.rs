@@ -3515,7 +3515,7 @@ impl CelariApp {
 
                     ui.add_space(4.0);
 
-                    // 2. Classic menu bar items (File, Edit, View, Settings)
+                    // 2. Classic menu bar items (File, Edit, View)
                     self.show_menu_bar_items(ui, &ctx, tokens);
 
                     if self.has_active_project {
@@ -3620,7 +3620,7 @@ impl CelariApp {
                             vec2(26.0, 26.0),
                             true,
                             self.settings_open,
-                            lang.t("Settings", "Configuración"),
+                            lang.t("Preferences", "Preferencias"),
                             |painter, center, color| paint_settings_icon(painter, center, color),
                         ) {
                             self.settings_open = !self.settings_open;
@@ -3852,6 +3852,11 @@ impl CelariApp {
                             ui.close();
                         }
                     });
+                    ui.separator();
+                    if menu_row_button(ui, lang.t("Preferences...", "Preferencias..."), "") {
+                        self.settings_open = true;
+                        ui.close();
+                    }
                     ui.separator();
                     if menu_row_button(ui, lang.t("Quit", "Salir"), "Alt+F4") {
                         self.request_quit(&ctx);
@@ -4415,65 +4420,6 @@ impl CelariApp {
                         }
                     });
                     });
-                },
-            );
-
-            // --- SETTINGS / CONFIGURACIÓN ---
-            ui.menu_button(
-                RichText::new(lang.t("Settings", "Configuración"))
-                    .size(12.5)
-                    .color(tokens.text_primary),
-                |ui| {
-                    ui.set_min_width(220.0);
-                    ui.label(
-                        RichText::new(lang.t("Interface Theme", "Tema de interfaz"))
-                            .size(11.0)
-                            .color(tokens.text_muted),
-                    );
-                    let mut theme = self.theme_mode;
-                    if ui
-                        .radio_value(
-                            &mut theme,
-                            ThemeMode::GrafitoSuave,
-                            lang.t("Soft Graphite (Dark)", "Grafito Suave (Oscuro)"),
-                        )
-                        .clicked()
-                    {
-                        self.set_theme_mode(theme);
-                        ui.close();
-                    }
-                    if ui
-                        .radio_value(
-                            &mut theme,
-                            ThemeMode::ModoClaroNeutro,
-                            lang.t("Neutral Light (Light)", "Modo Claro Neutro (Claro)"),
-                        )
-                        .clicked()
-                    {
-                        self.set_theme_mode(theme);
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.label(
-                        RichText::new(lang.t("Language", "Idioma"))
-                            .size(11.0)
-                            .color(tokens.text_muted),
-                    );
-                    for option in Language::ALL {
-                        let mut selected = self.language;
-                        if ui
-                            .radio_value(&mut selected, option, option.native_name())
-                            .clicked()
-                        {
-                            self.set_language(option);
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    if menu_row_button(ui, lang.t("Preferences...", "Preferencias..."), "") {
-                        self.settings_open = true;
-                        ui.close();
-                    }
                 },
             );
     }
