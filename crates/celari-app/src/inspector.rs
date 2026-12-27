@@ -19,10 +19,10 @@ use celari_model::timeline::{KeyframeContent, LayerKind};
 use celari_model::{
     AddElementCommand, AddSwatchCommand, AssetStore, BreakApartSymbolInstanceCommand,
     CommandHistory, ConvertSelectionToSymbolCommand, DeleteSymbolCommand,
-    DuplicateElementsCommand, ExtendLayerToFrameCommand, LayerStateChange,
-    ReplaceKeyframeElementsCommand, SetTweenCommand, UpdateElementAppearanceCommand,
-    UpdateElementTransformCommand, UpdateLayerStateCommand, UpdateShapeStyleCommand,
-    UpdateSwatchCommand,
+    DuplicateElementsCommand, ExtendLayerToFrameCommand, GroupElementsCommand, LayerStateChange,
+    ReplaceKeyframeElementsCommand, SetTweenCommand, UngroupElementsCommand,
+    UpdateElementAppearanceCommand, UpdateElementTransformCommand, UpdateLayerStateCommand,
+    UpdateShapeStyleCommand, UpdateSwatchCommand,
 };
 use celari_render::{CpuRenderer, StageRenderOptions, unpremultiply_rgba8};
 use celari_timeline::evaluate_scene;
@@ -34,6 +34,10 @@ use egui::{
 };
 use peniko::ImageData;
 
+use crate::align::{
+    AlignMode, DistributeMode, FlipAxis, apply_align_selection, apply_distribute_selection,
+    apply_flip_selection,
+};
 use crate::app::{
     ArrangeDirection, DEFAULT_JOIN_TOLERANCE_WORLD, ImageFitMode, ImagePlacementRole,
     apply_arrange_selection, apply_join_selected_paths, can_join_selection,
@@ -132,6 +136,7 @@ pub struct InspectorPanel {
     pub symbol_name_buf: String,
     pub symbol_kind: SymbolKind,
     pub lock_stage_aspect: bool,
+    pub align_to_stage: bool,
     pub library_source: LibraryViewSource,
     pub external_import_linked: bool,
     pub external_search: String,
@@ -170,6 +175,7 @@ impl InspectorPanel {
             symbol_name_buf: "Symbol_1".to_string(),
             symbol_kind: SymbolKind::Graphic,
             lock_stage_aspect: true,
+            align_to_stage: false,
             library_source: LibraryViewSource::Local,
             external_import_linked: true,
             external_search: String::new(),
@@ -643,6 +649,205 @@ impl InspectorPanel {
                         dir,
                     );
                 }
+
+                // Group / Ungroup actions
+                let (sel_vec_count, has_multi_shape_grp) = project
+                    .scenes
+                    .get(scene_idx)
+                    .and_then(|s| s.timeline.layers.get(layer_idx))
+                    .filter(|l| !l.locked)
+                    .and_then(|l| l.keyframe_at(current_frame))
+                    .and_then(|(_, kf)| kf.content.as_vector())
+                    .map(|els| {
+                        let vc = els
+                            .iter()
+                            .filter(|e| {
+                                tools.selected_ids.contains(&e.id())
+                                    && matches!(e, DisplayElement::VectorObject(_))
+                            })
+                            .count();
+                        let multi = els.iter().any(|e| {
+                            tools.selected_ids.contains(&e.id())
+                                && matches!(e, DisplayElement::VectorObject(g) if g.shapes.len() > 1)
+                        });
+                        (vc, multi)
+                    })
+                    .unwrap_or((0, false));
+                if sel_vec_count >= 2 || has_multi_shape_grp {
+                    ui.horizontal(|ui| {
+                        if sel_vec_count >= 2
+                            && ui
+                                .small_button(lang.t("Group (Ctrl+G)", "Agrupar (Ctrl+G)"))
+                                .clicked()
+                            && let Some((scene_id, layer_id)) =
+                                scene_layer_ids(project, scene_idx, layer_idx)
+                        {
+                            let cmd = GroupElementsCommand::new(
+                                scene_id,
+                                layer_id,
+                                current_frame,
+                                tools.selected_ids.clone(),
+                            );
+                            let gid = cmd.grouped_id();
+                            if history.execute(Box::new(cmd), project).is_ok() {
+                                tools.select_only(gid);
+                            }
+                        }
+                        if has_multi_shape_grp
+                            && ui
+                                .small_button(lang.t("Ungroup", "Desagrupar"))
+                                .on_hover_text(lang.t(
+                                    "Ungroup selected objects (Ctrl+Shift+G)",
+                                    "Desagrupar objetos seleccionados (Ctrl+Shift+G)",
+                                ))
+                                .clicked()
+                            && let Some((scene_id, layer_id)) =
+                                scene_layer_ids(project, scene_idx, layer_idx)
+                        {
+                            let before_ids: HashSet<celari_model::ElementId> = project
+                                .scenes
+                                .get(scene_idx)
+                                .and_then(|s| s.timeline.layers.get(layer_idx))
+                                .and_then(|l| l.keyframe_at(current_frame))
+                                .and_then(|(_, kf)| kf.content.as_vector())
+                                .map(|els| els.iter().map(|e| e.id()).collect())
+                                .unwrap_or_default();
+                            let cmd = UngroupElementsCommand::new(
+                                scene_id,
+                                layer_id,
+                                current_frame,
+                                tools.selected_ids.clone(),
+                            );
+                            if history.execute(Box::new(cmd), project).is_ok()
+                                && let Some(els) = project
+                                    .scenes
+                                    .get(scene_idx)
+                                    .and_then(|s| s.timeline.layers.get(layer_idx))
+                                    .and_then(|l| l.keyframe_at(current_frame))
+                                    .and_then(|(_, kf)| kf.content.as_vector())
+                            {
+                                tools.selected_ids = els
+                                    .iter()
+                                    .map(|e| e.id())
+                                    .filter(|id| !before_ids.contains(id))
+                                    .collect();
+                            }
+                        }
+                    });
+                }
+
+                // Align, Distribute & Flip H/V
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(lang.t("Align", "Alinear"))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                    );
+                    ui.checkbox(&mut self.align_to_stage, lang.t("Stage", "Escenario"))
+                        .on_hover_text(lang.t(
+                            "Align relative to Stage bounds",
+                            "Alinear respecto al tamaño del escenario",
+                        ));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                    let to_stage = self.align_to_stage;
+                    for (mode, lbl, tip_en, tip_es) in [
+                        (AlignMode::Left, "⇤", "Align Left", "Alinear a la izquierda"),
+                        (AlignMode::CenterH, "↔", "Align Center H", "Centrar horizontal"),
+                        (AlignMode::Right, "⇥", "Align Right", "Alinear a la derecha"),
+                        (AlignMode::Top, "⇡", "Align Top", "Alinear arriba"),
+                        (AlignMode::CenterV, "↕", "Align Center V", "Centrar vertical"),
+                        (AlignMode::Bottom, "⇣", "Align Bottom", "Alinear abajo"),
+                    ] {
+                        if ui
+                            .small_button(lbl)
+                            .on_hover_text(lang.t(tip_en, tip_es))
+                            .clicked()
+                        {
+                            apply_align_selection(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                                mode,
+                                to_stage,
+                            );
+                        }
+                    }
+                    let can_dist = tools.selected_ids.len() >= 3;
+                    if ui
+                        .add_enabled(can_dist, egui::Button::new("⋮H").small())
+                        .on_hover_text(lang.t(
+                            "Distribute Horizontally (3+ selected)",
+                            "Distribuir horizontalmente (3+ sel.)",
+                        ))
+                        .clicked()
+                    {
+                        apply_distribute_selection(
+                            project,
+                            history,
+                            scene_idx,
+                            layer_idx,
+                            current_frame,
+                            &tools.selected_ids,
+                            DistributeMode::Horizontal,
+                        );
+                    }
+                    if ui
+                        .add_enabled(can_dist, egui::Button::new("⋯V").small())
+                        .on_hover_text(lang.t(
+                            "Distribute Vertically (3+ selected)",
+                            "Distribuir verticalmente (3+ sel.)",
+                        ))
+                        .clicked()
+                    {
+                        apply_distribute_selection(
+                            project,
+                            history,
+                            scene_idx,
+                            layer_idx,
+                            current_frame,
+                            &tools.selected_ids,
+                            DistributeMode::Vertical,
+                        );
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button(lang.t("Flip H", "Voltear H"))
+                        .on_hover_text(lang.t("Flip horizontally", "Voltear horizontalmente"))
+                        .clicked()
+                    {
+                        apply_flip_selection(
+                            project,
+                            history,
+                            scene_idx,
+                            layer_idx,
+                            current_frame,
+                            &tools.selected_ids,
+                            FlipAxis::Horizontal,
+                        );
+                    }
+                    if ui
+                        .small_button(lang.t("Flip V", "Voltear V"))
+                        .on_hover_text(lang.t("Flip vertically", "Voltear verticalmente"))
+                        .clicked()
+                    {
+                        apply_flip_selection(
+                            project,
+                            history,
+                            scene_idx,
+                            layer_idx,
+                            current_frame,
+                            &tools.selected_ids,
+                            FlipAxis::Vertical,
+                        );
+                    }
+                });
                 if can_join
                     && ui
                         .small_button(lang.t(
@@ -1930,8 +2135,8 @@ impl InspectorPanel {
                     ToolKind::Selection => {
                         ui.label(
                             RichText::new(lang.t(
-                                "Click or drag to select and move whole objects. Use Subselection (A) to edit paths and vertices.",
-                                "Haz clic o arrastra para seleccionar y mover objetos completos. Usa Subselección (A) para editar trazos y vértices.",
+                                "Drag unselected edges or vertices to reshape directly (Animate-style). Click to select, drag selected objects to move.",
+                                "Arrastra bordes o vértices no seleccionados para deformar directamente (estilo Animate). Clic para seleccionar, arrastra objetos seleccionados para moverlos.",
                             ))
                             .size(11.0)
                             .color(tokens.text_secondary),

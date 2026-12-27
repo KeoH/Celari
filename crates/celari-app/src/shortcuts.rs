@@ -93,6 +93,12 @@ pub enum ShortcutAction {
     InsertBlankKeyframe,
     ConvertToSymbol,
     DuplicateSelection,
+    CopySelection,
+    CutSelection,
+    Paste,
+    PasteInPlace,
+    GroupSelection,
+    UngroupSelection,
     BreakApartSymbol,
     JoinPaths,
     BringToFront,
@@ -100,6 +106,8 @@ pub enum ShortcutAction {
     SendBackward,
     SendToBack,
     ToggleOnionSkin,
+    ToggleGrid,
+    ToggleRulers,
     ToggleFocusMode,
     Undo,
     Redo,
@@ -119,6 +127,11 @@ pub fn resolve_key_shortcut(
 ) -> Option<ShortcutAction> {
     let cmd = modifiers.command || modifiers.ctrl;
 
+    // Ctrl+Alt+G toggles the Stage grid.
+    if cmd && modifiers.alt && !text_editing && key == Key::G {
+        return Some(ShortcutAction::ToggleGrid);
+    }
+
     // File & history shortcuts work even while a text field isn't focused (and Ctrl+Z etc. when not editing text).
     if cmd && !modifiers.alt {
         match key {
@@ -128,6 +141,17 @@ pub fn resolve_key_shortcut(
             Key::S => return Some(ShortcutAction::SaveProject),
             Key::O => return Some(ShortcutAction::OpenProject),
             Key::N => return Some(ShortcutAction::NewProject),
+            Key::R if !text_editing => return Some(ShortcutAction::ToggleRulers),
+            Key::G if modifiers.shift => {
+                return (!text_editing).then_some(ShortcutAction::UngroupSelection);
+            }
+            Key::G => return (!text_editing).then_some(ShortcutAction::GroupSelection),
+            Key::C if !text_editing => return Some(ShortcutAction::CopySelection),
+            Key::X if !text_editing => return Some(ShortcutAction::CutSelection),
+            Key::V if !text_editing && modifiers.shift => {
+                return Some(ShortcutAction::PasteInPlace);
+            }
+            Key::V if !text_editing => return Some(ShortcutAction::Paste),
             Key::J if modifiers.shift => {
                 return (!text_editing).then_some(ShortcutAction::JoinPaths);
             }

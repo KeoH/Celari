@@ -1059,3 +1059,122 @@ fn external_library_import_remaps_segment_stroke_swatches() {
         ColorRgba8::new(0x22, 0xAA, 0xEE, 255)
     );
 }
+
+#[test]
+fn group_and_ungroup_elements_command_preserve_world_geometry_and_undo() {
+    use kurbo::Shape;
+
+    let mut project = Project::new_default();
+    let scene_id = project.scenes[0].id;
+    let layer_id = project.scenes[0].timeline.layers[0].id;
+    let mut history = CommandHistory::new();
+
+    let make_rect = |x: f64, y: f64| {
+        let mut path = kurbo::BezPath::new();
+        path.move_to((-10.0, -10.0));
+        path.line_to((10.0, -10.0));
+        path.line_to((10.0, 10.0));
+        path.line_to((-10.0, 10.0));
+        path.close_path();
+        DisplayElement::VectorObject(VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![VectorShape {
+                id: ElementId::new(),
+                path: SerializableBezPath::from(&path),
+                fill: Some(FillStyle::Solid(ColorRgba8::new(0xAA, 0x44, 0x22, 255).into())),
+                stroke: None,
+                fill_rule: FillRule::NonZero,
+            }],
+            transform: Transform2D {
+                x,
+                y,
+                ..Transform2D::IDENTITY
+            },
+        })
+    };
+
+    let e1 = make_rect(100.0, 100.0);
+    let e2 = make_rect(200.0, 150.0);
+    let id1 = e1.id();
+    let id2 = e2.id();
+    history
+        .execute(
+            Box::new(AddElementCommand::new(scene_id, layer_id, 0, e1)),
+            &mut project,
+        )
+        .unwrap();
+    history
+        .execute(
+            Box::new(AddElementCommand::new(scene_id, layer_id, 0, e2)),
+            &mut project,
+        )
+        .unwrap();
+
+    let gcmd = GroupElementsCommand::new(scene_id, layer_id, 0, vec![id1, id2]);
+    let gid = gcmd.grouped_id();
+    history.execute(Box::new(gcmd), &mut project).unwrap();
+
+    let els = project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els.len(), 1);
+    let DisplayElement::VectorObject(grp) = &els[0] else {
+        panic!("expected VectorObject");
+    };
+    assert_eq!(grp.id, gid);
+    assert_eq!(grp.shapes.len(), 2);
+    // Combined bbox spans [90..210, 90..160] -> center (150, 125).
+    assert!((grp.transform.x - 150.0).abs() < 1e-6);
+    assert!((grp.transform.y - 125.0).abs() < 1e-6);
+    let s0_world = {
+        let mut p = grp.shapes[0].path.to_kurbo();
+        p.apply_affine(grp.transform.to_affine());
+        p.bounding_box()
+    };
+    assert!((s0_world.x0 - 90.0).abs() < 1e-6);
+    assert!((s0_world.x1 - 110.0).abs() < 1e-6);
+
+    // Ungroup restores 2 separate VectorObjects at identical world positions.
+    let ucmd = UngroupElementsCommand::new(scene_id, layer_id, 0, vec![gid]);
+    history.execute(Box::new(ucmd), &mut project).unwrap();
+    assert_eq!(
+        project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Undo ungroup -> back to 1 group; undo group -> back to original 2 objects.
+    history.undo(&mut project).unwrap();
+    assert_eq!(
+        project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        1
+    );
+    history.undo(&mut project).unwrap();
+    let orig_els = project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(orig_els.len(), 2);
+    assert_eq!(orig_els[0].id(), id1);
+    assert_eq!(orig_els[1].id(), id2);
+}

@@ -18,18 +18,35 @@ use egui::{Color32, ColorImage, CornerRadius, CursorIcon, Pos2, Rect, Sense, Str
 use kurbo::Point;
 use peniko::ImageData;
 
+use crate::align::FlipAxis;
 use crate::app::{DEFAULT_JOIN_TOLERANCE_WORLD, can_join_selection, selection_arrange_bounds};
 use crate::coords::StageViewportTransform;
 use crate::i18n::Language;
 use crate::shortcuts::ToolKind;
+use crate::snap::ruler_tick_step;
 use crate::theme::ThemeTokens;
 use crate::tools::{SelectedSegmentRef, ToolController, flatten_bezpath_for_preview};
+
+const RULER_SIZE: f32 = 18.0;
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveGuideDrag {
+    horizontal: bool,
+    index: usize,
+}
 
 /// Context-menu action triggered by right-clicking on the Stage canvas.
 #[derive(Debug, Clone)]
 pub enum StageContextAction {
     ConvertToSymbol,
     DuplicateSelection,
+    CopySelection,
+    CutSelection,
+    Paste,
+    PasteInPlace,
+    GroupSelection,
+    UngroupSelection,
+    FlipSelection(FlipAxis),
     BreakApartSymbol,
     JoinPaths,
     DeleteSelection,
@@ -92,6 +109,8 @@ pub struct StageViewport {
     pub show_guides: bool,
     context_menu_world_pt: Point,
     context_menu_segment: Option<SelectedSegmentRef>,
+    last_rotate_angle: Option<f64>,
+    active_guide_drag: Option<ActiveGuideDrag>,
     backend: ViewportBackend,
 }
 
@@ -127,6 +146,8 @@ impl StageViewport {
                             f64::from(stage_height) * 0.5,
                         ),
                         context_menu_segment: None,
+                        last_rotate_angle: None,
+                        active_guide_drag: None,
                         backend: ViewportBackend::Gpu {
                             renderer,
                             device: rs.device.clone(),
@@ -156,6 +177,8 @@ impl StageViewport {
                 f64::from(stage_height) * 0.5,
             ),
             context_menu_segment: None,
+            last_rotate_angle: None,
+            active_guide_drag: None,
             backend: ViewportBackend::Cpu {
                 renderer: cpu,
                 tex_handle: None,
@@ -221,9 +244,14 @@ impl StageViewport {
             }
         }
 
-        // Handle Pan via Space + drag or Middle Mouse Button drag (Audit C-03).
+        // Handle Pan via Space + drag / Middle Mouse drag, and Canvas Rotation via Shift + Space/Middle drag.
+        let shift_held = ui.input(|i| i.modifiers.shift);
         let middle_down = ui.input(|i| i.pointer.middle_down());
         let panning = space_pan_held || middle_down;
+        let rotating_view = panning && shift_held;
+        if !rotating_view {
+            self.last_rotate_angle = None;
+        }
         if panning && response.hovered() {
             ui.ctx().set_cursor_icon(if response.dragged() {
                 CursorIcon::Grabbing
@@ -232,8 +260,9 @@ impl StageViewport {
             });
         } else if !is_playing
             && response.hovered()
-            && tools.active_tool == ToolKind::Subselection
-            && tools.hovered_edge.is_some()
+            && ((tools.active_tool == ToolKind::Subselection && tools.hovered_edge.is_some())
+                || (tools.active_tool == ToolKind::Selection
+                    && (tools.hovered_edge.is_some() || tools.hovered_vertex.is_some())))
         {
             ui.ctx().set_cursor_icon(if tools.is_dragging() {
                 CursorIcon::Grabbing
@@ -242,8 +271,124 @@ impl StageViewport {
             });
         }
 
+        // Handle ruler drag-to-create guide and existing guide dragging (when rulers/guides enabled).
+        let mut guide_handled = false;
+        let ruler_top_rect = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + RULER_SIZE));
+        let ruler_left_rect = Rect::from_min_max(rect.min, pos2(rect.min.x + RULER_SIZE, rect.max.y));
+        if !is_playing && !panning {
+            if let Some(drag) = self.active_guide_drag {
+                guide_handled = true;
+                ui.ctx().set_cursor_icon(if drag.horizontal {
+                    CursorIcon::ResizeVertical
+                } else {
+                    CursorIcon::ResizeHorizontal
+                });
+                if let Some(pos) = response.interact_pointer_pos().or(hovered_pos) {
+                    let wp = self.coords.screen_to_stage(pos);
+                    if drag.horizontal {
+                        if let Some(g) = tools.snap.guides_y.get_mut(drag.index) {
+                            *g = wp.y;
+                        }
+                    } else if let Some(g) = tools.snap.guides_x.get_mut(drag.index) {
+                        *g = wp.x;
+                    }
+                }
+                if response.drag_stopped_by(egui::PointerButton::Primary)
+                    || ui.input(|i| i.pointer.primary_released())
+                {
+                    if let Some(pos) = hovered_pos.or_else(|| response.interact_pointer_pos()) {
+                        let out_of_stage = (drag.horizontal && tools.snap.show_rulers && pos.y < ruler_top_rect.max.y)
+                            || (!drag.horizontal && tools.snap.show_rulers && pos.x < ruler_left_rect.max.x)
+                            || !rect.contains(pos);
+                        if out_of_stage {
+                            if drag.horizontal && drag.index < tools.snap.guides_y.len() {
+                                tools.snap.guides_y.remove(drag.index);
+                            } else if !drag.horizontal && drag.index < tools.snap.guides_x.len() {
+                                tools.snap.guides_x.remove(drag.index);
+                            }
+                        }
+                    }
+                    self.active_guide_drag = None;
+                }
+            } else if tools.snap.show_rulers
+                && ui.input(|i| i.pointer.primary_pressed())
+                && let Some(pos) = hovered_pos
+                && rect.contains(pos)
+            {
+                if ruler_top_rect.contains(pos) && pos.x > ruler_left_rect.max.x {
+                    let wp = self.coords.screen_to_stage(pos);
+                    tools.snap.show_guides = true;
+                    tools.snap.guides_y.push(wp.y);
+                    self.active_guide_drag = Some(ActiveGuideDrag {
+                        horizontal: true,
+                        index: tools.snap.guides_y.len() - 1,
+                    });
+                    guide_handled = true;
+                } else if ruler_left_rect.contains(pos) && pos.y > ruler_top_rect.max.y {
+                    let wp = self.coords.screen_to_stage(pos);
+                    tools.snap.show_guides = true;
+                    tools.snap.guides_x.push(wp.x);
+                    self.active_guide_drag = Some(ActiveGuideDrag {
+                        horizontal: false,
+                        index: tools.snap.guides_x.len() - 1,
+                    });
+                    guide_handled = true;
+                }
+            } else if tools.snap.show_guides
+                && tools.active_tool == ToolKind::Selection
+                && !tools.is_dragging()
+                && self.coords.rotation_rad.abs() < 1e-3
+                && let Some(pos) = hovered_pos
+                && rect.contains(pos)
+            {
+                let wp = self.coords.screen_to_stage(pos);
+                let g_tol = self.coords.screen_tolerance_to_stage(5.0);
+                let hit_h = tools
+                    .snap
+                    .guides_y
+                    .iter()
+                    .position(|&y| (y - wp.y).abs() <= g_tol);
+                let hit_v = tools
+                    .snap
+                    .guides_x
+                    .iter()
+                    .position(|&x| (x - wp.x).abs() <= g_tol);
+                if let Some(idx) = hit_h {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                    if ui.input(|i| i.pointer.primary_pressed()) {
+                        self.active_guide_drag = Some(ActiveGuideDrag {
+                            horizontal: true,
+                            index: idx,
+                        });
+                        guide_handled = true;
+                    }
+                } else if let Some(idx) = hit_v {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    if ui.input(|i| i.pointer.primary_pressed()) {
+                        self.active_guide_drag = Some(ActiveGuideDrag {
+                            horizontal: false,
+                            index: idx,
+                        });
+                        guide_handled = true;
+                    }
+                }
+            }
+        }
+
         let mut suppress_context_menu = false;
-        if panning && response.dragged() {
+        if guide_handled {
+            // Guide interaction consumed pointer input for this frame.
+        } else if rotating_view && response.dragged() {
+            if let Some(pos) = response.interact_pointer_pos().or(hovered_pos) {
+                let c = rect.center();
+                let ang = f64::from(pos.y - c.y).atan2(f64::from(pos.x - c.x));
+                if let Some(prev) = self.last_rotate_angle {
+                    self.coords.rotate_by(ang - prev);
+                }
+                self.last_rotate_angle = Some(ang);
+            }
+        } else if panning && response.dragged() {
+            self.last_rotate_angle = None;
             self.coords.pan_by_screen_delta(response.drag_delta());
         } else if library_drag_active {
             if let Some(pos) = ui.input(|i| i.pointer.latest_pos())
@@ -404,6 +549,8 @@ impl StageViewport {
                 let mut has_vector = false;
                 let mut has_open_vector = false;
                 let mut has_symbol = false;
+                let mut vector_count = 0usize;
+                let mut has_multi_shape_group = false;
                 if let Some(els) = active_els {
                     for el in els {
                         if !tools.selected_ids.contains(&el.id()) {
@@ -412,6 +559,10 @@ impl StageViewport {
                         match el {
                             DisplayElement::VectorObject(g) => {
                                 has_vector = true;
+                                vector_count += 1;
+                                if g.shapes.len() > 1 {
+                                    has_multi_shape_group = true;
+                                }
                                 if g.shapes.iter().any(|s| {
                                     s.path.elements.len() >= 3
                                         && !s
@@ -432,10 +583,17 @@ impl StageViewport {
                 }
 
                 if ui
-                    .add(egui::Button::new(lang.t("Convert to Symbol...", "Convertir en Símbolo...")).shortcut_text("F8"))
+                    .add(egui::Button::new(lang.t("Copy", "Copiar")).shortcut_text("Ctrl+C"))
                     .clicked()
                 {
-                    context_action = Some(StageContextAction::ConvertToSymbol);
+                    context_action = Some(StageContextAction::CopySelection);
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new(lang.t("Cut", "Cortar")).shortcut_text("Ctrl+X"))
+                    .clicked()
+                {
+                    context_action = Some(StageContextAction::CutSelection);
                     ui.close();
                 }
                 if ui
@@ -443,6 +601,32 @@ impl StageViewport {
                     .clicked()
                 {
                     context_action = Some(StageContextAction::DuplicateSelection);
+                    ui.close();
+                }
+                if vector_count >= 2
+                    && ui
+                        .add(egui::Button::new(lang.t("Group", "Agrupar")).shortcut_text("Ctrl+G"))
+                        .clicked()
+                {
+                    context_action = Some(StageContextAction::GroupSelection);
+                    ui.close();
+                }
+                if has_multi_shape_group
+                    && ui
+                        .add(
+                            egui::Button::new(lang.t("Ungroup", "Desagrupar"))
+                                .shortcut_text("Ctrl+Shift+G"),
+                        )
+                        .clicked()
+                {
+                    context_action = Some(StageContextAction::UngroupSelection);
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new(lang.t("Convert to Symbol...", "Convertir en Símbolo...")).shortcut_text("F8"))
+                    .clicked()
+                {
+                    context_action = Some(StageContextAction::ConvertToSymbol);
                     ui.close();
                 }
                 if has_symbol
@@ -614,6 +798,21 @@ impl StageViewport {
                         context_action = Some(StageContextAction::SendToBack);
                         ui.close();
                     }
+                    ui.separator();
+                    if ui
+                        .button(lang.t("Flip Horizontal", "Voltear horizontalmente"))
+                        .clicked()
+                    {
+                        context_action = Some(StageContextAction::FlipSelection(FlipAxis::Horizontal));
+                        ui.close();
+                    }
+                    if ui
+                        .button(lang.t("Flip Vertical", "Voltear verticalmente"))
+                        .clicked()
+                    {
+                        context_action = Some(StageContextAction::FlipSelection(FlipAxis::Vertical));
+                        ui.close();
+                    }
                 });
                 if ui
                     .add(egui::Button::new(lang.t("Free Transform", "Transformación Libre")).shortcut_text("Q"))
@@ -663,6 +862,24 @@ impl StageViewport {
                     ui.separator();
                 }
 
+                if ui
+                    .add(egui::Button::new(lang.t("Paste", "Pegar")).shortcut_text("Ctrl+V"))
+                    .clicked()
+                {
+                    context_action = Some(StageContextAction::Paste);
+                    ui.close();
+                }
+                if ui
+                    .add(
+                        egui::Button::new(lang.t("Paste in Place", "Pegar in situ"))
+                            .shortcut_text("Ctrl+Shift+V"),
+                    )
+                    .clicked()
+                {
+                    context_action = Some(StageContextAction::PasteInPlace);
+                    ui.close();
+                }
+                ui.separator();
                 if active_els.is_some_and(|els| !els.is_empty())
                     && ui.button(lang.t("Select All", "Seleccionar todo")).clicked()
                 {
@@ -758,15 +975,77 @@ impl StageViewport {
             );
         }
 
-        // Crisp 1px stage bounds & tool overlays drawn in logical screen space.
-        painter.rect_stroke(
-            stage_rect,
-            CornerRadius::ZERO,
-            Stroke::new(1.0, tokens.text_muted),
-            StrokeKind::Outside,
-        );
+        // Crisp 1px stage bounds (supports rotated/flipped views) & tool overlays in logical screen space.
+        let stage_quad = self.coords.stage_bounds_screen_quad();
+        for i in 0..4 {
+            painter.line_segment(
+                [stage_quad[i], stage_quad[(i + 1) % 4]],
+                Stroke::new(1.0, tokens.text_muted),
+            );
+        }
+
+        // Optional Stage grid & user guides.
+        if tools.snap.show_grid {
+            self.paint_stage_grid(&painter, tokens, tools.snap.grid_size);
+        }
+        if tools.snap.show_guides {
+            self.paint_user_guides(&painter, tokens, tools);
+        }
 
         self.paint_tool_overlays(&painter, tokens, tools, project, scene_idx, active_layer_idx, current_frame);
+
+        if tools.snap.show_rulers {
+            self.paint_rulers(&painter, rect, tokens);
+        }
+
+        // Compact clickable HUD badge when the canvas view is rotated or horizontally flipped.
+        if self.coords.rotation_rad.abs() > 1e-3 || self.coords.flip_x {
+            let mut parts = Vec::new();
+            if self.coords.rotation_rad.abs() > 1e-3 {
+                parts.push(format!("{:.0}°", self.coords.rotation_rad.to_degrees()));
+            }
+            if self.coords.flip_x {
+                parts.push(lang.t("Flip H", "Espejo H").to_string());
+            }
+            parts.push(lang.t("Reset", "Restab.").to_string());
+            let label = parts.join(" · ");
+            let badge_rect = Rect::from_min_size(
+                pos2(rect.max.x - 154.0, rect.min.y + if tools.snap.show_rulers { RULER_SIZE + 8.0 } else { 8.0 }),
+                vec2(146.0, 22.0),
+            );
+            let badge_resp = ui.interact(
+                badge_rect,
+                ui.scope_id().with("stage_view_reset_badge"),
+                Sense::click(),
+            );
+            painter.rect_filled(
+                badge_rect,
+                CornerRadius::same(5),
+                Color32::from_rgba_unmultiplied(
+                    tokens.bg_elevated.r(),
+                    tokens.bg_elevated.g(),
+                    tokens.bg_elevated.b(),
+                    220,
+                ),
+            );
+            painter.rect_stroke(
+                badge_rect,
+                CornerRadius::same(5),
+                Stroke::new(1.0, if badge_resp.hovered() { tokens.accent } else { tokens.divider_color() }),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                badge_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(10.5),
+                tokens.text_primary,
+            );
+            if badge_resp.clicked() {
+                self.coords.reset_rotation();
+                self.coords.flip_x = false;
+            }
+        }
 
         if library_drag_active
             && let Some(pos) = ui.input(|i| i.pointer.latest_pos())
@@ -977,11 +1256,36 @@ impl StageViewport {
             }
         }
 
-        // Hovered curve edge highlight for direct curve bending (A).
+        // Hovered curve edge highlight for direct curve bending (A / V).
         if let Some(edge) = &overlay.hovered_edge {
             let p = self.coords.stage_to_screen(edge.point);
             painter.circle_stroke(p, 5.5, Stroke::new(1.6, accent));
             painter.circle_filled(p, 2.0, accent);
+        }
+
+        // Hovered vertex highlight for Animate-style corner/endpoint dragging in Selection (V).
+        if let Some(vpt) = overlay.hovered_vertex {
+            let p = self.coords.stage_to_screen(vpt);
+            let r = Rect::from_center_size(p, vec2(8.0, 8.0));
+            painter.rect_filled(
+                r,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 64),
+            );
+            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.6, accent), StrokeKind::Outside);
+        }
+
+        // Live smart snap guide lines.
+        for g in &overlay.live_smart_guides {
+            let a = self.coords.stage_to_screen(g.a);
+            let b = self.coords.stage_to_screen(g.b);
+            paint_dashed_polyline(
+                painter,
+                &[a, b],
+                5.0,
+                4.0,
+                Stroke::new(1.0, tokens.audio_wave),
+            );
         }
 
         // Free Transform handles & pivot point (Q).
@@ -1213,6 +1517,157 @@ impl StageViewport {
                 painter.circle_stroke(tip, r_px.max(3.0), Stroke::new(1.5, tokens.onion_prev));
             }
         }
+    }
+
+    fn paint_stage_grid(&self, painter: &egui::Painter, tokens: &ThemeTokens, base_grid: f64) {
+        let mut step = base_grid.max(4.0);
+        while step * self.coords.zoom < 10.0 {
+            step *= 2.0;
+        }
+        let w = self.coords.stage_width;
+        let h = self.coords.stage_height;
+        let col = Color32::from_rgba_unmultiplied(
+            tokens.text_muted.r(),
+            tokens.text_muted.g(),
+            tokens.text_muted.b(),
+            52,
+        );
+        let stroke = Stroke::new(1.0, col);
+        let mut x = step;
+        while x < w {
+            painter.line_segment(
+                [
+                    self.coords.stage_to_screen(Point::new(x, 0.0)),
+                    self.coords.stage_to_screen(Point::new(x, h)),
+                ],
+                stroke,
+            );
+            x += step;
+        }
+        let mut y = step;
+        while y < h {
+            painter.line_segment(
+                [
+                    self.coords.stage_to_screen(Point::new(0.0, y)),
+                    self.coords.stage_to_screen(Point::new(w, y)),
+                ],
+                stroke,
+            );
+            y += step;
+        }
+    }
+
+    fn paint_user_guides(
+        &self,
+        painter: &egui::Painter,
+        tokens: &ThemeTokens,
+        tools: &ToolController,
+    ) {
+        let col = Color32::from_rgba_unmultiplied(
+            tokens.audio_wave.r(),
+            tokens.audio_wave.g(),
+            tokens.audio_wave.b(),
+            175,
+        );
+        let stroke = Stroke::new(1.0, col);
+        let w = self.coords.stage_width;
+        let h = self.coords.stage_height;
+        for &gx in &tools.snap.guides_x {
+            painter.line_segment(
+                [
+                    self.coords.stage_to_screen(Point::new(gx, -h * 0.5)),
+                    self.coords.stage_to_screen(Point::new(gx, h * 1.5)),
+                ],
+                stroke,
+            );
+        }
+        for &gy in &tools.snap.guides_y {
+            painter.line_segment(
+                [
+                    self.coords.stage_to_screen(Point::new(-w * 0.5, gy)),
+                    self.coords.stage_to_screen(Point::new(w * 1.5, gy)),
+                ],
+                stroke,
+            );
+        }
+    }
+
+    fn paint_rulers(&self, painter: &egui::Painter, rect: Rect, tokens: &ThemeTokens) {
+        let bg = Color32::from_rgba_unmultiplied(
+            tokens.bg_panel.r(),
+            tokens.bg_panel.g(),
+            tokens.bg_panel.b(),
+            235,
+        );
+        let top_rect = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + RULER_SIZE));
+        let left_rect = Rect::from_min_max(rect.min, pos2(rect.min.x + RULER_SIZE, rect.max.y));
+        painter.rect_filled(top_rect, CornerRadius::ZERO, bg);
+        painter.rect_filled(left_rect, CornerRadius::ZERO, bg);
+
+        let div_stroke = Stroke::new(1.0, tokens.divider_color());
+        painter.line_segment(
+            [pos2(top_rect.min.x, top_rect.max.y), top_rect.max],
+            div_stroke,
+        );
+        painter.line_segment(
+            [pos2(left_rect.max.x, left_rect.min.y), left_rect.max],
+            div_stroke,
+        );
+
+        let step = ruler_tick_step(self.coords.zoom);
+        let font = egui::FontId::monospace(8.5);
+        let tick_stroke = Stroke::new(1.0, tokens.text_muted);
+
+        if self.coords.rotation_rad.abs() < 1e-3 {
+            let w0 = self.coords.screen_to_stage(pos2(rect.min.x + RULER_SIZE, rect.min.y));
+            let w1 = self.coords.screen_to_stage(pos2(rect.max.x, rect.max.y));
+            let min_x = w0.x.min(w1.x);
+            let max_x = w0.x.max(w1.x);
+            let mut x = (min_x / step).floor() * step;
+            while x <= max_x {
+                let sx = self.coords.stage_to_screen(Point::new(x, 0.0)).x;
+                if sx >= rect.min.x + RULER_SIZE && sx <= rect.max.x {
+                    painter.line_segment(
+                        [pos2(sx, top_rect.max.y - 6.0), pos2(sx, top_rect.max.y)],
+                        tick_stroke,
+                    );
+                    painter.text(
+                        pos2(sx + 2.0, top_rect.min.y + 1.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("{x:.0}"),
+                        font.clone(),
+                        tokens.text_muted,
+                    );
+                }
+                x += step;
+            }
+
+            let min_y = w0.y.min(w1.y);
+            let max_y = w0.y.max(w1.y);
+            let mut y = (min_y / step).floor() * step;
+            while y <= max_y {
+                let sy = self.coords.stage_to_screen(Point::new(0.0, y)).y;
+                if sy >= rect.min.y + RULER_SIZE && sy <= rect.max.y {
+                    painter.line_segment(
+                        [pos2(left_rect.max.x - 6.0, sy), pos2(left_rect.max.x, sy)],
+                        tick_stroke,
+                    );
+                    painter.text(
+                        pos2(left_rect.min.x + 2.0, sy + 1.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("{y:.0}"),
+                        font.clone(),
+                        tokens.text_muted,
+                    );
+                }
+                y += step;
+            }
+        }
+
+        // Top-left corner cap
+        let corner = Rect::from_min_size(rect.min, vec2(RULER_SIZE, RULER_SIZE));
+        painter.rect_filled(corner, CornerRadius::ZERO, tokens.bg_elevated);
+        painter.rect_stroke(corner, CornerRadius::ZERO, div_stroke, StrokeKind::Inside);
     }
 }
 

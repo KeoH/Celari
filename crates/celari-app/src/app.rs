@@ -24,13 +24,13 @@ use celari_model::timeline::{Keyframe, KeyframeContent, Layer, LayerKind};
 use celari_model::{
     AddElementCommand, AddLayerCommand, AddSceneCommand, AssetStore,
     BreakApartSymbolInstanceCommand, Command, CommandHistory, DeleteSceneCommand,
-    DuplicateElementsCommand,
-    DuplicateSceneCommand, ImportExternalPaletteCommand, ImportExternalSymbolCommand,
-    InsertBlankKeyframeCommand, InsertFrameCommand, InsertKeyframeCommand, RemoveElementCommand,
-    RemoveFrameCommand, RenameSceneCommand, ReorderSceneCommand, ReplaceKeyframeElementsCommand,
-    SyncExternalLibraryCommand, UnlinkSymbolCommand, UpdateDocumentSettingsCommand,
-    UpdateShapeStyleCommand, load_project, make_relative_library_path, resolve_library_path,
-    save_library_master, save_project,
+    DuplicateElementsCommand, DuplicateSceneCommand, GroupElementsCommand,
+    ImportExternalPaletteCommand, ImportExternalSymbolCommand, InsertBlankKeyframeCommand,
+    InsertFrameCommand, InsertKeyframeCommand, RemoveElementCommand, RemoveFrameCommand,
+    RenameSceneCommand, ReorderSceneCommand, ReplaceKeyframeElementsCommand,
+    SyncExternalLibraryCommand, UngroupElementsCommand, UnlinkSymbolCommand,
+    UpdateDocumentSettingsCommand, UpdateShapeStyleCommand, load_project,
+    make_relative_library_path, resolve_library_path, save_library_master, save_project,
 };
 use celari_render::image_data_from_dynamic_image;
 use celari_vector::{can_close_open_subpath, join_open_vector_groups, open_subpath_endpoints};
@@ -41,6 +41,8 @@ use egui::{
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 use peniko::ImageData;
 
+use crate::align::{FlipAxis, apply_flip_selection};
+use crate::clipboard::ElementClipboard;
 use crate::document_dialog::DocumentSettingsDialog;
 use crate::export_dialog::ExportDialog;
 use crate::i18n::{AppPreferences, Language, load_preferences, save_preferences};
@@ -410,6 +412,7 @@ pub struct CelariApp {
     pub show_library: bool,
     pub settings_open: bool,
     pub tools: ToolController,
+    pub clipboard: ElementClipboard,
     pub stage: StageViewport,
     pub timeline_panel: TimelinePanel,
     pub inspector_panel: InspectorPanel,
@@ -514,6 +517,7 @@ impl CelariApp {
             show_library: true,
             settings_open: false,
             tools: ToolController::new(),
+            clipboard: ElementClipboard::new(),
             stage,
             timeline_panel: TimelinePanel::new(),
             inspector_panel: InspectorPanel::new(),
@@ -768,6 +772,193 @@ impl CelariApp {
                     }
                 }
             }
+            ShortcutAction::CopySelection => {
+                if !self.tools.selected_ids.is_empty()
+                    && let Some((sid, lid)) = self.active_scene_layer_ids()
+                {
+                    let layer_idx = self.timeline_panel.active_layer_idx;
+                    if let Some(els) = self
+                        .project
+                        .scenes
+                        .get(self.scene_idx)
+                        .and_then(|s| s.timeline.layers.get(layer_idx))
+                        .and_then(|l| l.keyframe_at(self.current_frame))
+                        .and_then(|(_, kf)| kf.content.as_vector())
+                    {
+                        let copied: Vec<DisplayElement> = els
+                            .iter()
+                            .filter(|e| self.tools.selected_ids.contains(&e.id()))
+                            .cloned()
+                            .collect();
+                        if !copied.is_empty() {
+                            self.clipboard.copy(copied, sid, lid, self.current_frame);
+                            self.status_message = Some(
+                                self.language
+                                    .t("Copied to clipboard", "Copiado al portapapeles")
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+            ShortcutAction::CutSelection => {
+                if !self.tools.selected_ids.is_empty()
+                    && let Some((sid, lid)) = self.active_scene_layer_ids()
+                {
+                    let layer_idx = self.timeline_panel.active_layer_idx;
+                    let locked = self
+                        .project
+                        .scenes
+                        .get(self.scene_idx)
+                        .and_then(|s| s.timeline.layers.get(layer_idx))
+                        .is_some_and(|l| l.locked);
+                    if !locked
+                        && let Some(els) = self
+                            .project
+                            .scenes
+                            .get(self.scene_idx)
+                            .and_then(|s| s.timeline.layers.get(layer_idx))
+                            .and_then(|l| l.keyframe_at(self.current_frame))
+                            .and_then(|(_, kf)| kf.content.as_vector())
+                    {
+                        let (copied, remaining): (Vec<_>, Vec<_>) = els
+                            .iter()
+                            .cloned()
+                            .partition(|e| self.tools.selected_ids.contains(&e.id()));
+                        if !copied.is_empty() {
+                            self.clipboard.copy(copied, sid, lid, self.current_frame);
+                            let cmd = ReplaceKeyframeElementsCommand::new(
+                                sid,
+                                lid,
+                                self.current_frame,
+                                remaining,
+                            );
+                            if self.history.execute(Box::new(cmd), &mut self.project).is_ok() {
+                                self.tools.clear_selection();
+                                self.status_message = Some(
+                                    self.language
+                                        .t("Cut to clipboard", "Cortado al portapapeles")
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            ShortcutAction::Paste | ShortcutAction::PasteInPlace => {
+                let in_place = matches!(action, ShortcutAction::PasteInPlace);
+                if self.clipboard.has_content()
+                    && let Some((sid, lid)) = self.active_scene_layer_ids()
+                {
+                    let layer_idx = self.timeline_panel.active_layer_idx;
+                    let locked = self
+                        .project
+                        .scenes
+                        .get(self.scene_idx)
+                        .and_then(|s| s.timeline.layers.get(layer_idx))
+                        .is_some_and(|l| l.locked);
+                    if !locked {
+                        let pasted = self
+                            .clipboard
+                            .prepare_paste(in_place, sid, lid, self.current_frame);
+                        if !pasted.is_empty() {
+                            let new_ids: Vec<ElementId> = pasted.iter().map(|e| e.id()).collect();
+                            let mut next = self
+                                .project
+                                .scenes
+                                .get(self.scene_idx)
+                                .and_then(|s| s.timeline.layers.get(layer_idx))
+                                .and_then(|l| l.keyframe_at(self.current_frame))
+                                .and_then(|(_, kf)| kf.content.as_vector())
+                                .map(|els| els.to_vec())
+                                .unwrap_or_default();
+                            next.extend(pasted);
+                            let cmd = ReplaceKeyframeElementsCommand::new(
+                                sid,
+                                lid,
+                                self.current_frame,
+                                next,
+                            );
+                            if self.history.execute(Box::new(cmd), &mut self.project).is_ok() {
+                                self.tools.selected_ids = new_ids;
+                                self.tools.selected_segment = None;
+                                self.status_message = Some(
+                                    if in_place {
+                                        self.language.t("Pasted in place", "Pegado in situ")
+                                    } else {
+                                        self.language.t("Pasted", "Pegado")
+                                    }
+                                    .to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            ShortcutAction::GroupSelection => {
+                if self.tools.selected_ids.len() >= 2
+                    && let Some((sid, lid)) = self.active_scene_layer_ids()
+                {
+                    let cmd = GroupElementsCommand::new(
+                        sid,
+                        lid,
+                        self.current_frame,
+                        self.tools.selected_ids.clone(),
+                    );
+                    let gid = cmd.grouped_id();
+                    if self.history.execute(Box::new(cmd), &mut self.project).is_ok() {
+                        self.tools.select_only(gid);
+                        self.status_message = Some(
+                            self.language
+                                .t("Objects grouped", "Objetos agrupados")
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            ShortcutAction::UngroupSelection => {
+                if !self.tools.selected_ids.is_empty()
+                    && let Some((sid, lid)) = self.active_scene_layer_ids()
+                {
+                    let layer_idx = self.timeline_panel.active_layer_idx;
+                    let before_ids: std::collections::HashSet<ElementId> = self
+                        .project
+                        .scenes
+                        .get(self.scene_idx)
+                        .and_then(|s| s.timeline.layers.get(layer_idx))
+                        .and_then(|l| l.keyframe_at(self.current_frame))
+                        .and_then(|(_, kf)| kf.content.as_vector())
+                        .map(|els| els.iter().map(|e| e.id()).collect())
+                        .unwrap_or_default();
+                    let cmd = UngroupElementsCommand::new(
+                        sid,
+                        lid,
+                        self.current_frame,
+                        self.tools.selected_ids.clone(),
+                    );
+                    if self.history.execute(Box::new(cmd), &mut self.project).is_ok() {
+                        if let Some(els) = self
+                            .project
+                            .scenes
+                            .get(self.scene_idx)
+                            .and_then(|s| s.timeline.layers.get(layer_idx))
+                            .and_then(|l| l.keyframe_at(self.current_frame))
+                            .and_then(|(_, kf)| kf.content.as_vector())
+                        {
+                            self.tools.selected_ids = els
+                                .iter()
+                                .map(|e| e.id())
+                                .filter(|id| !before_ids.contains(id))
+                                .collect();
+                        }
+                        self.status_message = Some(
+                            self.language
+                                .t("Objects ungrouped", "Objetos desagrupados")
+                                .to_string(),
+                        );
+                    }
+                }
+            }
             ShortcutAction::BreakApartSymbol => {
                 if let Some(primary_id) = self.tools.selected_ids.first().copied()
                     && let Some((sid, lid)) = self.active_scene_layer_ids()
@@ -882,6 +1073,12 @@ impl CelariApp {
             ShortcutAction::ToggleOnionSkin => {
                 self.onion_skin.enabled = !self.onion_skin.enabled;
             }
+            ShortcutAction::ToggleGrid => {
+                self.tools.snap.show_grid = !self.tools.snap.show_grid;
+            }
+            ShortcutAction::ToggleRulers => {
+                self.tools.snap.show_rulers = !self.tools.snap.show_rulers;
+            }
             ShortcutAction::ToggleFocusMode => {
                 self.focus_mode = !self.focus_mode;
             }
@@ -953,6 +1150,35 @@ impl CelariApp {
             }
             StageContextAction::DuplicateSelection => {
                 self.handle_shortcut(ShortcutAction::DuplicateSelection);
+            }
+            StageContextAction::CopySelection => {
+                self.handle_shortcut(ShortcutAction::CopySelection);
+            }
+            StageContextAction::CutSelection => {
+                self.handle_shortcut(ShortcutAction::CutSelection);
+            }
+            StageContextAction::Paste => {
+                self.handle_shortcut(ShortcutAction::Paste);
+            }
+            StageContextAction::PasteInPlace => {
+                self.handle_shortcut(ShortcutAction::PasteInPlace);
+            }
+            StageContextAction::GroupSelection => {
+                self.handle_shortcut(ShortcutAction::GroupSelection);
+            }
+            StageContextAction::UngroupSelection => {
+                self.handle_shortcut(ShortcutAction::UngroupSelection);
+            }
+            StageContextAction::FlipSelection(axis) => {
+                apply_flip_selection(
+                    &mut self.project,
+                    &mut self.history,
+                    self.scene_idx,
+                    self.timeline_panel.active_layer_idx,
+                    self.current_frame,
+                    &self.tools.selected_ids,
+                    axis,
+                );
             }
             StageContextAction::BreakApartSymbol => {
                 self.handle_shortcut(ShortcutAction::BreakApartSymbol);
@@ -2990,6 +3216,49 @@ impl CelariApp {
                     }
                     ui.separator();
                     let has_sel = !self.tools.selected_ids.is_empty();
+                    let has_clip = self.clipboard.has_content();
+                    if ui
+                        .add_enabled(
+                            has_sel,
+                            egui::Button::new(lang.t("Copy", "Copiar")).shortcut_text("Ctrl+C"),
+                        )
+                        .clicked()
+                    {
+                        self.handle_shortcut(ShortcutAction::CopySelection);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            has_sel,
+                            egui::Button::new(lang.t("Cut", "Cortar")).shortcut_text("Ctrl+X"),
+                        )
+                        .clicked()
+                    {
+                        self.handle_shortcut(ShortcutAction::CutSelection);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            has_clip,
+                            egui::Button::new(lang.t("Paste", "Pegar")).shortcut_text("Ctrl+V"),
+                        )
+                        .clicked()
+                    {
+                        self.handle_shortcut(ShortcutAction::Paste);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            has_clip,
+                            egui::Button::new(lang.t("Paste in Place", "Pegar in situ"))
+                                .shortcut_text("Ctrl+Shift+V"),
+                        )
+                        .clicked()
+                    {
+                        self.handle_shortcut(ShortcutAction::PasteInPlace);
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui
                         .add_enabled(
                             has_sel,
@@ -3010,6 +3279,27 @@ impl CelariApp {
                         .clicked()
                     {
                         self.handle_shortcut(ShortcutAction::DuplicateSelection);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.tools.selected_ids.len() >= 2,
+                            egui::Button::new(lang.t("Group", "Agrupar")).shortcut_text("Ctrl+G"),
+                        )
+                        .clicked()
+                    {
+                        self.handle_shortcut(ShortcutAction::GroupSelection);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            has_sel,
+                            egui::Button::new(lang.t("Ungroup", "Desagrupar"))
+                                .shortcut_text("Ctrl+Shift+G"),
+                        )
+                        .clicked()
+                    {
+                        self.handle_shortcut(ShortcutAction::UngroupSelection);
                         ui.close();
                     }
                     if ui
@@ -3113,6 +3403,37 @@ impl CelariApp {
                                 .clicked()
                             {
                                 self.handle_shortcut(ShortcutAction::SendToBack);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(lang.t("Flip Horizontal", "Voltear horizontalmente"))
+                                .clicked()
+                            {
+                                apply_flip_selection(
+                                    &mut self.project,
+                                    &mut self.history,
+                                    self.scene_idx,
+                                    self.timeline_panel.active_layer_idx,
+                                    self.current_frame,
+                                    &self.tools.selected_ids,
+                                    FlipAxis::Horizontal,
+                                );
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.t("Flip Vertical", "Voltear verticalmente"))
+                                .clicked()
+                            {
+                                apply_flip_selection(
+                                    &mut self.project,
+                                    &mut self.history,
+                                    self.scene_idx,
+                                    self.timeline_panel.active_layer_idx,
+                                    self.current_frame,
+                                    &self.tools.selected_ids,
+                                    FlipAxis::Vertical,
+                                );
                                 ui.close();
                             }
                         });
@@ -3259,6 +3580,94 @@ impl CelariApp {
                         self.stage.coords.fit_stage(28.0);
                         ui.close();
                     }
+                    ui.separator();
+                    ui.menu_button(lang.t("Canvas View", "Vista del lienzo"), |ui| {
+                        if ui
+                            .button(lang.t("Rotate View Left (-15°)", "Rotar vista izq. (-15°)"))
+                            .clicked()
+                        {
+                            self.stage.coords.rotate_by(-15.0_f64.to_radians());
+                            ui.close();
+                        }
+                        if ui
+                            .button(lang.t("Rotate View Right (+15°)", "Rotar vista der. (+15°)"))
+                            .clicked()
+                        {
+                            self.stage.coords.rotate_by(15.0_f64.to_radians());
+                            ui.close();
+                        }
+                        if ui
+                            .button(lang.t("Reset View Rotation", "Restablecer rotación"))
+                            .clicked()
+                        {
+                            self.stage.coords.reset_rotation();
+                            ui.close();
+                        }
+                        ui.checkbox(
+                            &mut self.stage.coords.flip_x,
+                            lang.t("Flip View Horizontally", "Voltear vista horizontal"),
+                        );
+                        if ui
+                            .button(lang.t("Reset View", "Restablecer vista"))
+                            .clicked()
+                        {
+                            self.stage.coords.reset_view();
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button(lang.t("Grid, Guides & Snap", "Rejilla, guías y ajuste"), |ui| {
+                        ui.checkbox(
+                            &mut self.tools.snap.show_grid,
+                            lang.t("Show Grid (Ctrl+Alt+G)", "Mostrar rejilla (Ctrl+Alt+G)"),
+                        );
+                        ui.checkbox(
+                            &mut self.tools.snap.snap_to_grid,
+                            lang.t("Snap to Grid", "Ajustar a rejilla"),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(lang.t("Grid size:", "Tamaño:"));
+                            for sz in [16.0_f64, 32.0, 64.0] {
+                                ui.selectable_value(
+                                    &mut self.tools.snap.grid_size,
+                                    sz,
+                                    format!("{sz:.0}px"),
+                                );
+                            }
+                        });
+                        ui.separator();
+                        ui.checkbox(
+                            &mut self.tools.snap.show_rulers,
+                            lang.t("Show Rulers (Ctrl+R)", "Mostrar reglas (Ctrl+R)"),
+                        );
+                        ui.checkbox(
+                            &mut self.tools.snap.show_guides,
+                            lang.t("Show Guides", "Mostrar guías"),
+                        );
+                        ui.checkbox(
+                            &mut self.tools.snap.snap_to_guides,
+                            lang.t("Snap to Guides", "Ajustar a guías"),
+                        );
+                        ui.checkbox(
+                            &mut self.tools.snap.snap_to_objects,
+                            lang.t("Snap to Objects", "Ajustar a objetos"),
+                        );
+                        ui.checkbox(
+                            &mut self.tools.snap.snap_to_stage,
+                            lang.t("Snap to Stage Edges", "Ajustar a bordes del escenario"),
+                        );
+                        if !self.tools.snap.guides_x.is_empty()
+                            || !self.tools.snap.guides_y.is_empty()
+                        {
+                            ui.separator();
+                            if ui
+                                .button(lang.t("Clear Guides", "Borrar guías"))
+                                .clicked()
+                            {
+                                self.tools.snap.clear_guides();
+                                ui.close();
+                            }
+                        }
+                    });
                     });
                 },
             );

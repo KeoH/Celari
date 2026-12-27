@@ -1,5 +1,7 @@
 //! Unified HiDPI logical <-> physical pixel <-> Stage world coordinate adapter (Audit A-10).
 
+use std::f64::consts::PI;
+
 use egui::{Pos2, Rect, Vec2};
 use kurbo::{Affine, Point};
 
@@ -26,6 +28,10 @@ pub struct StageViewportTransform {
     pub zoom: f64,
     /// Stage world point anchored at the center of `viewport_rect`.
     pub center_stage: Point,
+    /// Temporary canvas view rotation in radians (does not alter exported animation).
+    pub rotation_rad: f64,
+    /// Temporary horizontal mirror view (does not alter exported animation).
+    pub flip_x: bool,
 }
 
 impl StageViewportTransform {
@@ -40,6 +46,8 @@ impl StageViewportTransform {
             stage_height: h,
             zoom: 1.0,
             center_stage: Point::new(w * 0.5, h * 0.5),
+            rotation_rad: 0.0,
+            flip_x: false,
         }
     }
 
@@ -83,21 +91,71 @@ impl StageViewportTransform {
         self.center_stage = Point::new(self.stage_width * 0.5, self.stage_height * 0.5);
     }
 
+    /// Rotates the temporary canvas view by `delta_rad`, normalizing to `(-PI, PI]`.
+    pub fn rotate_by(&mut self, delta_rad: f64) {
+        if delta_rad.is_finite() {
+            self.set_rotation(self.rotation_rad + delta_rad);
+        }
+    }
+
+    /// Sets the temporary canvas view rotation in radians, normalized to `(-PI, PI]`.
+    pub fn set_rotation(&mut self, rad: f64) {
+        if !rad.is_finite() {
+            return;
+        }
+        let mut a = rad % (2.0 * PI);
+        if a <= -PI {
+            a += 2.0 * PI;
+        } else if a > PI {
+            a -= 2.0 * PI;
+        }
+        self.rotation_rad = a;
+    }
+
+    /// Resets temporary view rotation back to `0`.
+    pub fn reset_rotation(&mut self) {
+        self.rotation_rad = 0.0;
+    }
+
+    /// Toggles temporary horizontal mirror view.
+    pub fn toggle_flip_x(&mut self) {
+        self.flip_x = !self.flip_x;
+    }
+
+    /// Resets zoom, center, rotation, and horizontal flip back to defaults.
+    pub fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.center_stage = Point::new(self.stage_width * 0.5, self.stage_height * 0.5);
+        self.rotation_rad = 0.0;
+        self.flip_x = false;
+    }
+
+    /// Returns the `kurbo::Affine` mapping Stage world coordinates to logical `egui` screen coordinates.
+    pub fn stage_to_screen_affine(&self) -> Affine {
+        let vp_center = self.viewport_rect.center();
+        let z = self.zoom.max(MIN_STAGE_ZOOM);
+        let sx = if self.flip_x { -z } else { z };
+        Affine::translate((f64::from(vp_center.x), f64::from(vp_center.y)))
+            * Affine::rotate(self.rotation_rad)
+            * Affine::scale_non_uniform(sx, z)
+            * Affine::translate((-self.center_stage.x, -self.center_stage.y))
+    }
+
+    /// Returns the `kurbo::Affine` mapping logical `egui` screen coordinates to Stage world coordinates.
+    pub fn screen_to_stage_affine(&self) -> Affine {
+        self.stage_to_screen_affine().inverse()
+    }
+
     /// Converts a logical `egui::Pos2` in screen coordinates to Stage world coordinates.
     pub fn screen_to_stage(&self, screen_pos: Pos2) -> Point {
-        let vp_center = self.viewport_rect.center();
-        let inv_z = 1.0 / self.zoom.max(MIN_STAGE_ZOOM);
-        let sx = self.center_stage.x + f64::from(screen_pos.x - vp_center.x) * inv_z;
-        let sy = self.center_stage.y + f64::from(screen_pos.y - vp_center.y) * inv_z;
-        Point::new(sx, sy)
+        self.screen_to_stage_affine()
+            * Point::new(f64::from(screen_pos.x), f64::from(screen_pos.y))
     }
 
     /// Converts a Stage world point into logical `egui::Pos2` screen coordinates.
     pub fn stage_to_screen(&self, stage_pos: Point) -> Pos2 {
-        let vp_center = self.viewport_rect.center();
-        let x = vp_center.x + ((stage_pos.x - self.center_stage.x) * self.zoom) as f32;
-        let y = vp_center.y + ((stage_pos.y - self.center_stage.y) * self.zoom) as f32;
-        Pos2::new(x, y)
+        let p = self.stage_to_screen_affine() * stage_pos;
+        Pos2::new(p.x as f32, p.y as f32)
     }
 
     /// Converts a logical `egui::Pos2` into viewport-local physical pixel coordinates.
@@ -147,9 +205,11 @@ impl StageViewportTransform {
     /// Returns the `kurbo::Affine` mapping Stage world coordinates to viewport physical pixels.
     pub fn stage_to_viewport_physical_affine(&self) -> Affine {
         let [phys_w, phys_h] = self.viewport_physical_size();
-        let scale = self.zoom * f64::from(self.pixels_per_point);
+        let scale = self.zoom.max(MIN_STAGE_ZOOM) * f64::from(self.pixels_per_point);
+        let sx = if self.flip_x { -scale } else { scale };
         Affine::translate((f64::from(phys_w) * 0.5, f64::from(phys_h) * 0.5))
-            * Affine::scale(scale)
+            * Affine::rotate(self.rotation_rad)
+            * Affine::scale_non_uniform(sx, scale)
             * Affine::translate((-self.center_stage.x, -self.center_stage.y))
     }
 
@@ -159,12 +219,9 @@ impl StageViewportTransform {
             return;
         }
         let world_before = self.screen_to_stage(cursor_screen);
-        let new_zoom = (self.zoom * factor).clamp(MIN_STAGE_ZOOM, MAX_STAGE_ZOOM);
-        self.zoom = new_zoom;
-        let vp_center = self.viewport_rect.center();
-        let dx = f64::from(cursor_screen.x - vp_center.x) / new_zoom;
-        let dy = f64::from(cursor_screen.y - vp_center.y) / new_zoom;
-        self.center_stage = Point::new(world_before.x - dx, world_before.y - dy);
+        self.zoom = (self.zoom * factor).clamp(MIN_STAGE_ZOOM, MAX_STAGE_ZOOM);
+        let world_after = self.screen_to_stage(cursor_screen);
+        self.center_stage += world_before - world_after;
     }
 
     /// Sets an exact zoom factor while keeping `center_stage` anchored.
@@ -174,18 +231,32 @@ impl StageViewportTransform {
         }
     }
 
-    /// Pans the viewport by a logical screen drag delta (`egui::Vec2`).
+    /// Pans the viewport by a logical screen drag delta (`egui::Vec2`), aligned to screen axes
+    /// even when the canvas view is rotated or horizontally flipped.
     pub fn pan_by_screen_delta(&mut self, delta: Vec2) {
-        let inv_z = 1.0 / self.zoom.max(MIN_STAGE_ZOOM);
-        self.center_stage.x -= f64::from(delta.x) * inv_z;
-        self.center_stage.y -= f64::from(delta.y) * inv_z;
+        let p0 = self.screen_to_stage(Pos2::ZERO);
+        let p1 = self.screen_to_stage(Pos2::new(delta.x, delta.y));
+        self.center_stage -= p1 - p0;
     }
 
-    /// Returns the Stage rectangle `(0, 0, stage_width, stage_height)` in logical screen coordinates.
+    /// Returns the 4 Stage corners `(TL, TR, BR, BL)` in logical screen coordinates.
+    pub fn stage_bounds_screen_quad(&self) -> [Pos2; 4] {
+        [
+            self.stage_to_screen(Point::new(0.0, 0.0)),
+            self.stage_to_screen(Point::new(self.stage_width, 0.0)),
+            self.stage_to_screen(Point::new(self.stage_width, self.stage_height)),
+            self.stage_to_screen(Point::new(0.0, self.stage_height)),
+        ]
+    }
+
+    /// Returns the axis-aligned bounding rectangle of the Stage in logical screen coordinates.
     pub fn stage_bounds_screen_rect(&self) -> Rect {
-        let min = self.stage_to_screen(Point::ZERO);
-        let max = self.stage_to_screen(Point::new(self.stage_width, self.stage_height));
-        Rect::from_min_max(min, max)
+        let quad = self.stage_bounds_screen_quad();
+        let mut rect = Rect::from_two_pos(quad[0], quad[2]);
+        for p in quad {
+            rect = rect.union(Rect::from_min_max(p, p));
+        }
+        rect
     }
 
     /// Converts a logical screen pixel tolerance (e.g. `8.0` px) into Stage world units.

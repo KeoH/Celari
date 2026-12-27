@@ -2662,16 +2662,35 @@ fn selection_tool_moves_unfilled_shapes_without_bending_strokes() {
     };
     let (line_tr0, line_path0) = line_snapshot(&app);
 
-    // 3. Selection tool: hovering on the unfilled rectangle's stroke does NOT highlight edge bend
+    // 3. Selection tool (Animate-style): hovering an UNSELECTED single-shape edge DOES highlight
+    // edge bend, and dragging it bends the curve directly without moving the object.
     app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Selection));
+    app.tools.clear_selection();
     app.tools
         .on_hover(Point::new(200.0, 100.0), 8.0, &app.project, 0, 0, 0);
-    assert!(app.tools.hovered_edge.is_none());
+    assert!(app.tools.hovered_edge.is_some());
 
-    // Dragging on the unfilled rectangle's top stroke translates the whole object cleanly
-    app.tools.clear_selection();
+    // Clicking on the unselected line's stroke (no drag) selects it without bending.
     app.tools.on_pointer_down(
-        Point::new(200.0, 100.0),
+        Point::new(475.0, 150.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.35,
+    );
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .expect("click selects line");
+    assert_eq!(app.tools.selected_ids, vec![line_id]);
+    assert_eq!(line_snapshot(&app).1, line_path0);
+
+    // Dragging on the ALREADY SELECTED line's stroke translates the whole line cleanly without bending.
+    app.tools.on_pointer_down(
+        Point::new(475.0, 150.0),
         false,
         8.0,
         &mut app.project,
@@ -2682,7 +2701,7 @@ fn selection_tool_moves_unfilled_shapes_without_bending_strokes() {
         0.4,
     );
     app.tools.on_pointer_drag(
-        Point::new(235.0, 150.0),
+        Point::new(455.0, 190.0),
         false,
         &mut app.project,
         0,
@@ -2693,16 +2712,17 @@ fn selection_tool_moves_unfilled_shapes_without_bending_strokes() {
     assert!(
         app.tools
             .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
-            .expect("move unfilled rect")
+            .expect("move selected line")
     );
-    let (rect_tr1, rect_path1) = rect_snapshot(&app);
-    assert!((rect_tr1.x - (rect_tr0.x + 35.0)).abs() < 1e-6);
-    assert!((rect_tr1.y - (rect_tr0.y + 50.0)).abs() < 1e-6);
-    assert_eq!(rect_path1, rect_path0);
+    let (line_tr1, line_path1) = line_snapshot(&app);
+    assert!((line_tr1.x - (line_tr0.x - 20.0)).abs() < 1e-6);
+    assert!((line_tr1.y - (line_tr0.y + 40.0)).abs() < 1e-6);
+    assert_eq!(line_path1, line_path0);
 
-    // Dragging on the line's stroke translates the whole line cleanly without bending it
+    // Dragging an UNSELECTED unfilled rectangle's top edge bends it directly into a CurveTo.
+    app.tools.clear_selection();
     app.tools.on_pointer_down(
-        Point::new(475.0, 150.0),
+        Point::new(200.0, 100.0),
         false,
         8.0,
         &mut app.project,
@@ -2713,7 +2733,7 @@ fn selection_tool_moves_unfilled_shapes_without_bending_strokes() {
         0.6,
     );
     app.tools.on_pointer_drag(
-        Point::new(455.0, 190.0),
+        Point::new(200.0, 60.0),
         false,
         &mut app.project,
         0,
@@ -2724,12 +2744,17 @@ fn selection_tool_moves_unfilled_shapes_without_bending_strokes() {
     assert!(
         app.tools
             .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
-            .expect("move line")
+            .expect("bend unselected rect edge")
     );
-    let (line_tr1, line_path1) = line_snapshot(&app);
-    assert!((line_tr1.x - (line_tr0.x - 20.0)).abs() < 1e-6);
-    assert!((line_tr1.y - (line_tr0.y + 40.0)).abs() < 1e-6);
-    assert_eq!(line_path1, line_path0);
+    let (rect_tr1, rect_path1) = rect_snapshot(&app);
+    assert!((rect_tr1.x - rect_tr0.x).abs() < 1e-6);
+    assert!((rect_tr1.y - rect_tr0.y).abs() < 1e-6);
+    assert_ne!(rect_path1, rect_path0);
+    assert!(
+        rect_path1
+            .iter()
+            .any(|el| matches!(el, celari_model::elements::PathElement::CurveTo(..)))
+    );
 
     // 4. Subselection tool: hovering on the stroke STILL highlights hovered_edge for path editing
     app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Subselection));
@@ -2867,6 +2892,7 @@ fn project_custom_colors_appear_in_palette_and_survive_clr_reload() {
         assert!(!out.shapes.is_empty());
     }
 }
+
 
 #[test]
 fn timeline_and_inspector_layer_rename_with_undo_redo() {
@@ -3127,4 +3153,308 @@ fn stroke_color_multi_shape_segments_transparent_and_inspector_ui() {
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
     }
+}
+
+#[test]
+fn coords_rotation_and_flip_roundtrip_zoom_and_pan() {
+    let mut vp = StageViewportTransform::new(1280, 720);
+    vp.update_metrics(
+        Rect::from_min_size(Pos2::new(40.0, 30.0), Vec2::new(900.0, 600.0)),
+        2.0,
+        1280,
+        720,
+    );
+    vp.fit_stage(20.0);
+    vp.rotate_by(35.0_f64.to_radians());
+    vp.toggle_flip_x();
+
+    let stage_pt = Point::new(310.0, 240.0);
+    let screen_pt = vp.stage_to_screen(stage_pt);
+    let back = vp.screen_to_stage(screen_pt);
+    assert!((back.x - stage_pt.x).abs() < 1e-3);
+    assert!((back.y - stage_pt.y).abs() < 1e-3);
+
+    let phys = vp.stage_to_physical(stage_pt);
+    let back_phys = vp.physical_to_stage(phys);
+    assert!((back_phys.x - stage_pt.x).abs() < 1e-3);
+    assert!((back_phys.y - stage_pt.y).abs() < 1e-3);
+
+    // Zoom centered under rotated + flipped cursor keeps world point pinned.
+    let cursor = Pos2::new(620.0, 290.0);
+    let before = vp.screen_to_stage(cursor);
+    vp.zoom_at_screen_pos(1.6, cursor);
+    let after = vp.screen_to_stage(cursor);
+    assert!((before.x - after.x).abs() < 1e-3);
+    assert!((before.y - after.y).abs() < 1e-3);
+
+    // Panning by screen delta moves the visible stage point by exact +delta on screen.
+    let probe = vp.center_stage;
+    let s_before = vp.stage_to_screen(probe);
+    vp.pan_by_screen_delta(Vec2::new(50.0, -30.0));
+    let s_after = vp.stage_to_screen(probe);
+    assert!((s_after.x - (s_before.x + 50.0)).abs() < 0.25);
+    assert!((s_after.y - (s_before.y - 30.0)).abs() < 0.25);
+
+    vp.reset_view();
+    assert_eq!(vp.rotation_rad, 0.0);
+    assert!(!vp.flip_x);
+    assert_eq!(vp.zoom, 1.0);
+}
+
+#[test]
+fn clipboard_copy_cut_paste_and_paste_in_place_across_frames() {
+    let mut app = CelariApp::new_headless();
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(200.0, 180.0), false, &mut app.project, 0, 0, 0, 0.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let orig_id = app.tools.selected_ids[0];
+
+    // Copy + Paste on same frame -> cascades by (24, 24) with fresh ElementId.
+    app.handle_shortcut(ShortcutAction::CopySelection);
+    assert!(app.clipboard.has_content());
+    let json = app.clipboard.to_json().expect("clipboard json");
+    assert!(app.clipboard.load_from_json(&json));
+
+    app.handle_shortcut(ShortcutAction::Paste);
+    let pasted_id = app.tools.selected_ids[0];
+    assert_ne!(pasted_id, orig_id);
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els.len(), 2);
+    let t0 = *els[0].transform().unwrap();
+    let t1 = *els[1].transform().unwrap();
+    assert!((t1.x - (t0.x + 24.0)).abs() < 1e-6);
+    assert!((t1.y - (t0.y + 24.0)).abs() < 1e-6);
+
+    // Cut removes in 1 undo step; Undo restores.
+    app.handle_shortcut(ShortcutAction::CutSelection);
+    assert_eq!(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        1
+    );
+    app.handle_shortcut(ShortcutAction::Undo);
+    assert_eq!(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Paste in Place onto a blank keyframe at frame 5 preserves exact coordinates.
+    app.current_frame = 5;
+    app.handle_shortcut(ShortcutAction::InsertBlankKeyframe);
+    app.handle_shortcut(ShortcutAction::PasteInPlace);
+    let f5_els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(5)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(f5_els.len(), 1);
+    let t5 = f5_els[0].transform().unwrap();
+    assert!((t5.x - t1.x).abs() < 1e-6);
+    assert!((t5.y - t1.y).abs() < 1e-6);
+}
+
+#[test]
+fn snap_point_and_rect_delta_cover_grid_guides_stage_and_objects() {
+    use crate::snap::{SnapSettings, snap_point, snap_rect_delta};
+
+    let mut snap = SnapSettings::default();
+    snap.snap_to_grid = true;
+    snap.grid_size = 32.0;
+    snap.guides_x.push(250.0);
+    let stage = (1280.0, 720.0);
+    let other = [kurbo::Rect::new(400.0, 100.0, 500.0, 200.0)];
+
+    // Snaps to vertical guide at x=250 and stage horizontal center y=360.
+    let res = snap_point(Point::new(253.0, 356.0), &snap, stage, &other, 8.0);
+    assert!(res.snapped_x);
+    assert!(res.snapped_y);
+    assert!((res.point.x - 250.0).abs() < 1e-6);
+    assert!((res.point.y - 360.0).abs() < 1e-6);
+    assert_eq!(res.guide_lines.len(), 2);
+
+    // Moving rect snaps its right edge cleanly to neighbor's left edge x=400.
+    let moving = kurbo::Rect::new(200.0, 100.0, 300.0, 180.0);
+    let (delta, lines) =
+        snap_rect_delta(moving, kurbo::Vec2::new(97.0, 2.0), &snap, stage, &other, 8.0);
+    assert!((delta.x - 100.0).abs() < 1e-6);
+    assert!((delta.y - 0.0).abs() < 1e-6);
+    assert!(!lines.is_empty());
+
+    // Pure grid snap when guides/stage/objects are disabled.
+    snap.snap_to_guides = false;
+    snap.snap_to_stage = false;
+    snap.snap_to_objects = false;
+    let g_res = snap_point(Point::new(66.0, 93.0), &snap, stage, &other, 8.0);
+    assert!((g_res.point.x - 64.0).abs() < 1e-6);
+    assert!((g_res.point.y - 96.0).abs() < 1e-6);
+}
+
+#[test]
+fn align_distribute_flip_and_group_ungroup_work_with_undo() {
+    use crate::align::{
+        AlignMode, DistributeMode, FlipAxis, apply_align_selection, apply_distribute_selection,
+        apply_flip_selection,
+    };
+    use crate::tools::element_world_bbox;
+
+    let mut app = CelariApp::new_headless();
+    let draw_rect = |app: &mut CelariApp, x0: f64, y0: f64, x1: f64, y1: f64| {
+        app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+        app.tools.on_pointer_down(
+            Point::new(x0, y0),
+            false,
+            5.0,
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            0.0,
+        );
+        app.tools
+            .on_pointer_drag(Point::new(x1, y1), false, &mut app.project, 0, 0, 0, 0.1);
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap();
+        app.tools.selected_ids[0]
+    };
+
+    let r1 = draw_rect(&mut app, 100.0, 100.0, 150.0, 150.0);
+    let r2 = draw_rect(&mut app, 180.0, 200.0, 230.0, 250.0);
+    let r3 = draw_rect(&mut app, 500.0, 300.0, 550.0, 350.0);
+    let ids = vec![r1, r2, r3];
+
+    // Align Top across selection -> all share y0 = 100.
+    assert!(apply_align_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &ids,
+        AlignMode::Top,
+        false
+    ));
+    for id in &ids {
+        let el = app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .iter()
+            .find(|e| e.id() == *id)
+            .unwrap();
+        assert!((element_world_bbox(el, &app.project).y0 - 100.0).abs() < 1e-4);
+    }
+
+    // Distribute horizontally -> r2 center becomes midpoint of r1 (125) and r3 (525) = 325.
+    assert!(apply_distribute_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &ids,
+        DistributeMode::Horizontal
+    ));
+    let r2_el = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == r2)
+        .unwrap();
+    assert!((element_world_bbox(r2_el, &app.project).center().x - 325.0).abs() < 1e-4);
+
+    // Flip horizontal mirrors r1 and r3 around group center X=325.
+    assert!(apply_flip_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &ids,
+        FlipAxis::Horizontal
+    ));
+    let r1_after = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == r1)
+        .unwrap();
+    assert!((element_world_bbox(r1_after, &app.project).center().x - 525.0).abs() < 1e-4);
+    assert!(r1_after.transform().unwrap().scale_x < 0.0);
+
+    // Group -> 1 VectorObject with 3 shapes; Ungroup -> back to 3 objects.
+    app.tools.selected_ids = ids.clone();
+    app.handle_shortcut(ShortcutAction::GroupSelection);
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els.len(), 1);
+    let DisplayElement::VectorObject(grp) = &els[0] else {
+        panic!("expected grouped VectorObject");
+    };
+    assert_eq!(grp.shapes.len(), 3);
+
+    app.handle_shortcut(ShortcutAction::UngroupSelection);
+    assert_eq!(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        3
+    );
 }
