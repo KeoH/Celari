@@ -619,6 +619,7 @@ impl CelariApp {
             prefs.prefer_gpu,
         );
 
+        self.inspector_panel.sections = prefs.inspector_sections.clone();
         self.prefs = prefs;
     }
 
@@ -630,6 +631,7 @@ impl CelariApp {
             self.prefs.show_properties = self.show_properties;
             self.prefs.show_library = self.show_library;
         }
+        self.prefs.inspector_sections = self.inspector_panel.sections.clone();
         self.language = self.prefs.language;
         self.theme_mode = self.prefs.theme_mode;
         self.history.set_max_undo(Some(self.prefs.undo_limit));
@@ -5587,10 +5589,12 @@ impl CelariApp {
             if self.is_right_panel_visible() {
                 let show_props = self.show_properties;
                 let show_lib = self.show_library;
-                egui::Panel::right("celari_right_inspector")
-                    .default_size(276.0)
-                    .min_size(240.0)
-                    .max_size(400.0)
+                let mut sections_changed = false;
+                let panel_resp = egui::Panel::right("celari_right_inspector")
+                    .default_size(self.prefs.inspector_width.clamp(276.0, 360.0))
+                    .min_size(276.0)
+                    .max_size(360.0)
+                    .resizable(true)
                     .frame(
                         egui::Frame::NONE
                             .fill(tokens.bg_panel)
@@ -5614,6 +5618,7 @@ impl CelariApp {
                             show_props,
                             show_lib,
                         );
+                        sections_changed = insp_actions.sections_changed;
                         if insp_actions.import_audio {
                             self.import_audio_dialog();
                         }
@@ -5725,6 +5730,14 @@ impl CelariApp {
                             self.active_library_drag = Some(drag_item);
                         }
                     });
+                let new_w = panel_resp.response.rect.width().clamp(276.0, 360.0);
+                let width_changed = (new_w - self.prefs.inspector_width).abs() > 1.0;
+                if width_changed && !ctx.input(|i| i.pointer.primary_down()) {
+                    self.prefs.inspector_width = new_w;
+                    self.save_current_preferences();
+                } else if sections_changed {
+                    self.save_current_preferences();
+                }
             }
         }
 

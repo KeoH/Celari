@@ -743,3 +743,223 @@ pub fn paint_outline_icon(painter: &Painter, c: Pos2, color: Color32, active: bo
         );
     }
 }
+
+/// Brings selected element to the very front of the layer stack.
+pub fn paint_bring_to_front_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    painter.line_segment([pos2(c.x - 5.0, c.y - 5.0), pos2(c.x + 5.0, c.y - 5.0)], s);
+    painter.line_segment([pos2(c.x, c.y + 5.5), pos2(c.x, c.y - 2.5)], s);
+    painter.add(Shape::line(
+        vec![
+            pos2(c.x - 3.6, c.y + 1.0),
+            pos2(c.x, c.y - 2.8),
+            pos2(c.x + 3.6, c.y + 1.0),
+        ],
+        s,
+    ));
+}
+
+/// Brings selected element one step forward.
+pub fn paint_bring_forward_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    painter.line_segment([pos2(c.x, c.y + 5.0), pos2(c.x, c.y - 4.0)], s);
+    painter.add(Shape::line(
+        vec![
+            pos2(c.x - 4.0, c.y),
+            pos2(c.x, c.y - 4.2),
+            pos2(c.x + 4.0, c.y),
+        ],
+        s,
+    ));
+}
+
+/// Sends selected element one step backward.
+pub fn paint_send_backward_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    painter.line_segment([pos2(c.x, c.y - 5.0), pos2(c.x, c.y + 4.0)], s);
+    painter.add(Shape::line(
+        vec![
+            pos2(c.x - 4.0, c.y),
+            pos2(c.x, c.y + 4.2),
+            pos2(c.x + 4.0, c.y),
+        ],
+        s,
+    ));
+}
+
+/// Sends selected element to the very back of the layer stack.
+pub fn paint_send_to_back_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    painter.line_segment([pos2(c.x - 5.0, c.y + 5.0), pos2(c.x + 5.0, c.y + 5.0)], s);
+    painter.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 2.5)], s);
+    painter.add(Shape::line(
+        vec![
+            pos2(c.x - 3.6, c.y - 1.0),
+            pos2(c.x, c.y + 2.8),
+            pos2(c.x + 3.6, c.y - 1.0),
+        ],
+        s,
+    ));
+}
+
+/// Align Left edges icon.
+pub fn paint_align_left_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    painter.line_segment([pos2(c.x - 5.5, c.y - 5.5), pos2(c.x - 5.5, c.y + 5.5)], s);
+    painter.rect_filled(Rect::from_min_size(pos2(c.x - 3.0, c.y - 4.0), vec2(8.5, 3.0)), CornerRadius::same(1), color);
+    painter.rect_filled(Rect::from_min_size(pos2(c.x - 3.0, c.y + 1.0), vec2(5.5, 3.0)), CornerRadius::same(1), color);
+}
+
+/// Align Center Horizontally icon.
+pub fn paint_align_center_h_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.2, color);
+    painter.line_segment([pos2(c.x, c.y - 6.0), pos2(c.x, c.y + 6.0)], s);
+    painter.rect_filled(Rect::from_center_size(pos2(c.x, c.y - 2.5), vec2(10.0, 3.0)), CornerRadius::same(1), color);
+    painter.rect_filled(Rect::from_center_size(pos2(c.x, c.y + 2.5), vec2(6.5, 3.0)), CornerRadius::same(1), color);
+}
+
+/// Align Right edges icon.
+pub fn paint_align_right_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    painter.line_segment([pos2(c.x + 5.5, c.y - 5.5), pos2(c.x + 5.5, c.y + 5.5)], s);
+    painter.rect_filled(Rect::from_min_size(pos2(c.x - 5.5, c.y - 4.0), vec2(8.5, 3.0)), CornerRadius::same(1), color);
+    painter.rect_filled(Rect::from_min_size(pos2(c.x - 2.5, c.y + 1.0), vec2(5.5, 3.0)), CornerRadius::same(1), color);
+}
+
+/// Align Top edges icon.
+pub fn paint_align_top_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    painter.line_segment([pos2(c.x - 5.5, c.y - 5.5), pos2(c.x + 5.5, c.y - 5.5)], s);
+    painter.rect_filled(Rect::from_min_size(pos2(c.x - 4.0, c.y - 3.0), vec2(3.0, 8.5)), CornerRadius::same(1), color);
+    painter.rect_filled(Rect::from_min_size(pos2(c.x + 1.0, c.y - 3.0), vec2(3.0, 5.5)), CornerRadius::same(1), color);
+}
+
+/// Align Center Vertically icon.
+pub fn paint_align_center_v_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.2, color);
+    painter.line_segment([pos2(c.x - 6.0, c.y), pos2(c.x + 6.0, c.y)], s);
+    painter.rect_filled(Rect::from_center_size(pos2(c.x - 2.5, c.y), vec2(3.0, 10.0)), CornerRadius::same(1), color);
+    painter.rect_filled(Rect::from_center_size(pos2(c.x + 2.5, c.y), vec2(3.0, 6.5)), CornerRadius::same(1), color);
+}
+
+/// Align Bottom edges icon.
+pub fn paint_align_bottom_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    painter.line_segment([pos2(c.x - 5.5, c.y + 5.5), pos2(c.x + 5.5, c.y + 5.5)], s);
+    painter.rect_filled(Rect::from_min_size(pos2(c.x - 4.0, c.y - 5.5), vec2(3.0, 8.5)), CornerRadius::same(1), color);
+    painter.rect_filled(Rect::from_min_size(pos2(c.x + 1.0, c.y - 2.5), vec2(3.0, 5.5)), CornerRadius::same(1), color);
+}
+
+/// Distribute Horizontally icon.
+pub fn paint_distribute_h_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.2, color);
+    painter.line_segment([pos2(c.x - 5.5, c.y - 5.5), pos2(c.x - 5.5, c.y + 5.5)], s);
+    painter.line_segment([pos2(c.x + 5.5, c.y - 5.5), pos2(c.x + 5.5, c.y + 5.5)], s);
+    painter.rect_filled(Rect::from_center_size(c, vec2(3.6, 8.0)), CornerRadius::same(1), color);
+}
+
+/// Distribute Vertically icon.
+pub fn paint_distribute_v_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.2, color);
+    painter.line_segment([pos2(c.x - 5.5, c.y - 5.5), pos2(c.x + 5.5, c.y - 5.5)], s);
+    painter.line_segment([pos2(c.x - 5.5, c.y + 5.5), pos2(c.x + 5.5, c.y + 5.5)], s);
+    painter.rect_filled(Rect::from_center_size(c, vec2(8.0, 3.6)), CornerRadius::same(1), color);
+}
+
+/// Flip Horizontally icon.
+pub fn paint_flip_h_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.2, color);
+    painter.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], s);
+    let left_tri = vec![
+        pos2(c.x - 2.0, c.y - 4.0),
+        pos2(c.x - 2.0, c.y + 4.0),
+        pos2(c.x - 6.0, c.y + 4.0),
+    ];
+    painter.add(Shape::convex_polygon(left_tri, color, Stroke::NONE));
+    let right_tri = vec![
+        pos2(c.x + 2.0, c.y - 4.0),
+        pos2(c.x + 2.0, c.y + 4.0),
+        pos2(c.x + 6.0, c.y + 4.0),
+        pos2(c.x + 2.0, c.y - 4.0),
+    ];
+    painter.add(Shape::line(right_tri, s));
+}
+
+/// Flip Vertically icon.
+pub fn paint_flip_v_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.2, color);
+    painter.line_segment([pos2(c.x - 5.5, c.y), pos2(c.x + 5.5, c.y)], s);
+    let top_tri = vec![
+        pos2(c.x - 4.0, c.y - 2.0),
+        pos2(c.x + 4.0, c.y - 2.0),
+        pos2(c.x + 4.0, c.y - 6.0),
+    ];
+    painter.add(Shape::convex_polygon(top_tri, color, Stroke::NONE));
+    let bot_tri = vec![
+        pos2(c.x - 4.0, c.y + 2.0),
+        pos2(c.x + 4.0, c.y + 2.0),
+        pos2(c.x + 4.0, c.y + 6.0),
+        pos2(c.x - 4.0, c.y + 2.0),
+    ];
+    painter.add(Shape::line(bot_tri, s));
+}
+
+/// Swap Fill / Stroke colors double-arrow icon.
+pub fn paint_swap_colors_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.25, color);
+    painter.line_segment([pos2(c.x - 5.0, c.y - 2.5), pos2(c.x + 5.0, c.y - 2.5)], s);
+    painter.add(Shape::line(
+        vec![
+            pos2(c.x + 2.4, c.y - 5.0),
+            pos2(c.x + 5.2, c.y - 2.5),
+            pos2(c.x + 2.4, c.y),
+        ],
+        s,
+    ));
+    painter.line_segment([pos2(c.x + 5.0, c.y + 2.5), pos2(c.x - 5.0, c.y + 2.5)], s);
+    painter.add(Shape::line(
+        vec![
+            pos2(c.x - 2.4, c.y),
+            pos2(c.x - 5.2, c.y + 2.5),
+            pos2(c.x - 2.4, c.y + 5.0),
+        ],
+        s,
+    ));
+}
+
+/// Boolean Union icon (two overlapping filled squares).
+pub fn paint_bool_union_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let r1 = Rect::from_min_size(pos2(c.x - 5.5, c.y - 5.5), vec2(7.5, 7.5));
+    let r2 = Rect::from_min_size(pos2(c.x - 2.0, c.y - 2.0), vec2(7.5, 7.5));
+    painter.rect_filled(r1, CornerRadius::same(1), color);
+    painter.rect_filled(r2, CornerRadius::same(1), color);
+}
+
+/// Boolean Difference / Punch icon.
+pub fn paint_bool_difference_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.2, color);
+    let r1 = Rect::from_min_size(pos2(c.x - 5.5, c.y - 5.5), vec2(7.5, 7.5));
+    let r2 = Rect::from_min_size(pos2(c.x - 2.0, c.y - 2.0), vec2(7.5, 7.5));
+    painter.rect_filled(r1, CornerRadius::same(1), color);
+    painter.rect_stroke(r2, CornerRadius::same(1), s, StrokeKind::Middle);
+    painter.rect_filled(r2.shrink(1.2), CornerRadius::ZERO, Color32::from_rgba_unmultiplied(20, 22, 28, 220));
+}
+
+/// Boolean Intersection icon.
+pub fn paint_bool_intersect_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.15, color);
+    let r1 = Rect::from_min_size(pos2(c.x - 5.5, c.y - 5.5), vec2(7.5, 7.5));
+    let r2 = Rect::from_min_size(pos2(c.x - 2.0, c.y - 2.0), vec2(7.5, 7.5));
+    painter.rect_stroke(r1, CornerRadius::same(1), s, StrokeKind::Middle);
+    painter.rect_stroke(r2, CornerRadius::same(1), s, StrokeKind::Middle);
+    painter.rect_filled(r1.intersect(r2), CornerRadius::ZERO, color);
+}
+
+/// Boolean XOR / Exclude icon.
+pub fn paint_bool_xor_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let r1 = Rect::from_min_size(pos2(c.x - 5.5, c.y - 5.5), vec2(7.5, 7.5));
+    let r2 = Rect::from_min_size(pos2(c.x - 2.0, c.y - 2.0), vec2(7.5, 7.5));
+    painter.rect_filled(r1, CornerRadius::same(1), color);
+    painter.rect_filled(r2, CornerRadius::same(1), color);
+    painter.rect_filled(r1.intersect(r2), CornerRadius::ZERO, Color32::from_rgba_unmultiplied(20, 22, 28, 230));
+}

@@ -4923,3 +4923,115 @@ fn shortcuts_catalog_search_filters_by_action_and_key() {
     let empty = filter_shortcuts("no_such_shortcut_xyz", Language::English);
     assert!(empty.is_empty());
 }
+
+#[test]
+fn blend_mode_label_returns_localized_strings_for_all_variants() {
+    use crate::i18n::Language;
+    use crate::inspector::blend_mode_label;
+    use celari_model::project::BlendMode;
+
+    for mode in [
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Add,
+        BlendMode::Overlay,
+        BlendMode::Darken,
+        BlendMode::Lighten,
+    ] {
+        let en = blend_mode_label(mode, Language::English);
+        let es = blend_mode_label(mode, Language::Spanish);
+        assert!(!en.is_empty());
+        assert!(!es.is_empty());
+        if mode != BlendMode::Normal {
+            assert_ne!(en, es, "expected localized Spanish label for {mode:?}");
+        }
+    }
+    assert_eq!(blend_mode_label(BlendMode::Multiply, Language::Spanish), "Multiplicar");
+    assert_eq!(blend_mode_label(BlendMode::Screen, Language::Spanish), "Trama");
+    assert_eq!(blend_mode_label(BlendMode::Overlay, Language::Spanish), "Superponer");
+}
+
+#[test]
+fn inspector_transform_wh_aspect_lock_and_skew_update_with_undo() {
+    use crate::inspector::apply_transform_wh_update;
+    use celari_model::elements::Transform2D;
+    use celari_model::{UpdateElementTransformCommand};
+
+    let mut tr = Transform2D::IDENTITY;
+    let local_bb = kurbo::Rect::new(-50.0, -25.0, 50.0, 25.0); // 100×50
+
+    // Locked aspect: doubling W doubles H too.
+    apply_transform_wh_update(&mut tr, local_bb, Some(200.0), None, true);
+    assert!((tr.scale_x - 2.0).abs() < 1e-6);
+    assert!((tr.scale_y - 2.0).abs() < 1e-6);
+
+    // Unlocked aspect: changing H leaves scale_x untouched.
+    apply_transform_wh_update(&mut tr, local_bb, None, Some(150.0), false);
+    assert!((tr.scale_x - 2.0).abs() < 1e-6);
+    assert!((tr.scale_y - 3.0).abs() < 1e-6);
+
+    // Skew & Undo via UpdateElementTransformCommand on a real shape.
+    let mut app = CelariApp::new_headless();
+    app.tools.active_tool = ToolKind::Rectangle;
+    let tol = 4.0;
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        tol,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools.on_pointer_drag(Point::new(200.0, 150.0), false, &mut app.project, 0, 0, 0, 0.05);
+    app.tools.on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0).unwrap();
+
+    let id = app.tools.selected_ids[0];
+    let scene_id = app.project.scenes[0].id;
+    let layer_id = app.project.scenes[0].timeline.layers[0].id;
+    let orig_tr = *app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+        .transform()
+        .unwrap();
+
+    let mut next_tr = orig_tr;
+    next_tr.scale_x = 1.5;
+    next_tr.skew_x = 15.0_f64.to_radians().tan();
+    app.history
+        .execute(
+            Box::new(UpdateElementTransformCommand::new(scene_id, layer_id, 0, id, next_tr)),
+            &mut app.project,
+        )
+        .unwrap();
+
+    let after_tr = *app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+        .transform()
+        .unwrap();
+    assert!((after_tr.skew_x.atan().to_degrees() - 15.0).abs() < 1e-4);
+
+    app.history.undo(&mut app.project).unwrap();
+    let undone_tr = *app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+        .transform()
+        .unwrap();
+    assert!(undone_tr.skew_x.abs() < 1e-6);
+}
