@@ -382,6 +382,10 @@ fn shape_group(
             cap: StrokeCap::Round,
             join: StrokeJoin::Round,
             miter_limit: 4.0,
+            segment_colors: Default::default(),
+            width_profile: Vec::new(),
+            dash_pattern: Vec::new(),
+            dash_offset: 0.0,
         }),
         fill_rule: FillRule::NonZero,
     };
@@ -389,6 +393,7 @@ fn shape_group(
         id: ElementId::new(),
         shapes: vec![shape],
         transform,
+        is_drawing_object: false,
     }
 }
 

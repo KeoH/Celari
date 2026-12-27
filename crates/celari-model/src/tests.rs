@@ -40,6 +40,7 @@ fn make_rect_element(x: f64, y: f64) -> DisplayElement {
             y,
             ..Transform2D::IDENTITY
         },
+        is_drawing_object: false,
     })
 }
 
@@ -766,4 +767,459 @@ fn clr_save_load_roundtrip_and_version_check() {
     ));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn layer_kind_extend_and_element_appearance_commands_roundtrip() {
+    let mut project = Project::new_default();
+    let mut history = CommandHistory::new();
+    let scene_id = project.scenes[0].id;
+    let layer_id = project.scenes[0].timeline.layers[0].id;
+
+    // 1. Toggle LayerKind Normal -> Guide -> Normal via Undo/Redo.
+    assert_eq!(project.scenes[0].timeline.layers[0].kind, LayerKind::Normal);
+    history
+        .execute(
+            Box::new(UpdateLayerStateCommand::new(
+                scene_id,
+                layer_id,
+                LayerStateChange::Kind(LayerKind::Guide),
+            )),
+            &mut project,
+        )
+        .unwrap();
+    assert_eq!(project.scenes[0].timeline.layers[0].kind, LayerKind::Guide);
+    history.undo(&mut project).unwrap();
+    assert_eq!(project.scenes[0].timeline.layers[0].kind, LayerKind::Normal);
+    history.redo(&mut project).unwrap();
+    assert_eq!(project.scenes[0].timeline.layers[0].kind, LayerKind::Guide);
+
+    // 2. ExtendLayerToFrameCommand extends last keyframe and undoes cleanly.
+    assert_eq!(project.scenes[0].timeline.layers[0].total_frames(), 1);
+    history
+        .execute(
+            Box::new(ExtendLayerToFrameCommand::new(scene_id, layer_id, 24)),
+            &mut project,
+        )
+        .unwrap();
+    assert_eq!(project.scenes[0].timeline.layers[0].total_frames(), 24);
+    history.undo(&mut project).unwrap();
+    assert_eq!(project.scenes[0].timeline.layers[0].total_frames(), 1);
+    history.redo(&mut project).unwrap();
+    assert_eq!(project.scenes[0].timeline.layers[0].total_frames(), 24);
+
+    // 3. UpdateElementAppearanceCommand updates BitmapInstance ColorEffect + BlendMode.
+    let asset_id = BitmapAssetId::new();
+    let bmp_id = ElementId::new();
+    let bmp = BitmapInstance {
+        id: bmp_id,
+        asset_id,
+        transform: Transform2D::IDENTITY,
+        color_effect: ColorEffect::default(),
+        blend_mode: BlendMode::Normal,
+    };
+    history
+        .execute(
+            Box::new(AddElementCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                DisplayElement::BitmapInstance(bmp),
+            )),
+            &mut project,
+        )
+        .unwrap();
+
+    let new_effect = ColorEffect {
+        alpha: 0.45,
+        brightness: -0.2,
+        tint_color: None,
+        tint_amount: 0.0,
+    };
+    history
+        .execute(
+            Box::new(UpdateElementAppearanceCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                bmp_id,
+                new_effect,
+                BlendMode::Multiply,
+            )),
+            &mut project,
+        )
+        .unwrap();
+
+    let check = |p: &Project| match &p.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+    {
+        DisplayElement::BitmapInstance(b) => (b.color_effect, b.blend_mode),
+        _ => panic!("expected BitmapInstance"),
+    };
+    assert_eq!(check(&project), (new_effect, BlendMode::Multiply));
+
+    history.undo(&mut project).unwrap();
+    assert_eq!(check(&project), (ColorEffect::default(), BlendMode::Normal));
+
+    history.redo(&mut project).unwrap();
+    assert_eq!(check(&project), (new_effect, BlendMode::Multiply));
+}
+
+#[test]
+fn stroke_segment_colors_serde_legacy_and_command_undo() {
+    // Empty segment_colors should be omitted when serialized.
+    let plain = StrokeStyle::new(ColorRef::Literal(ColorRgba8::BLACK), 2.0);
+    let plain_json = serde_json::to_string(&plain).unwrap();
+    assert!(!plain_json.contains("segment_colors"));
+
+    // Legacy JSON without `segment_colors` deserializes cleanly.
+    let legacy = r#"{"color":{"Literal":{"r":0,"g":0,"b":0,"a":255}},"width":3.0,"cap":"Round","join":"Round","miter_limit":4.0}"#;
+    let parsed: StrokeStyle = serde_json::from_str(legacy).unwrap();
+    assert!(parsed.segment_colors.is_empty());
+    assert_eq!(
+        parsed.color_for_segment(0),
+        ColorRef::Literal(ColorRgba8::BLACK)
+    );
+
+    // Populated segment_colors roundtrips accurately, including transparent & swatch refs.
+    let sw_id = ColorSwatchId::new();
+    let mut styled = StrokeStyle::new(ColorRef::Literal(ColorRgba8::BLACK), 4.0);
+    styled.set_segment_color(1, ColorRef::Literal(ColorRgba8::TRANSPARENT));
+    styled.set_segment_color(2, ColorRef::Swatch(sw_id));
+    let rt: StrokeStyle = serde_json::from_str(&serde_json::to_string(&styled).unwrap()).unwrap();
+    assert_eq!(rt.segment_colors.len(), 2);
+    assert_eq!(rt.color_for_segment(0), ColorRef::Literal(ColorRgba8::BLACK));
+    assert_eq!(
+        rt.color_for_segment(1),
+        ColorRef::Literal(ColorRgba8::TRANSPARENT)
+    );
+    assert_eq!(rt.color_for_segment(2), ColorRef::Swatch(sw_id));
+
+    // UpdateShapeStyleCommand undoes and redoes segment color edits.
+    let mut project = Project::new_default();
+    let scene_id = project.scenes[0].id;
+    let layer_id = project.scenes[0].timeline.layers[0].id;
+    let group_id = ElementId::new();
+    let shape_id = ElementId::new();
+    let shape = VectorShape {
+        id: shape_id,
+        path: SerializableBezPath::new(vec![
+            PathElement::MoveTo([0.0, 0.0]),
+            PathElement::LineTo([100.0, 0.0]),
+            PathElement::LineTo([100.0, 100.0]),
+            PathElement::ClosePath,
+        ]),
+        fill: None,
+        stroke: Some(plain.clone()),
+        fill_rule: FillRule::NonZero,
+    };
+    let mut history = CommandHistory::new();
+    history
+        .execute(
+            Box::new(AddElementCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                DisplayElement::VectorObject(VectorGroup {
+                    id: group_id,
+                    shapes: vec![shape],
+                    transform: Transform2D::IDENTITY,
+                    is_drawing_object: false,
+                }),
+            )),
+            &mut project,
+        )
+        .unwrap();
+
+    history
+        .execute(
+            Box::new(UpdateShapeStyleCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                group_id,
+                shape_id,
+                None,
+                Some(styled.clone()),
+            )),
+            &mut project,
+        )
+        .unwrap();
+
+    let get_stroke = |p: &Project| match &p.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+    {
+        DisplayElement::VectorObject(g) => g.shapes[0].stroke.clone().unwrap(),
+        _ => panic!("expected VectorObject"),
+    };
+    assert_eq!(get_stroke(&project).segment_colors.len(), 2);
+
+    history.undo(&mut project).unwrap();
+    assert!(get_stroke(&project).segment_colors.is_empty());
+
+    history.redo(&mut project).unwrap();
+    assert_eq!(get_stroke(&project).segment_colors.len(), 2);
+}
+
+#[test]
+fn external_library_import_remaps_segment_stroke_swatches() {
+    let mut master = Project::new_default();
+    let sw_id = ColorSwatchId::new();
+    master.library.swatches.insert(
+        sw_id,
+        ColorSwatch {
+            id: sw_id,
+            name: "SegAccent".to_string(),
+            color: ColorRgba8::new(0x22, 0xAA, 0xEE, 255),
+            source_link: None,
+        },
+    );
+    let mut st = StrokeStyle::new(ColorRef::Literal(ColorRgba8::BLACK), 3.0);
+    st.set_segment_color(0, ColorRef::Swatch(sw_id));
+    let sym_id = SymbolId::new();
+    let mut sym_layer = Layer::new_default("Layer 1");
+    sym_layer.keyframes.get_mut(&0).unwrap().content =
+        KeyframeContent::Vector(vec![DisplayElement::VectorObject(VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![VectorShape {
+                id: ElementId::new(),
+                path: SerializableBezPath::new(vec![
+                    PathElement::MoveTo([0.0, 0.0]),
+                    PathElement::LineTo([50.0, 0.0]),
+                ]),
+                fill: None,
+                stroke: Some(st),
+                fill_rule: FillRule::NonZero,
+            }],
+            transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
+        })]);
+    master.library.symbols.insert(
+        sym_id,
+        Symbol {
+            id: sym_id,
+            name: "SegSym".to_string(),
+            kind: SymbolKind::Graphic,
+            timeline: Timeline {
+                layers: vec![sym_layer],
+            },
+            pivot: [0.0, 0.0],
+            folder_id: None,
+            source_link: None,
+        },
+    );
+
+    let mut target = Project::new_default();
+    let lib_ref = ExternalLibraryRef {
+        id: ExternalLibraryId::new(),
+        name: "Master".to_string(),
+        path: "master.clrlib".to_string(),
+    };
+    let mut history = CommandHistory::new();
+    history
+        .execute(
+            Box::new(ImportExternalSymbolCommand::new(
+                lib_ref,
+                master.library.clone(),
+                sym_id,
+                true,
+            )),
+            &mut target,
+        )
+        .unwrap();
+
+    let imported_sym = target.library.symbols.values().next().unwrap();
+    let DisplayElement::VectorObject(g) = &imported_sym.timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+    else {
+        panic!("expected VectorObject");
+    };
+    let ColorRef::Swatch(remapped_sw) = g.shapes[0].stroke.as_ref().unwrap().color_for_segment(0)
+    else {
+        panic!("expected remapped swatch ColorRef");
+    };
+    assert!(
+        target.library.swatches.contains_key(&remapped_sw),
+        "remapped segment swatch must exist in target library"
+    );
+    assert_eq!(
+        target.library.swatches[&remapped_sw].color,
+        ColorRgba8::new(0x22, 0xAA, 0xEE, 255)
+    );
+}
+
+#[test]
+fn group_and_ungroup_elements_command_preserve_world_geometry_and_undo() {
+    use kurbo::Shape;
+
+    let mut project = Project::new_default();
+    let scene_id = project.scenes[0].id;
+    let layer_id = project.scenes[0].timeline.layers[0].id;
+    let mut history = CommandHistory::new();
+
+    let make_rect = |x: f64, y: f64| {
+        let mut path = kurbo::BezPath::new();
+        path.move_to((-10.0, -10.0));
+        path.line_to((10.0, -10.0));
+        path.line_to((10.0, 10.0));
+        path.line_to((-10.0, 10.0));
+        path.close_path();
+        DisplayElement::VectorObject(VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![VectorShape {
+                id: ElementId::new(),
+                path: SerializableBezPath::from(&path),
+                fill: Some(FillStyle::Solid(ColorRgba8::new(0xAA, 0x44, 0x22, 255).into())),
+                stroke: None,
+                fill_rule: FillRule::NonZero,
+            }],
+            transform: Transform2D {
+                x,
+                y,
+                ..Transform2D::IDENTITY
+            },
+            is_drawing_object: false,
+        })
+    };
+
+    let e1 = make_rect(100.0, 100.0);
+    let e2 = make_rect(200.0, 150.0);
+    let id1 = e1.id();
+    let id2 = e2.id();
+    history
+        .execute(
+            Box::new(AddElementCommand::new(scene_id, layer_id, 0, e1)),
+            &mut project,
+        )
+        .unwrap();
+    history
+        .execute(
+            Box::new(AddElementCommand::new(scene_id, layer_id, 0, e2)),
+            &mut project,
+        )
+        .unwrap();
+
+    let gcmd = GroupElementsCommand::new(scene_id, layer_id, 0, vec![id1, id2]);
+    let gid = gcmd.grouped_id();
+    history.execute(Box::new(gcmd), &mut project).unwrap();
+
+    let els = project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els.len(), 1);
+    let DisplayElement::VectorObject(grp) = &els[0] else {
+        panic!("expected VectorObject");
+    };
+    assert_eq!(grp.id, gid);
+    assert_eq!(grp.shapes.len(), 2);
+    // Combined bbox spans [90..210, 90..160] -> center (150, 125).
+    assert!((grp.transform.x - 150.0).abs() < 1e-6);
+    assert!((grp.transform.y - 125.0).abs() < 1e-6);
+    let s0_world = {
+        let mut p = grp.shapes[0].path.to_kurbo();
+        p.apply_affine(grp.transform.to_affine());
+        p.bounding_box()
+    };
+    assert!((s0_world.x0 - 90.0).abs() < 1e-6);
+    assert!((s0_world.x1 - 110.0).abs() < 1e-6);
+
+    // Ungroup restores 2 separate VectorObjects at identical world positions.
+    let ucmd = UngroupElementsCommand::new(scene_id, layer_id, 0, vec![gid]);
+    history.execute(Box::new(ucmd), &mut project).unwrap();
+    assert_eq!(
+        project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Undo ungroup -> back to 1 group; undo group -> back to original 2 objects.
+    history.undo(&mut project).unwrap();
+    assert_eq!(
+        project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        1
+    );
+    history.undo(&mut project).unwrap();
+    let orig_els = project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(orig_els.len(), 2);
+    assert_eq!(orig_els[0].id(), id1);
+    assert_eq!(orig_els[1].id(), id2);
+}
+
+#[test]
+fn stroke_width_profile_and_dash_serde_backwards_compat() {
+    // Default stroke omits new fields for backwards-compatible JSON.
+    let plain = StrokeStyle::new(ColorRef::Literal(ColorRgba8::BLACK), 4.0);
+    let plain_json = serde_json::to_string(&plain).unwrap();
+    assert!(!plain_json.contains("width_profile"));
+    assert!(!plain_json.contains("dash_pattern"));
+    assert!(!plain_json.contains("dash_offset"));
+
+    // Legacy JSON without Phase 5 fields loads cleanly with empty defaults.
+    let legacy = r#"{"color":{"Literal":{"r":0,"g":0,"b":0,"a":255}},"width":3.0,"cap":"Round","join":"Round","miter_limit":4.0}"#;
+    let parsed: StrokeStyle = serde_json::from_str(legacy).unwrap();
+    assert!(parsed.width_profile.is_empty());
+    assert!(parsed.dash_pattern.is_empty());
+    assert_eq!(parsed.dash_offset, 0.0);
+
+    // Populated width profile & dash pattern roundtrip cleanly and upsert merges/clamps/sorts.
+    let mut styled = StrokeStyle::new(ColorRef::Literal(ColorRgba8::BLACK), 8.0);
+    styled.width_profile = StrokeStyle::profile_taper_both();
+    styled.upsert_width_point(StrokeWidthPoint {
+        t: 0.51,
+        left_ratio: 2.0,
+        right_ratio: 1.5,
+    });
+    assert_eq!(styled.width_profile.len(), 3);
+    assert!((styled.width_profile[1].left_ratio - 2.0).abs() < 1e-6);
+    styled.upsert_width_point(StrokeWidthPoint {
+        t: 0.25,
+        left_ratio: 99.0,
+        right_ratio: -1.0,
+    });
+    assert_eq!(styled.width_profile.len(), 4);
+    assert!((styled.width_profile[1].left_ratio - 6.0).abs() < 1e-6);
+    assert!((styled.width_profile[1].right_ratio - 0.05).abs() < 1e-6);
+    styled.dash_pattern = vec![12.0, 6.0];
+    styled.dash_offset = 3.0;
+
+    let rt: StrokeStyle = serde_json::from_str(&serde_json::to_string(&styled).unwrap()).unwrap();
+    assert_eq!(rt, styled);
 }

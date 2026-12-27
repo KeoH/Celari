@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use celari_model::elements::{
-    ColorEffect, DisplayElement, FillStyle, StrokeStyle, SymbolInstance, SymbolPlayback,
+    ColorEffect, DisplayElement, FillRule, FillStyle, StrokeStyle, SymbolInstance, SymbolPlayback,
     Transform2D, TweenConfig, VectorShape,
 };
 use celari_model::eval_types::{
@@ -312,6 +312,25 @@ fn evaluate_tweened_element(
                 blend_mode,
             });
         }
+        (DisplayElement::Text(t0), DisplayElement::Text(t1)) => {
+            let xform = interpolate_transform(&t0.transform, &t1.transform, w, tween.extra_rotations);
+            let path = celari_vector::layout_text_to_path(t0);
+            if !path.elements().is_empty() {
+                out.push(EvaluatedDrawable::Vector {
+                    element_id: Some(t0.id),
+                    path,
+                    transform: ctx.parent_transform * xform.to_affine(),
+                    fill: Some(ResolvedFill::Solid(resolve_color_ref(
+                        t0.color,
+                        &project.library.swatches,
+                    ))),
+                    fill_rule: FillRule::NonZero,
+                    stroke: None,
+                    color_effect: ctx.parent_color_effect,
+                    blend_mode: ctx.parent_blend_mode,
+                });
+            }
+        }
         _ => {
             evaluate_static_element(project, el0, k0, frame, ctx, symbol_stack, out)?;
         }
@@ -380,10 +399,22 @@ fn evaluate_static_element(
             });
         }
         DisplayElement::Text(text_el) => {
-            tracing::debug!(
-                element_id = %text_el.id,
-                "DisplayElement::Text skipped during vector evaluation (requires Break Apart or text shaper)"
-            );
+            let path = celari_vector::layout_text_to_path(text_el);
+            if !path.elements().is_empty() {
+                out.push(EvaluatedDrawable::Vector {
+                    element_id: Some(text_el.id),
+                    path,
+                    transform: ctx.parent_transform * text_el.transform.to_affine(),
+                    fill: Some(ResolvedFill::Solid(resolve_color_ref(
+                        text_el.color,
+                        &project.library.swatches,
+                    ))),
+                    fill_rule: FillRule::NonZero,
+                    stroke: None,
+                    color_effect: ctx.parent_color_effect,
+                    blend_mode: ctx.parent_blend_mode,
+                });
+            }
         }
     }
     Ok(())
@@ -589,12 +620,21 @@ fn resolve_stroke(
     stroke: &StrokeStyle,
     swatches: &HashMap<ColorSwatchId, ColorSwatch>,
 ) -> ResolvedStroke {
+    let segment_colors = stroke
+        .segment_colors
+        .iter()
+        .map(|(&idx, &color_ref)| (idx, resolve_color_ref(color_ref, swatches)))
+        .collect();
     ResolvedStroke {
         color: resolve_color_ref(stroke.color, swatches),
         width: stroke.width,
         cap: stroke.cap,
         join: stroke.join,
         miter_limit: stroke.miter_limit,
+        segment_colors,
+        width_profile: stroke.width_profile.clone(),
+        dash_pattern: stroke.dash_pattern.clone(),
+        dash_offset: stroke.dash_offset,
     }
 }
 

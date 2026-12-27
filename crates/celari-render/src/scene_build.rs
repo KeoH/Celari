@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use celari_model::elements::{ColorEffect, FillRule, GradientExtend, StrokeCap, StrokeJoin};
+use celari_model::elements::{
+    ColorEffect, FillRule, GradientExtend, StrokeCap, StrokeJoin, StrokeWidthPoint,
+};
 use celari_model::eval_types::{
     EvaluatedDrawable, EvaluatedLayer, EvaluatedScene, OnionSkinGhost, ResolvedFill,
     ResolvedGradientStop, ResolvedStroke,
@@ -12,7 +14,10 @@ use celari_model::eval_types::{
 use celari_model::ids::{BitmapAssetId, ColorSwatchId, LayerId};
 use celari_model::project::{BlendMode, ColorRef, ColorRgba8, ColorSwatch};
 use celari_model::timeline::LayerKind;
-use kurbo::{Affine, BezPath, Cap, Join, Point, Rect, Shape, Stroke};
+use kurbo::{
+    Affine, BezPath, Cap, CubicBez, Join, Line, PathEl, PathSeg, Point, QuadBez, Rect, Shape,
+    Stroke, Vec2,
+};
 use peniko::{
     BlendMode as PenikoBlendMode, Blob, Brush, Color, ColorStop, ColorStops, Compose, Extend, Fill,
     Gradient, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler, Mix,
@@ -244,10 +249,278 @@ fn map_stroke(stroke: &ResolvedStroke) -> Stroke {
         StrokeJoin::Round => Join::Round,
         StrokeJoin::Bevel => Join::Bevel,
     };
-    Stroke::new(stroke.width)
+    let mut s = Stroke::new(stroke.width)
         .with_caps(cap)
         .with_join(join)
-        .with_miter_limit(stroke.miter_limit)
+        .with_miter_limit(stroke.miter_limit);
+    if !stroke.dash_pattern.is_empty()
+        && stroke
+            .dash_pattern
+            .iter()
+            .all(|d| d.is_finite() && *d > 0.0)
+    {
+        let offset = if stroke.dash_offset.is_finite() {
+            stroke.dash_offset
+        } else {
+            0.0
+        };
+        s = s.with_dashes(offset, stroke.dash_pattern.as_slice());
+    }
+    s
+}
+
+fn sample_width_profile(profile: &[StrokeWidthPoint], t: f64) -> (f64, f64) {
+    if profile.is_empty() {
+        return (1.0, 1.0);
+    }
+    let t = t.clamp(0.0, 1.0);
+    if t <= profile[0].t {
+        return (profile[0].left_ratio, profile[0].right_ratio);
+    }
+    let last = profile[profile.len() - 1];
+    if t >= last.t {
+        return (last.left_ratio, last.right_ratio);
+    }
+    for pair in profile.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if t >= a.t && t <= b.t {
+            let span = b.t - a.t;
+            if span <= 1e-9 {
+                return (b.left_ratio, b.right_ratio);
+            }
+            let u = ((t - a.t) / span).clamp(0.0, 1.0);
+            let s = u * u * (3.0 - 2.0 * u);
+            let left = a.left_ratio + (b.left_ratio - a.left_ratio) * s;
+            let right = a.right_ratio + (b.right_ratio - a.right_ratio) * s;
+            return (left, right);
+        }
+    }
+    (last.left_ratio, last.right_ratio)
+}
+
+fn expand_variable_width_stroke(
+    path: &BezPath,
+    base_width: f64,
+    profile: &[StrokeWidthPoint],
+    cap: StrokeCap,
+) -> BezPath {
+    let mut subpaths: Vec<(BezPath, bool)> = Vec::new();
+    let mut cur = BezPath::new();
+    let mut has_seg = false;
+    for &el in path.elements() {
+        match el {
+            PathEl::MoveTo(p) => {
+                if has_seg {
+                    subpaths.push((std::mem::take(&mut cur), false));
+                    has_seg = false;
+                } else {
+                    cur.truncate(0);
+                }
+                cur.move_to(p);
+            }
+            PathEl::ClosePath => {
+                if has_seg {
+                    cur.close_path();
+                    subpaths.push((std::mem::take(&mut cur), true));
+                    has_seg = false;
+                }
+            }
+            other => {
+                cur.push(other);
+                has_seg = true;
+            }
+        }
+    }
+    if has_seg {
+        subpaths.push((cur, false));
+    }
+
+    let mut out = BezPath::new();
+    let mut sorted_profile = profile.to_vec();
+    sorted_profile.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    let half_base = base_width * 0.5;
+
+    for (sub_bez, closed) in subpaths {
+        let mut pts: Vec<Point> = Vec::new();
+        kurbo::flatten(sub_bez.elements().iter().copied(), 0.35, |el| match el {
+            PathEl::MoveTo(p) => {
+                if pts.last().is_none_or(|prev| prev.distance(p) > 1e-4) {
+                    pts.push(p);
+                }
+            }
+            PathEl::LineTo(p) => {
+                if pts.last().is_none_or(|prev| prev.distance(p) > 1e-4) {
+                    pts.push(p);
+                }
+            }
+            _ => {}
+        });
+        if closed && pts.len() >= 2 && pts[0].distance(pts[pts.len() - 1]) <= 1e-4 {
+            pts.pop();
+        }
+        let raw_n = pts.len();
+        if raw_n < 2 || (closed && raw_n < 3) {
+            continue;
+        }
+        let seg_count = if closed { raw_n } else { raw_n - 1 };
+        let mut raw_total = 0.0;
+        for i in 0..seg_count {
+            raw_total += pts[i].distance(pts[(i + 1) % raw_n]);
+        }
+        if raw_total <= 1e-4 {
+            continue;
+        }
+        let max_step = (raw_total / 48.0).clamp(1.5, 6.0);
+        let mut dense: Vec<Point> = Vec::with_capacity(raw_n);
+        for i in 0..seg_count {
+            let a = pts[i];
+            let b = pts[(i + 1) % raw_n];
+            let seg_len = a.distance(b);
+            let steps = ((seg_len / max_step).ceil() as usize).max(1);
+            for s in 0..steps {
+                dense.push(a.lerp(b, s as f64 / steps as f64));
+            }
+        }
+        if !closed {
+            dense.push(pts[raw_n - 1]);
+        }
+        let pts = dense;
+        let n = pts.len();
+        if n < 2 || (closed && n < 3) {
+            continue;
+        }
+
+        let mut cum_len = vec![0.0; n];
+        for i in 1..n {
+            cum_len[i] = cum_len[i - 1] + pts[i - 1].distance(pts[i]);
+        }
+        let total_len = if closed {
+            cum_len[n - 1] + pts[n - 1].distance(pts[0])
+        } else {
+            cum_len[n - 1]
+        };
+        if total_len <= 1e-4 {
+            continue;
+        }
+
+        let unit_dir = |a: Point, b: Point| -> Vec2 {
+            let v = b - a;
+            let len = v.hypot();
+            if len > 1e-9 {
+                v / len
+            } else {
+                Vec2::new(1.0, 0.0)
+            }
+        };
+
+        let mut left_pts = Vec::with_capacity(n);
+        let mut right_pts = Vec::with_capacity(n);
+        let mut tangents = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let tan = if closed {
+                let d_prev = unit_dir(pts[(i + n - 1) % n], pts[i]);
+                let d_next = unit_dir(pts[i], pts[(i + 1) % n]);
+                let sum = d_prev + d_next;
+                if sum.hypot() > 1e-6 {
+                    sum.normalize()
+                } else {
+                    d_next
+                }
+            } else if i == 0 {
+                unit_dir(pts[0], pts[1])
+            } else if i == n - 1 {
+                unit_dir(pts[n - 2], pts[n - 1])
+            } else {
+                let d_prev = unit_dir(pts[i - 1], pts[i]);
+                let d_next = unit_dir(pts[i], pts[i + 1]);
+                let sum = d_prev + d_next;
+                if sum.hypot() > 1e-6 {
+                    sum.normalize()
+                } else {
+                    d_next
+                }
+            };
+            tangents.push(tan);
+            let normal = Vec2::new(-tan.y, tan.x);
+            let t = (cum_len[i] / total_len).clamp(0.0, 1.0);
+            let (l_ratio, r_ratio) = sample_width_profile(&sorted_profile, t);
+            left_pts.push(pts[i] + normal * (half_base * l_ratio.clamp(0.05, 6.0)));
+            right_pts.push(pts[i] - normal * (half_base * r_ratio.clamp(0.05, 6.0)));
+        }
+
+        if closed {
+            out.move_to(left_pts[0]);
+            for &p in &left_pts[1..] {
+                out.line_to(p);
+            }
+            out.close_path();
+
+            out.move_to(right_pts[n - 1]);
+            for &p in right_pts[..n - 1].iter().rev() {
+                out.line_to(p);
+            }
+            out.close_path();
+        } else {
+            out.move_to(left_pts[0]);
+            for &p in &left_pts[1..] {
+                out.line_to(p);
+            }
+            let end_tan = tangents[n - 1];
+            match cap {
+                StrokeCap::Butt => {}
+                StrokeCap::Square => {
+                    let r = left_pts[n - 1].distance(right_pts[n - 1]) * 0.5;
+                    out.line_to(left_pts[n - 1] + end_tan * r);
+                    out.line_to(right_pts[n - 1] + end_tan * r);
+                }
+                StrokeCap::Round => {
+                    let mid = left_pts[n - 1].midpoint(right_pts[n - 1]);
+                    let v = left_pts[n - 1] - mid;
+                    let r = v.hypot();
+                    if r > 1e-4 {
+                        let vn = v / r;
+                        let steps = 8;
+                        for k in 1..steps {
+                            let angle = (k as f64 / steps as f64) * std::f64::consts::PI;
+                            out.line_to(mid + vn * (r * angle.cos()) + end_tan * (r * angle.sin()));
+                        }
+                    }
+                }
+            }
+            for &p in right_pts.iter().rev() {
+                out.line_to(p);
+            }
+            let start_out = -tangents[0];
+            match cap {
+                StrokeCap::Butt => {}
+                StrokeCap::Square => {
+                    let r = left_pts[0].distance(right_pts[0]) * 0.5;
+                    out.line_to(right_pts[0] + start_out * r);
+                    out.line_to(left_pts[0] + start_out * r);
+                }
+                StrokeCap::Round => {
+                    let mid = right_pts[0].midpoint(left_pts[0]);
+                    let v = right_pts[0] - mid;
+                    let r = v.hypot();
+                    if r > 1e-4 {
+                        let vn = v / r;
+                        let steps = 8;
+                        for k in 1..steps {
+                            let angle = (k as f64 / steps as f64) * std::f64::consts::PI;
+                            out.line_to(
+                                mid + vn * (r * angle.cos()) + start_out * (r * angle.sin()),
+                            );
+                        }
+                    }
+                }
+            }
+            out.close_path();
+        }
+    }
+
+    out
 }
 
 fn build_gradient_stops(
@@ -629,6 +902,204 @@ fn collect_mask_clip_path(
     combined
 }
 
+struct SubpathSegments {
+    segments: Vec<(usize, PathSeg)>,
+    closed: bool,
+}
+
+fn split_path_subpaths(path: &BezPath) -> Vec<SubpathSegments> {
+    let mut subpaths: Vec<SubpathSegments> = Vec::new();
+    let mut current: Vec<(usize, PathSeg)> = Vec::new();
+    let mut start_last: Option<(Point, Point)> = None;
+    let mut seg_idx = 0usize;
+
+    for &el in path.elements() {
+        if let PathEl::MoveTo(p) = el {
+            if !current.is_empty() {
+                subpaths.push(SubpathSegments {
+                    segments: std::mem::take(&mut current),
+                    closed: false,
+                });
+            }
+            start_last = Some((p, p));
+            continue;
+        }
+
+        let (start, last) = start_last.get_or_insert_with(|| {
+            let point = match el {
+                PathEl::MoveTo(p) => p,
+                PathEl::LineTo(p) => p,
+                PathEl::QuadTo(_, p2) => p2,
+                PathEl::CurveTo(_, _, p3) => p3,
+                PathEl::ClosePath => Point::ZERO,
+            };
+            (point, point)
+        });
+
+        match el {
+            PathEl::MoveTo(_) => unreachable!(),
+            PathEl::LineTo(p) => {
+                let prev = std::mem::replace(last, p);
+                current.push((seg_idx, PathSeg::Line(Line::new(prev, p))));
+                seg_idx += 1;
+            }
+            PathEl::QuadTo(p1, p2) => {
+                let prev = std::mem::replace(last, p2);
+                current.push((seg_idx, PathSeg::Quad(QuadBez::new(prev, p1, p2))));
+                seg_idx += 1;
+            }
+            PathEl::CurveTo(p1, p2, p3) => {
+                let prev = std::mem::replace(last, p3);
+                current.push((seg_idx, PathSeg::Cubic(CubicBez::new(prev, p1, p2, p3))));
+                seg_idx += 1;
+            }
+            PathEl::ClosePath => {
+                if *last != *start {
+                    let prev = std::mem::replace(last, *start);
+                    current.push((seg_idx, PathSeg::Line(Line::new(prev, *start))));
+                    seg_idx += 1;
+                }
+                if !current.is_empty() {
+                    subpaths.push(SubpathSegments {
+                        segments: std::mem::take(&mut current),
+                        closed: true,
+                    });
+                }
+            }
+        }
+    }
+
+    if !current.is_empty() {
+        subpaths.push(SubpathSegments {
+            segments: current,
+            closed: false,
+        });
+    }
+
+    subpaths
+}
+
+fn push_seg_to_path(out: &mut BezPath, seg: PathSeg, last_end: &mut Option<Point>) {
+    let seg_start = match seg {
+        PathSeg::Line(l) => l.p0,
+        PathSeg::Quad(q) => q.p0,
+        PathSeg::Cubic(c) => c.p0,
+    };
+    let needs_move = last_end.is_none_or(|prev| prev != seg_start);
+    if needs_move {
+        out.move_to(seg_start);
+    }
+    match seg {
+        PathSeg::Line(l) => {
+            out.line_to(l.p1);
+            *last_end = Some(l.p1);
+        }
+        PathSeg::Quad(q) => {
+            out.quad_to(q.p1, q.p2);
+            *last_end = Some(q.p2);
+        }
+        PathSeg::Cubic(c) => {
+            out.curve_to(c.p1, c.p2, c.p3);
+            *last_end = Some(c.p3);
+        }
+    }
+}
+
+fn build_run_path(segs: &[PathSeg], closed: bool) -> BezPath {
+    let mut out = BezPath::new();
+    let mut last_end = None;
+    for &seg in segs {
+        push_seg_to_path(&mut out, seg, &mut last_end);
+    }
+    if closed {
+        out.close_path();
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_path_per_segment<T: RenderTargetBackend>(
+    target: &mut T,
+    path: &BezPath,
+    resolved_stroke: &ResolvedStroke,
+    world_transform: Affine,
+    color_effect: &ColorEffect,
+    swatches: Option<&HashMap<ColorSwatchId, ColorSwatch>>,
+    onion_tint: Option<ColorRgba8>,
+    peniko_blend: PenikoBlendMode,
+    viewport: Rect,
+) {
+    let stroke_style = map_stroke(resolved_stroke);
+    for subpath in split_path_subpaths(path) {
+        if subpath.segments.is_empty() {
+            continue;
+        }
+        let mut runs: Vec<(ColorRgba8, Vec<PathSeg>)> = Vec::new();
+        for (seg_idx, seg) in subpath.segments {
+            let mut color = apply_color_effect(
+                resolved_stroke.color_for_segment(seg_idx),
+                color_effect,
+                swatches,
+            );
+            if let Some(tint) = onion_tint {
+                color = tint_color_for_onion_skin(color, tint);
+            }
+            if let Some((last_color, last_segs)) = runs.last_mut()
+                && *last_color == color
+            {
+                last_segs.push(seg);
+            } else {
+                runs.push((color, vec![seg]));
+            }
+        }
+
+        // Single uniform color run for the whole subpath.
+        if runs.len() == 1 {
+            let (color, segs) = &runs[0];
+            if color.a == 0 {
+                continue;
+            }
+            let run_path = build_run_path(segs, subpath.closed);
+            let brush = Brush::Solid(to_peniko_color(*color));
+            target.stroke_path(
+                &run_path,
+                &stroke_style,
+                world_transform,
+                &brush,
+                peniko_blend,
+                viewport,
+            );
+            continue;
+        }
+
+        // Preserve seamless corner join across the start/end seam of a closed subpath.
+        if subpath.closed
+            && runs.len() >= 2
+            && runs.first().map(|r| r.0) == runs.last().map(|r| r.0)
+            && let Some((_, mut tail_segs)) = runs.pop()
+        {
+            tail_segs.append(&mut runs[0].1);
+            runs[0].1 = tail_segs;
+        }
+
+        for (color, segs) in runs {
+            if color.a == 0 || segs.is_empty() {
+                continue;
+            }
+            let run_path = build_run_path(&segs, false);
+            let brush = Brush::Solid(to_peniko_color(color));
+            target.stroke_path(
+                &run_path,
+                &stroke_style,
+                world_transform,
+                &brush,
+                peniko_blend,
+                viewport,
+            );
+        }
+    }
+}
+
 fn draw_drawable<T: RenderTargetBackend>(
     target: &mut T,
     drawable: &EvaluatedDrawable,
@@ -690,19 +1161,59 @@ fn draw_drawable<T: RenderTargetBackend>(
             if let Some(resolved_stroke) = stroke
                 && resolved_stroke.width > 0.0
             {
-                let mut color = apply_color_effect(resolved_stroke.color, color_effect, swatches);
-                if let Some(tint) = onion_tint {
-                    color = tint_color_for_onion_skin(color, tint);
+                if !resolved_stroke.width_profile.is_empty() {
+                    let mut color =
+                        apply_color_effect(resolved_stroke.color, color_effect, swatches);
+                    if let Some(tint) = onion_tint {
+                        color = tint_color_for_onion_skin(color, tint);
+                    }
+                    if color.a > 0 {
+                        let ribbon = expand_variable_width_stroke(
+                            path,
+                            resolved_stroke.width,
+                            &resolved_stroke.width_profile,
+                            resolved_stroke.cap,
+                        );
+                        let brush = Brush::Solid(to_peniko_color(color));
+                        target.fill_path(
+                            &ribbon,
+                            Fill::NonZero,
+                            world_transform,
+                            &brush,
+                            peniko_blend,
+                            viewport,
+                        );
+                    }
+                } else if resolved_stroke.segment_colors.is_empty() {
+                    let mut color =
+                        apply_color_effect(resolved_stroke.color, color_effect, swatches);
+                    if let Some(tint) = onion_tint {
+                        color = tint_color_for_onion_skin(color, tint);
+                    }
+                    if color.a > 0 {
+                        let brush = Brush::Solid(to_peniko_color(color));
+                        target.stroke_path(
+                            path,
+                            &map_stroke(resolved_stroke),
+                            world_transform,
+                            &brush,
+                            peniko_blend,
+                            viewport,
+                        );
+                    }
+                } else {
+                    stroke_path_per_segment(
+                        target,
+                        path,
+                        resolved_stroke,
+                        world_transform,
+                        color_effect,
+                        swatches,
+                        onion_tint,
+                        peniko_blend,
+                        viewport,
+                    );
                 }
-                let brush = Brush::Solid(to_peniko_color(color));
-                target.stroke_path(
-                    path,
-                    &map_stroke(resolved_stroke),
-                    world_transform,
-                    &brush,
-                    peniko_blend,
-                    viewport,
-                );
             }
         }
         EvaluatedDrawable::Bitmap {

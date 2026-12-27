@@ -503,6 +503,10 @@ fn cpu_renders_5000_bezier_curves_benchmark_correctness() {
                 cap: StrokeCap::Round,
                 join: StrokeJoin::Round,
                 miter_limit: 4.0,
+                segment_colors: Default::default(),
+                width_profile: Vec::new(),
+                dash_pattern: Vec::new(),
+                dash_offset: 0.0,
             }),
             color_effect: ColorEffect::default(),
             blend_mode: BlendMode::Normal,
@@ -619,4 +623,462 @@ fn gpu_renderer_if_available_verifies_ring_readback_and_texture_view() {
     let ext_view = ext_tex.create_view(&wgpu::TextureViewDescriptor::default());
     gpu.render_to_texture_view(&ext_view, 64, 64, &scene, None, None, &opts)
         .unwrap();
+}
+
+#[test]
+fn cpu_renders_guide_bitmap_in_editor_and_excludes_it_in_export() {
+    let bg_id = BitmapAssetId::new();
+    let guide_id = BitmapAssetId::new();
+    let mut bitmaps = HashMap::new();
+    // 4x4 opaque red background and 4x4 opaque blue guide.
+    bitmaps.insert(
+        bg_id,
+        image_data_from_rgba8(4, 4, [255, 0, 0, 255].repeat(16)),
+    );
+    bitmaps.insert(
+        guide_id,
+        image_data_from_rgba8(4, 4, [0, 0, 255, 255].repeat(16)),
+    );
+
+    let mut scene = empty_scene(16, 16, ColorRgba8::WHITE);
+    scene.layers = vec![
+        EvaluatedLayer {
+            layer_id: LayerId::new(),
+            name: "Background".to_string(),
+            kind: LayerKind::Normal,
+            visible: true,
+            outline_mode: false,
+            outline_color: ColorRgba8::BLACK,
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+            drawables: vec![EvaluatedDrawable::Bitmap {
+                element_id: None,
+                asset_id: bg_id,
+                transform: Affine::scale(4.0),
+                color_effect: ColorEffect::default(),
+                blend_mode: BlendMode::Normal,
+            }],
+        },
+        EvaluatedLayer {
+            layer_id: LayerId::new(),
+            name: "Guide".to_string(),
+            kind: LayerKind::Guide,
+            visible: true,
+            outline_mode: false,
+            outline_color: ColorRgba8::BLACK,
+            blend_mode: BlendMode::Normal,
+            opacity: 0.4,
+            drawables: vec![EvaluatedDrawable::Bitmap {
+                element_id: None,
+                asset_id: guide_id,
+                transform: Affine::scale(4.0),
+                color_effect: ColorEffect::default(),
+                blend_mode: BlendMode::Normal,
+            }],
+        },
+    ];
+
+    let mut cpu = CpuRenderer::new(16, 16).unwrap();
+
+    // Editor mode includes guide blended at 40% over red background.
+    let editor_out = cpu
+        .render_to_premul_rgba8(
+            &scene,
+            None,
+            Some(&bitmaps),
+            &StageRenderOptions::editor_default(),
+        )
+        .unwrap();
+    let editor_px = pixel_at(&editor_out, 16, 8, 8);
+    assert!(
+        editor_px[2] > 60 && editor_px[0] < 200,
+        "expected semi-transparent blue guide blended over red bg in editor mode, got {editor_px:?}"
+    );
+
+    // Export mode excludes guide layer completely; pure red background remains.
+    let export_out = cpu
+        .render_to_premul_rgba8(
+            &scene,
+            None,
+            Some(&bitmaps),
+            &StageRenderOptions::export(false),
+        )
+        .unwrap();
+    let export_px = pixel_at(&export_out, 16, 8, 8);
+    assert_eq!(
+        export_px,
+        [255, 0, 0, 255],
+        "expected pure red background with guide excluded in export mode"
+    );
+}
+
+#[test]
+fn gpu_renderer_restores_bitmap_after_outline_and_visibility_toggles() {
+    let Ok(mut gpu) = GpuRenderer::new_headless_blocking(64, 64) else {
+        eprintln!("skipping GPU regression test: no wgpu adapter available");
+        return;
+    };
+
+    let bg_id = BitmapAssetId::new();
+    let mut bitmaps = HashMap::new();
+    bitmaps.insert(
+        bg_id,
+        image_data_from_rgba8(8, 8, [255, 0, 0, 255].repeat(64)),
+    );
+
+    let layer_id = LayerId::new();
+    let make_scene = |visible: bool, outline_mode: bool| {
+        let mut scene = empty_scene(64, 64, ColorRgba8::WHITE);
+        scene.layers = vec![EvaluatedLayer {
+            layer_id,
+            name: "Background".to_string(),
+            kind: LayerKind::Normal,
+            visible,
+            outline_mode,
+            outline_color: ColorRgba8::BLACK,
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+            drawables: vec![EvaluatedDrawable::Bitmap {
+                element_id: None,
+                asset_id: bg_id,
+                transform: Affine::scale(8.0),
+                color_effect: ColorEffect::default(),
+                blend_mode: BlendMode::Normal,
+            }],
+        }];
+        scene
+    };
+
+    let opts = StageRenderOptions::editor_default();
+
+    // Frame 1: visible & normal -> red center
+    let f1 = gpu
+        .render_to_rgba8(&make_scene(true, false), None, Some(&bitmaps), &opts)
+        .unwrap();
+    assert_eq!(pixel_at(&f1, 64, 32, 32), [255, 0, 0, 255], "frame 1 should show red bitmap");
+
+    // Frame 2: outline mode on -> white background center
+    let f2 = gpu
+        .render_to_rgba8(&make_scene(true, true), None, Some(&bitmaps), &opts)
+        .unwrap();
+    assert_eq!(pixel_at(&f2, 64, 32, 32), [255, 255, 255, 255], "frame 2 outline mode should hide bitmap fill");
+
+    // Frame 3: outline mode off -> red bitmap MUST reappear
+    let f3 = gpu
+        .render_to_rgba8(&make_scene(true, false), None, Some(&bitmaps), &opts)
+        .unwrap();
+    assert_eq!(pixel_at(&f3, 64, 32, 32), [255, 0, 0, 255], "frame 3 should restore red bitmap after outline mode off");
+
+    // Frame 4: hidden -> white background center
+    let f4 = gpu
+        .render_to_rgba8(&make_scene(false, false), None, Some(&bitmaps), &opts)
+        .unwrap();
+    assert_eq!(pixel_at(&f4, 64, 32, 32), [255, 255, 255, 255], "frame 4 hidden should hide bitmap");
+
+    // Frame 5: visible again -> red bitmap MUST reappear
+    let f5 = gpu
+        .render_to_rgba8(&make_scene(true, false), None, Some(&bitmaps), &opts)
+        .unwrap();
+    assert_eq!(pixel_at(&f5, 64, 32, 32), [255, 0, 0, 255], "frame 5 should restore red bitmap after visibility restored");
+}
+
+#[test]
+fn cpu_renders_per_segment_and_transparent_stroke_edges() {
+    use std::collections::BTreeMap;
+
+    let width = 120u32;
+    let height = 120u32;
+    let bg = ColorRgba8::new(255, 255, 255, 255);
+    let fill = ColorRgba8::new(240, 240, 120, 255);
+    let red = ColorRgba8::new(255, 0, 0, 255);
+    let green = ColorRgba8::new(0, 200, 0, 255);
+    let blue = ColorRgba8::new(0, 0, 255, 255);
+    let orange = ColorRgba8::new(255, 128, 0, 255);
+
+    // 4-edge rectangle: top (0)=red, right (1)=green, bottom (2)=blue, left (3)=transparent.
+    let mut seg_colors = BTreeMap::new();
+    seg_colors.insert(0, red);
+    seg_colors.insert(1, green);
+    seg_colors.insert(2, blue);
+    seg_colors.insert(3, ColorRgba8::TRANSPARENT);
+
+    let mut scene = empty_scene(width, height, bg);
+    scene.layers = vec![EvaluatedLayer {
+        layer_id: LayerId::new(),
+        name: "Layer 1".to_string(),
+        kind: LayerKind::Normal,
+        visible: true,
+        outline_mode: false,
+        outline_color: ColorRgba8::BLACK,
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+        drawables: vec![rect_drawable(
+            Rect::new(20.0, 20.0, 100.0, 100.0),
+            Some(ResolvedFill::Solid(fill)),
+            Some(ResolvedStroke {
+                color: ColorRgba8::BLACK,
+                width: 6.0,
+                cap: StrokeCap::Butt,
+                join: StrokeJoin::Miter,
+                miter_limit: 4.0,
+                segment_colors: seg_colors,
+                width_profile: Vec::new(),
+                dash_pattern: Vec::new(),
+                dash_offset: 0.0,
+            }),
+            BlendMode::Normal,
+        )],
+    }];
+
+    let mut cpu = CpuRenderer::new(width, height).unwrap();
+    let img = cpu
+        .render_to_straight_rgba8(&scene, None, None, &StageRenderOptions::default())
+        .unwrap();
+
+    // Top edge midpoint (60, 20) -> red
+    assert_eq!(pixel_at(&img, width, 60, 20), [red.r, red.g, red.b, 255]);
+    // Right edge midpoint (100, 60) -> green
+    assert_eq!(
+        pixel_at(&img, width, 100, 60),
+        [green.r, green.g, green.b, 255]
+    );
+    // Bottom edge midpoint (60, 100) -> blue
+    assert_eq!(pixel_at(&img, width, 60, 100), [blue.r, blue.g, blue.b, 255]);
+    // Left edge midpoint (20, 60): transparent stroke -> background outside (18, 60), fill inside (22, 60)
+    assert_eq!(pixel_at(&img, width, 18, 60), [bg.r, bg.g, bg.b, 255]);
+    assert_eq!(
+        pixel_at(&img, width, 22, 60),
+        [fill.r, fill.g, fill.b, 255]
+    );
+    // Interior center (60, 60) -> fill unchanged
+    assert_eq!(
+        pixel_at(&img, width, 60, 60),
+        [fill.r, fill.g, fill.b, 255]
+    );
+
+    // Closed-loop wrap-around join test: segment 2 transparent, segments 3 & 0 both orange.
+    let mut wrap_colors = BTreeMap::new();
+    wrap_colors.insert(2, ColorRgba8::TRANSPARENT);
+    scene.layers[0].drawables = vec![rect_drawable(
+        Rect::new(20.0, 20.0, 100.0, 100.0),
+        Some(ResolvedFill::Solid(fill)),
+        Some(ResolvedStroke {
+            color: orange,
+            width: 8.0,
+            cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            miter_limit: 4.0,
+            segment_colors: wrap_colors,
+            width_profile: Vec::new(),
+            dash_pattern: Vec::new(),
+            dash_offset: 0.0,
+        }),
+        BlendMode::Normal,
+    )];
+    let wrap_img = cpu
+        .render_to_straight_rgba8(&scene, None, None, &StageRenderOptions::default())
+        .unwrap();
+    // Outer corner of miter join at (17, 17) must be filled with orange (seamless wrap join).
+    assert_eq!(
+        pixel_at(&wrap_img, width, 17, 17),
+        [orange.r, orange.g, orange.b, 255]
+    );
+    // Bottom edge (60, 102) must show background (transparent stroke).
+    assert_eq!(pixel_at(&wrap_img, width, 60, 102), [bg.r, bg.g, bg.b, 255]);
+}
+
+#[test]
+fn cpu_renders_variable_width_profile_and_dashed_strokes() {
+    use std::collections::BTreeMap;
+    let width = 160;
+    let height = 100;
+    let bg = ColorRgba8::new(20, 22, 28, 255);
+    let ink = ColorRgba8::new(240, 160, 70, 255);
+
+    // 1. Variable-width spindle horizontal line: wide at midpoint (80, 30), thin at start (12, 30).
+    let mut line_path = BezPath::new();
+    line_path.move_to((10.0, 30.0));
+    line_path.line_to((150.0, 30.0));
+
+    // 2. Dashed horizontal line at y = 70 with dash=16, gap=16.
+    let mut dash_path = BezPath::new();
+    dash_path.move_to((10.0, 70.0));
+    dash_path.line_to((150.0, 70.0));
+
+    // 3. Closed circle/rect with variable-width profile (verify no winding inversion in interior).
+    let rect_path = Rect::new(20.0, 5.0, 45.0, 20.0).to_path(0.1);
+    let _ = rect_path;
+
+    let scene = EvaluatedScene {
+        scene_id: SceneId::new(),
+        frame: 0,
+        width,
+        height,
+        background_color: bg,
+        camera_transform: Affine::IDENTITY,
+        layers: vec![EvaluatedLayer {
+            layer_id: LayerId::new(),
+            name: "Strokes".to_string(),
+            kind: LayerKind::Normal,
+            visible: true,
+            outline_mode: false,
+            outline_color: ColorRgba8::BLACK,
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+            drawables: vec![
+                EvaluatedDrawable::Vector {
+                    element_id: None,
+                    path: line_path,
+                    transform: Affine::IDENTITY,
+                    fill: None,
+                    fill_rule: FillRule::NonZero,
+                    stroke: Some(ResolvedStroke {
+                        color: ink,
+                        width: 24.0,
+                        cap: StrokeCap::Butt,
+                        join: StrokeJoin::Round,
+                        miter_limit: 4.0,
+                        segment_colors: BTreeMap::new(),
+                        width_profile: celari_model::elements::StrokeStyle::profile_taper_both(),
+                        dash_pattern: Vec::new(),
+                        dash_offset: 0.0,
+                    }),
+                    color_effect: ColorEffect::default(),
+                    blend_mode: BlendMode::Normal,
+                },
+                EvaluatedDrawable::Vector {
+                    element_id: None,
+                    path: dash_path,
+                    transform: Affine::IDENTITY,
+                    fill: None,
+                    fill_rule: FillRule::NonZero,
+                    stroke: Some(ResolvedStroke {
+                        color: ink,
+                        width: 6.0,
+                        cap: StrokeCap::Butt,
+                        join: StrokeJoin::Round,
+                        miter_limit: 4.0,
+                        segment_colors: BTreeMap::new(),
+                        width_profile: Vec::new(),
+                        dash_pattern: vec![16.0, 16.0],
+                        dash_offset: 0.0,
+                    }),
+                    color_effect: ColorEffect::default(),
+                    blend_mode: BlendMode::Normal,
+                },
+            ],
+        }],
+    };
+
+    let mut cpu = CpuRenderer::new(width, height).unwrap();
+    let img = cpu
+        .render_to_straight_rgba8(&scene, None, None, &StageRenderOptions::default())
+        .unwrap();
+
+    // Spindle center at (80, 39) is inside the thick ribbon; start at (14, 39) is background.
+    assert_eq!(pixel_at(&img, width, 80, 39), [ink.r, ink.g, ink.b, 255]);
+    assert_eq!(pixel_at(&img, width, 14, 39), [bg.r, bg.g, bg.b, 255]);
+
+    // Dashed line: x=18 (8 px into first dash) is ink; x=34 (8 px into first gap) is bg.
+    assert_eq!(pixel_at(&img, width, 18, 70), [ink.r, ink.g, ink.b, 255]);
+    assert_eq!(pixel_at(&img, width, 34, 70), [bg.r, bg.g, bg.b, 255]);
+
+    // Verify closed subpath with variable-width profile keeps interior clear (no winding inversion).
+    let closed_scene = EvaluatedScene {
+        scene_id: SceneId::new(),
+        frame: 0,
+        width: 120,
+        height: 120,
+        background_color: bg,
+        camera_transform: Affine::IDENTITY,
+        layers: vec![EvaluatedLayer {
+            layer_id: LayerId::new(),
+            name: "Closed".to_string(),
+            kind: LayerKind::Normal,
+            visible: true,
+            outline_mode: false,
+            outline_color: ColorRgba8::BLACK,
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+            drawables: vec![EvaluatedDrawable::Vector {
+                element_id: None,
+                path: Rect::new(20.0, 20.0, 100.0, 100.0).to_path(0.1),
+                transform: Affine::IDENTITY,
+                fill: None,
+                fill_rule: FillRule::NonZero,
+                stroke: Some(ResolvedStroke {
+                    color: ink,
+                    width: 10.0,
+                    cap: StrokeCap::Round,
+                    join: StrokeJoin::Round,
+                    miter_limit: 4.0,
+                    segment_colors: BTreeMap::new(),
+                    width_profile: celari_model::elements::StrokeStyle::profile_taper_both(),
+                    dash_pattern: Vec::new(),
+                    dash_offset: 0.0,
+                }),
+                color_effect: ColorEffect::default(),
+                blend_mode: BlendMode::Normal,
+            }],
+        }],
+    };
+    let mut cpu2 = CpuRenderer::new(120, 120).unwrap();
+    let closed_img = cpu2
+        .render_to_straight_rgba8(&closed_scene, None, None, &StageRenderOptions::default())
+        .unwrap();
+    // Center (60, 60) must be background (not filled by winding inversion).
+    assert_eq!(pixel_at(&closed_img, 120, 60, 60), [bg.r, bg.g, bg.b, 255]);
+    // Bottom edge (60, 100) must be stroked with ink.
+    assert_eq!(pixel_at(&closed_img, 120, 60, 100), [ink.r, ink.g, ink.b, 255]);
+}
+
+#[test]
+fn cpu_renders_evaluated_text_element() {
+    use celari_model::elements::{DisplayElement, TextAlignment, TextElement, Transform2D};
+    use celari_model::ids::ElementId;
+    use celari_model::project::{ColorRef, Project};
+
+    let bg = ColorRgba8::new(18, 20, 26, 255);
+    let ink = ColorRgba8::new(245, 220, 120, 255);
+
+    let mut project = Project::new_default();
+    project.settings.width = 240;
+    project.settings.height = 100;
+    project.settings.background_color = bg;
+
+    let mut tr = Transform2D::IDENTITY;
+    tr.x = 20.0;
+    tr.y = 20.0;
+    project.scenes[0].timeline.layers[0]
+        .keyframes
+        .get_mut(&0)
+        .unwrap()
+        .content
+        .ensure_vector_mut()
+        .unwrap()
+        .push(DisplayElement::Text(TextElement {
+            id: ElementId::new(),
+            text: "CELARI".to_string(),
+            font_family: "Sans".to_string(),
+            font_size: 48.0,
+            color: ColorRef::Literal(ink),
+            alignment: TextAlignment::Left,
+            max_width: None,
+            transform: tr,
+        }));
+
+    let eval = celari_timeline::evaluate_scene(&project, 0, 0).expect("evaluate_scene");
+    let mut cpu = CpuRenderer::new(240, 100).expect("CpuRenderer");
+    let img = cpu
+        .render_to_straight_rgba8(&eval, None, None, &StageRenderOptions::default())
+        .expect("render text");
+
+    let ink_pixels = img
+        .chunks_exact(4)
+        .filter(|px| px[0] > 180 && px[1] > 160 && px[2] < 160)
+        .count();
+    assert!(
+        ink_pixels > 50,
+        "expected visible rendered text pixels, found {ink_pixels}"
+    );
 }

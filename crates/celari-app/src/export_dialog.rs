@@ -17,6 +17,7 @@ use celari_model::project::Project;
 use egui::{Color32, RichText};
 use peniko::ImageData;
 
+use crate::i18n::Language;
 use crate::theme::ThemeTokens;
 
 /// Target export format chosen in the modal.
@@ -173,6 +174,7 @@ impl ExportDialog {
         &mut self,
         ctx: &egui::Context,
         tokens: &ThemeTokens,
+        lang: Language,
         project: &Project,
         scene_idx: usize,
         audio_assets: &HashMap<AudioAssetId, Arc<dyn AudioSource>>,
@@ -185,7 +187,8 @@ impl ExportDialog {
 
         let mut still_open = self.open;
         let mut close_clicked = false;
-        egui::Window::new("Exportar Proyecto")
+        egui::Window::new(lang.t("Export Project", "Exportar Proyecto"))
+            .id(egui::Id::NULL.with("celari_export_dialog_window"))
             .open(&mut still_open)
             .collapsible(false)
             .resizable(false)
@@ -195,7 +198,7 @@ impl ExportDialog {
             .show(ctx, |ui| {
                 ui.add_enabled_ui(!self.running, |ui| {
                     ui.label(
-                        RichText::new("FORMATO DE SALIDA")
+                        RichText::new(lang.t("OUTPUT FORMAT", "FORMATO DE SALIDA"))
                             .size(11.0)
                             .color(tokens.text_muted),
                     );
@@ -203,28 +206,28 @@ impl ExportDialog {
                         ui.selectable_value(
                             &mut self.mode,
                             ExportModeChoice::PngImage,
-                            "Imagen PNG",
+                            lang.t("PNG Image", "Imagen PNG"),
                         );
                         ui.selectable_value(
                             &mut self.mode,
                             ExportModeChoice::PngSequenceWav,
-                            "Secuencia PNG + WAV",
+                            lang.t("PNG Sequence + WAV", "Secuencia PNG + WAV"),
                         );
                         ui.selectable_value(
                             &mut self.mode,
                             ExportModeChoice::VideoMp4,
-                            "Video MP4 (H.264)",
+                            lang.t("MP4 Video (H.264)", "Video MP4 (H.264)"),
                         );
                         ui.selectable_value(
                             &mut self.mode,
                             ExportModeChoice::VideoWebm,
-                            "Video WebM (VP9)",
+                            lang.t("WebM Video (VP9)", "Video WebM (VP9)"),
                         );
                     });
 
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("RESOLUCIÓN Y RANGO")
+                        RichText::new(lang.t("RESOLUTION & RANGE", "RESOLUCIÓN Y RANGO"))
                             .size(11.0)
                             .color(tokens.text_muted),
                     );
@@ -232,7 +235,7 @@ impl ExportDialog {
                         ui.selectable_value(
                             &mut self.resolution_preset,
                             ExportResolutionPreset::Scale1x,
-                            "1x (Nativa)",
+                            lang.t("1x (Native)", "1x (Nativa)"),
                         );
                         ui.selectable_value(
                             &mut self.resolution_preset,
@@ -248,28 +251,32 @@ impl ExportDialog {
 
                     if self.mode == ExportModeChoice::PngImage {
                         ui.horizontal(|ui| {
-                            ui.label("Fotograma:");
+                            ui.label(lang.t("Frame:", "Fotograma:"));
                             ui.add(
                                 egui::DragValue::new(&mut self.target_frame)
                                     .range(0..=100_000),
                             );
                             ui.label(
-                                RichText::new(format!("(#{} en línea de tiempo)", self.target_frame + 1))
-                                    .size(11.0)
-                                    .color(tokens.text_muted),
+                                RichText::new(match lang {
+                                    Language::English => format!("(#{} on timeline)", self.target_frame + 1),
+                                    Language::Spanish => format!("(#{} en línea de tiempo)", self.target_frame + 1),
+                                })
+                                .size(11.0)
+                                .color(tokens.text_muted),
                             );
                         });
                     } else {
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.custom_range, "Rango personalizado");
+                            ui.checkbox(&mut self.custom_range, lang.t("Custom range", "Rango personalizado"));
                             if self.custom_range {
                                 ui.add(
-                                    egui::DragValue::new(&mut self.range_start).prefix("Inicio: "),
+                                    egui::DragValue::new(&mut self.range_start)
+                                        .prefix(lang.t("Start: ", "Inicio: ")),
                                 );
                                 ui.add(
                                     egui::DragValue::new(&mut self.range_end)
                                         .range(self.range_start.saturating_add(1)..=100_000)
-                                        .prefix("Fin: "),
+                                        .prefix(lang.t("End: ", "Fin: ")),
                                 );
                             }
                         });
@@ -280,16 +287,16 @@ impl ExportDialog {
                         ExportModeChoice::PngImage => {
                             ui.checkbox(
                                 &mut self.transparent_background,
-                                "Fondo transparente (PNG RGBA recto)",
+                                lang.t("Transparent background (straight RGBA PNG)", "Fondo transparente (PNG RGBA recto)"),
                             );
                         }
                         ExportModeChoice::PngSequenceWav => {
                             ui.checkbox(
                                 &mut self.transparent_background,
-                                "Fondo transparente (PNG RGBA recto)",
+                                lang.t("Transparent background (straight RGBA PNG)", "Fondo transparente (PNG RGBA recto)"),
                             );
                             ui.horizontal(|ui| {
-                                ui.label("Audio WAV:");
+                                ui.label(lang.t("WAV Audio:", "Audio WAV:"));
                                 ui.selectable_value(
                                     &mut self.wav_bit_depth,
                                     WavBitDepth::Int24,
@@ -302,13 +309,13 @@ impl ExportDialog {
                                 );
                             });
                             ui.horizontal(|ui| {
-                                ui.label("Prefijo:");
+                                ui.label(lang.t("Prefix:", "Prefijo:"));
                                 ui.text_edit_singleline(&mut self.file_prefix);
                             });
                         }
                         ExportModeChoice::VideoMp4 | ExportModeChoice::VideoWebm => {
                             ui.horizontal(|ui| {
-                                ui.label("Calidad CRF:");
+                                ui.label(lang.t("CRF Quality:", "Calidad CRF:"));
                                 ui.add(egui::Slider::new(&mut self.crf, 10..=35));
                             });
                         }
@@ -316,15 +323,15 @@ impl ExportDialog {
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label("Destino:");
+                        ui.label(lang.t("Destination:", "Destino:"));
                         let path_text = self.output_path.display().to_string();
                         ui.label(
                             RichText::new(path_text)
                                 .monospace()
                                 .color(tokens.text_secondary),
                         );
-                        if ui.button("Elegir...").clicked() {
-                            self.pick_destination();
+                        if ui.button(lang.t("Choose...", "Elegir...")).clicked() {
+                            self.pick_destination(lang);
                         }
                     });
                 });
@@ -333,10 +340,10 @@ impl ExportDialog {
 
                 if let Some(progress) = &self.last_progress {
                     let phase_label = match progress.phase {
-                        ExportPhase::PreparingAudio => "Mezclando audio",
-                        ExportPhase::RenderingFrames => "Renderizando fotogramas",
-                        ExportPhase::EncodingVideo => "Codificando video",
-                        ExportPhase::Finalizing => "Finalizando",
+                        ExportPhase::PreparingAudio => lang.t("Mixing audio", "Mezclando audio"),
+                        ExportPhase::RenderingFrames => lang.t("Rendering frames", "Renderizando fotogramas"),
+                        ExportPhase::EncodingVideo => lang.t("Encoding video", "Codificando video"),
+                        ExportPhase::Finalizing => lang.t("Finalizing", "Finalizando"),
                     };
                     ui.label(format!(
                         "{phase_label} ({}/{}) — {}",
@@ -352,14 +359,24 @@ impl ExportDialog {
                 if let Some(report) = &self.last_report {
                     ui.colored_label(
                         tokens.onion_next,
-                        format!(
-                            "Exportación completada: {} fotogramas ({}x{}) en {:.2}s -> {}",
-                            report.frames_exported,
-                            report.width,
-                            report.height,
-                            report.elapsed.as_secs_f32(),
-                            report.output_path.display()
-                        ),
+                        match lang {
+                            Language::English => format!(
+                                "Export complete: {} frames ({}x{}) in {:.2}s -> {}",
+                                report.frames_exported,
+                                report.width,
+                                report.height,
+                                report.elapsed.as_secs_f32(),
+                                report.output_path.display()
+                            ),
+                            Language::Spanish => format!(
+                                "Exportación completada: {} fotogramas ({}x{}) en {:.2}s -> {}",
+                                report.frames_exported,
+                                report.width,
+                                report.height,
+                                report.elapsed.as_secs_f32(),
+                                report.output_path.display()
+                            ),
+                        },
                     );
                 }
 
@@ -370,20 +387,20 @@ impl ExportDialog {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if self.running {
-                        if ui.button("Cancelar exportación").clicked()
+                        if ui.button(lang.t("Cancel export", "Cancelar exportación")).clicked()
                             && let Some(cancel) = &self.cancel
                         {
                             cancel.cancel();
                         }
                     } else {
                         let start_btn = egui::Button::new(
-                            RichText::new("Iniciar Exportación").color(Color32::WHITE),
+                            RichText::new(lang.t("Start Export", "Iniciar Exportación")).color(Color32::WHITE),
                         )
                         .fill(tokens.accent);
                         if ui.add(start_btn).clicked() {
-                            self.start_export(ctx, project, scene_idx, audio_assets, bitmaps);
+                            self.start_export(ctx, lang, project, scene_idx, audio_assets, bitmaps);
                         }
-                        if ui.button("Cerrar").clicked() {
+                        if ui.button(lang.t("Close", "Cerrar")).clicked() {
                             close_clicked = true;
                         }
                     }
@@ -398,7 +415,7 @@ impl ExportDialog {
         }
     }
 
-    fn pick_destination(&mut self) {
+    fn pick_destination(&mut self, lang: Language) {
         match self.mode {
             ExportModeChoice::PngImage => {
                 let default_name = if self.file_prefix.trim().is_empty() {
@@ -407,8 +424,8 @@ impl ExportDialog {
                     format!("{}.png", self.file_prefix.trim())
                 };
                 if let Some(file) = rfd::FileDialog::new()
-                    .set_title("Guardar imagen PNG")
-                    .add_filter("Imagen PNG", &["png"])
+                    .set_title(lang.t("Save PNG image", "Guardar imagen PNG"))
+                    .add_filter(lang.t("PNG Image", "Imagen PNG"), &["png"])
                     .set_file_name(&default_name)
                     .save_file()
                 {
@@ -417,7 +434,7 @@ impl ExportDialog {
             }
             ExportModeChoice::PngSequenceWav => {
                 if let Some(dir) = rfd::FileDialog::new()
-                    .set_title("Carpeta de exportación PNG + WAV")
+                    .set_title(lang.t("PNG + WAV export folder", "Carpeta de exportación PNG + WAV"))
                     .pick_folder()
                 {
                     self.output_path = dir;
@@ -425,8 +442,8 @@ impl ExportDialog {
             }
             ExportModeChoice::VideoMp4 => {
                 if let Some(file) = rfd::FileDialog::new()
-                    .set_title("Guardar video MP4")
-                    .add_filter("Video MP4", &["mp4"])
+                    .set_title(lang.t("Save MP4 video", "Guardar video MP4"))
+                    .add_filter(lang.t("MP4 Video", "Video MP4"), &["mp4"])
                     .set_file_name("celari_export.mp4")
                     .save_file()
                 {
@@ -435,8 +452,8 @@ impl ExportDialog {
             }
             ExportModeChoice::VideoWebm => {
                 if let Some(file) = rfd::FileDialog::new()
-                    .set_title("Guardar video WebM")
-                    .add_filter("Video WebM", &["webm"])
+                    .set_title(lang.t("Save WebM video", "Guardar video WebM"))
+                    .add_filter(lang.t("WebM Video", "Video WebM"), &["webm"])
                     .set_file_name("celari_export.webm")
                     .save_file()
                 {
@@ -449,6 +466,7 @@ impl ExportDialog {
     fn start_export(
         &mut self,
         ctx: &egui::Context,
+        lang: Language,
         project: &Project,
         scene_idx: usize,
         audio_assets: &HashMap<AudioAssetId, Arc<dyn AudioSource>>,
@@ -530,7 +548,7 @@ impl ExportDialog {
             current_frame: 0,
             total_frames: 1,
             fraction: 0.0,
-            message: "Iniciando exportación...".to_string(),
+            message: lang.t("Starting export...", "Iniciando exportación...").to_string(),
         });
 
         thread::spawn(move || {

@@ -39,6 +39,10 @@ fn rect_shape(id: ElementId, fill: FillStyle) -> VectorShape {
             cap: StrokeCap::Round,
             join: StrokeJoin::Round,
             miter_limit: 4.0,
+            segment_colors: Default::default(),
+            width_profile: Vec::new(),
+            dash_pattern: Vec::new(),
+            dash_offset: 0.0,
         }),
         fill_rule: FillRule::NonZero,
     }
@@ -245,6 +249,7 @@ fn timeline_gaps_z_order_and_swatch_resolution() {
                     },
                 )],
                 transform: Transform2D::IDENTITY,
+                is_drawing_object: false,
             })]),
             tween: None,
             label: None,
@@ -261,6 +266,7 @@ fn timeline_gaps_z_order_and_swatch_resolution() {
                     FillStyle::Solid(ColorRef::Swatch(swatch_id)),
                 )],
                 transform: Transform2D::IDENTITY,
+                is_drawing_object: false,
             })]),
             tween: None,
             label: None,
@@ -281,6 +287,7 @@ fn timeline_gaps_z_order_and_swatch_resolution() {
                     FillStyle::Solid(ColorRef::Literal(ColorRgba8::WHITE)),
                 )],
                 transform: Transform2D::IDENTITY,
+                is_drawing_object: false,
             })]),
             tween: None,
             label: None,
@@ -347,6 +354,7 @@ fn classic_tween_scene_evaluation_with_easing() {
                     rotation: 0.0,
                     ..Transform2D::IDENTITY
                 },
+                is_drawing_object: false,
             })]),
             tween: Some(TweenConfig {
                 extra_rotations: 1,
@@ -367,6 +375,7 @@ fn classic_tween_scene_evaluation_with_easing() {
                     rotation: PI,
                     ..Transform2D::IDENTITY
                 },
+                is_drawing_object: false,
             })]),
             tween: None,
             label: None,
@@ -409,6 +418,7 @@ fn symbol_playback_modes_nesting_and_diamond_reuse() {
                         x: f as f64 * 10.0,
                         ..Transform2D::IDENTITY
                     },
+                    is_drawing_object: false,
                 })]),
                 tween: None,
                 label: None,
@@ -718,6 +728,7 @@ fn onion_skin_ghosts_colors_and_falling_opacity() {
                         x: f as f64 * 5.0,
                         ..Transform2D::IDENTITY
                     },
+                    is_drawing_object: false,
                 })]),
                 tween: None,
                 label: None,

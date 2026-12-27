@@ -208,6 +208,7 @@ fn validate_catches_dangling_refs_and_non_finite_floats() {
                     x: f64::NAN,
                     ..Transform2D::IDENTITY
                 },
+                is_drawing_object: false,
             }),
             DisplayElement::SymbolInstance(SymbolInstance {
                 id: ElementId::new(),
@@ -428,5 +429,114 @@ fn mcp_stdio_end_to_end_session() {
             .unwrap()
             .starts_with("iVBORw0KGgo"),
         "expected PNG base64 header"
+    );
+}
+
+#[test]
+fn set_layer_state_toggles_guide_and_normal() {
+    let mut project = celari_model::Project::new_default();
+    let mut assets = celari_model::AssetStore::new();
+    let ops_to_guide: BatchRequest = serde_json::from_value(serde_json::json!({
+        "ops": [
+            { "op": "set_layer_state", "layer": "Layer 1", "kind": "guide", "opacity": 0.4 }
+        ]
+    }))
+    .unwrap();
+    apply_batch(&mut project, &mut assets, &ops_to_guide, false).unwrap();
+    assert_eq!(
+        project.scenes[0].timeline.layers[0].kind,
+        celari_model::timeline::LayerKind::Guide
+    );
+    assert!((project.scenes[0].timeline.layers[0].opacity - 0.4).abs() < 1e-5);
+
+    let ops_to_normal: BatchRequest = serde_json::from_value(serde_json::json!({
+        "ops": [
+            { "op": "set_layer_state", "layer": "Layer 1", "kind": "normal", "opacity": 1.0 }
+        ]
+    }))
+    .unwrap();
+    apply_batch(&mut project, &mut assets, &ops_to_normal, false).unwrap();
+    assert_eq!(
+        project.scenes[0].timeline.layers[0].kind,
+        celari_model::timeline::LayerKind::Normal
+    );
+    assert!((project.scenes[0].timeline.layers[0].opacity - 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn cli_supports_segment_colors_transparent_and_validates_swatch_refs() {
+    let mut project = celari_model::Project::new_default();
+    let mut assets = celari_model::AssetStore::new();
+
+    let batch: BatchRequest = serde_json::from_value(serde_json::json!({
+        "ops": [
+            { "op": "add_swatch", "name": "EdgeRed", "color": "#FF2200", "as": "$edge_red" },
+            { "op": "add_rect", "layer": "Layer 1", "frame": 0, "x": 10, "y": 10, "width": 100, "height": 80, "fill": "#EEEEEE", "stroke": { "color": "#000000", "width": 4 }, "as": "$box" },
+            { "op": "set_element_style", "layer": "Layer 1", "frame": 0, "element": "$box", "stroke": {
+                "color": "#111111",
+                "width": 5,
+                "segment_colors": {
+                    "0": "swatch:$edge_red",
+                    "1": "transparent",
+                    "2": "#00000000"
+                }
+            }}
+        ]
+    }))
+    .unwrap();
+    apply_batch(&mut project, &mut assets, &batch, false).unwrap();
+
+    let report = crate::inspect::validate_project(&project, &assets);
+    assert!(
+        report.valid,
+        "expected valid project, got errors: {:?}",
+        report.errors
+    );
+
+    let el = &project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0];
+    let celari_model::DisplayElement::VectorObject(g) = el else {
+        panic!("expected VectorObject");
+    };
+    let st = g.shapes[0].stroke.as_ref().unwrap();
+    assert_eq!(st.segment_colors.len(), 3);
+    assert_eq!(
+        st.color_for_segment(1),
+        celari_model::ColorRef::Literal(celari_model::ColorRgba8::TRANSPARENT)
+    );
+    assert_eq!(
+        st.color_for_segment(2),
+        celari_model::ColorRef::Literal(celari_model::ColorRgba8::TRANSPARENT)
+    );
+
+    // Inject a dangling swatch ref into segment_colors and verify validate catches it.
+    let mut bad_project = project.clone();
+    if let celari_model::DisplayElement::VectorObject(g) = &mut bad_project.scenes[0]
+        .timeline
+        .layers[0]
+        .keyframes
+        .get_mut(&0)
+        .unwrap()
+        .content
+        .as_vector_mut()
+        .unwrap()[0]
+    {
+        g.shapes[0].stroke.as_mut().unwrap().set_segment_color(
+            3,
+            celari_model::ColorRef::Swatch(celari_model::ColorSwatchId::new()),
+        );
+    }
+    let bad_report = crate::inspect::validate_project(&bad_project, &assets);
+    assert!(!bad_report.valid);
+    assert!(
+        bad_report
+            .errors
+            .iter()
+            .any(|i| i.path.contains("segment_colors[3]"))
     );
 }

@@ -1,5 +1,6 @@
 //! Visual design system for Celari: Grafito Suave (default dark) & Modo Claro Neutro.
 
+use crate::i18n::Language;
 use celari_model::ColorRgba8;
 use egui::epaint::{CornerRadius, Shadow};
 use egui::{Color32, Context, Stroke, Visuals};
@@ -21,9 +22,13 @@ impl ThemeMode {
     }
 
     pub fn label(self) -> &'static str {
+        self.label_for(Language::English)
+    }
+
+    pub fn label_for(self, lang: Language) -> &'static str {
         match self {
-            Self::GrafitoSuave => "Grafito Suave",
-            Self::ModoClaroNeutro => "Modo Claro Neutro",
+            Self::GrafitoSuave => lang.t("Soft Graphite", "Grafito Suave"),
+            Self::ModoClaroNeutro => lang.t("Neutral Light", "Modo Claro Neutro"),
         }
     }
 
@@ -260,4 +265,15 @@ pub fn color32_to_rgba8(c: Color32) -> ColorRgba8 {
 pub fn format_hex_rgb(c: Color32) -> String {
     let [r, g, b, _] = c.to_srgba_unmultiplied();
     format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// Formats a `ColorRgba8` concisely for UI pickers (`Transp.`, `#RRGGBBAA`, or `#RRGGBB`).
+pub fn format_hex_rgba_label(c: ColorRgba8) -> String {
+    if c.a == 0 {
+        "Transp.".to_string()
+    } else if c.a < 255 {
+        c.to_hex()
+    } else {
+        c.to_hex_rgb()
+    }
 }
