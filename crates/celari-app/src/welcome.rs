@@ -167,6 +167,7 @@ pub fn build_demo_project(lang: Language) -> Project {
         cap: StrokeCap::Round,
         join: StrokeJoin::Round,
         miter_limit: 4.0,
+        segment_colors: Default::default(),
     };
 
     // Layer 0: Background (sky gradient + floor band + ground line)

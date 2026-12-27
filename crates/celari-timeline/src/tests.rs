@@ -39,6 +39,7 @@ fn rect_shape(id: ElementId, fill: FillStyle) -> VectorShape {
             cap: StrokeCap::Round,
             join: StrokeJoin::Round,
             miter_limit: 4.0,
+            segment_colors: Default::default(),
         }),
         fill_rule: FillRule::NonZero,
     }

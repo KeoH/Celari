@@ -10,7 +10,7 @@ use celari_model::CommandHistory;
 use celari_model::elements::{DisplayElement, PathElement};
 use celari_model::eval_types::OnionSkinConfig;
 use celari_model::ids::{BitmapAssetId, SymbolId};
-use celari_model::project::Project;
+use celari_model::project::{ColorRef, ColorRgba8, Project};
 use celari_render::{CpuRenderer, GpuRenderer, StageRenderOptions, unpremultiply_rgba8};
 use celari_timeline::{evaluate_onion_skin, evaluate_scene};
 use egui::epaint::StrokeKind;
@@ -23,7 +23,7 @@ use crate::coords::StageViewportTransform;
 use crate::i18n::Language;
 use crate::shortcuts::ToolKind;
 use crate::theme::ThemeTokens;
-use crate::tools::{ToolController, flatten_bezpath_for_preview};
+use crate::tools::{SelectedSegmentRef, ToolController, flatten_bezpath_for_preview};
 
 /// Context-menu action triggered by right-clicking on the Stage canvas.
 #[derive(Debug, Clone)]
@@ -35,6 +35,15 @@ pub enum StageContextAction {
     DeleteSelection,
     FillSelectionWithCurrentColor,
     ClearSelectionFill,
+    StrokeSelectionWithCurrentColor,
+    ClearSelectionStroke,
+    SetSegmentStrokeColor {
+        target: SelectedSegmentRef,
+        color: ColorRef,
+    },
+    ResetSegmentStrokeColor {
+        target: SelectedSegmentRef,
+    },
     CloseSelectedPaths,
     BringToFront,
     BringForward,
@@ -82,6 +91,7 @@ pub struct StageViewport {
     pub clip_to_stage: bool,
     pub show_guides: bool,
     context_menu_world_pt: Point,
+    context_menu_segment: Option<SelectedSegmentRef>,
     backend: ViewportBackend,
 }
 
@@ -116,6 +126,7 @@ impl StageViewport {
                             f64::from(stage_width) * 0.5,
                             f64::from(stage_height) * 0.5,
                         ),
+                        context_menu_segment: None,
                         backend: ViewportBackend::Gpu {
                             renderer,
                             device: rs.device.clone(),
@@ -144,6 +155,7 @@ impl StageViewport {
                 f64::from(stage_width) * 0.5,
                 f64::from(stage_height) * 0.5,
             ),
+            context_menu_segment: None,
             backend: ViewportBackend::Cpu {
                 renderer: cpu,
                 tex_handle: None,
@@ -347,13 +359,27 @@ impl StageViewport {
                 } else {
                     let world_pt = self.coords.screen_to_stage(pos);
                     self.context_menu_world_pt = world_pt;
+                    self.context_menu_segment = tools.hit_test_edge_at(
+                        world_pt,
+                        tol,
+                        project,
+                        scene_idx,
+                        active_layer_idx,
+                        current_frame,
+                    );
                     if let Some(hit_id) =
                         tools.hit_test_at(world_pt, tol, project, scene_idx, active_layer_idx, current_frame)
                     {
                         if !tools.selected_ids.contains(&hit_id) {
                             tools.select_only(hit_id);
                         }
+                        if tools.active_tool == ToolKind::Subselection
+                            && self.context_menu_segment.is_some_and(|s| s.group_id == hit_id)
+                        {
+                            tools.selected_segment = self.context_menu_segment;
+                        }
                     } else {
+                        self.context_menu_segment = None;
                         tools.clear_selection();
                     }
                 }
@@ -362,6 +388,7 @@ impl StageViewport {
 
         // Context-aware right-click menu on the Stage canvas.
         let ctx_world_pt = self.context_menu_world_pt;
+        let ctx_segment = self.context_menu_segment.or(tools.selected_segment);
         if !suppress_context_menu {
         response.context_menu(|ui| {
             ui.set_min_width(210.0);
@@ -436,6 +463,68 @@ impl StageViewport {
                     if ui.button(lang.t("Remove fill", "Quitar relleno")).clicked() {
                         context_action = Some(StageContextAction::ClearSelectionFill);
                         ui.close();
+                    }
+                    if ui.button(lang.t("Apply current stroke color", "Aplicar color de trazo actual")).clicked() {
+                        context_action = Some(StageContextAction::StrokeSelectionWithCurrentColor);
+                        ui.close();
+                    }
+                    if ui.button(lang.t("Remove stroke", "Quitar trazo")).clicked() {
+                        context_action = Some(StageContextAction::ClearSelectionStroke);
+                        ui.close();
+                    }
+                    if let Some(seg_ref) = ctx_segment
+                        && tools.selected_ids.contains(&seg_ref.group_id)
+                    {
+                        let seg_is_overridden = active_els
+                            .and_then(|els| {
+                                els.iter().find_map(|e| match e {
+                                    DisplayElement::VectorObject(g) if g.id == seg_ref.group_id => {
+                                        g.shapes
+                                            .iter()
+                                            .find(|s| s.id == seg_ref.shape_id)
+                                            .and_then(|s| s.stroke.as_ref())
+                                            .map(|st| st.segment_colors.contains_key(&seg_ref.segment_index))
+                                    }
+                                    _ => None,
+                                })
+                            })
+                            .unwrap_or(false);
+                        let seg_num = seg_ref.segment_index + 1;
+                        ui.separator();
+                        let apply_lbl = match lang {
+                            Language::English => format!("Segment #{seg_num}: apply current stroke color"),
+                            Language::Spanish => format!("Segmento #{seg_num}: color de trazo actual"),
+                        };
+                        if ui.button(apply_lbl).clicked() {
+                            context_action = Some(StageContextAction::SetSegmentStrokeColor {
+                                target: seg_ref,
+                                color: tools.settings.stroke_color,
+                            });
+                            ui.close();
+                        }
+                        let transp_lbl = match lang {
+                            Language::English => format!("Segment #{seg_num}: make transparent"),
+                            Language::Spanish => format!("Segmento #{seg_num}: hacer transparente"),
+                        };
+                        if ui.button(transp_lbl).clicked() {
+                            context_action = Some(StageContextAction::SetSegmentStrokeColor {
+                                target: seg_ref,
+                                color: ColorRef::Literal(ColorRgba8::TRANSPARENT),
+                            });
+                            ui.close();
+                        }
+                        if seg_is_overridden {
+                            let reset_lbl = match lang {
+                                Language::English => format!("Segment #{seg_num}: reset to base color"),
+                                Language::Spanish => format!("Segmento #{seg_num}: restablecer al color base"),
+                            };
+                            if ui.button(reset_lbl).clicked() {
+                                context_action = Some(StageContextAction::ResetSegmentStrokeColor {
+                                    target: seg_ref,
+                                });
+                                ui.close();
+                            }
+                        }
                     }
                     if has_open_vector && ui.button(lang.t("Close shape", "Cerrar forma")).clicked() {
                         context_action = Some(StageContextAction::CloseSelectedPaths);
@@ -849,6 +938,45 @@ impl StageViewport {
             );
         }
 
+        // Dashed muted guide for transparent stroke segments while editing.
+        for tpath in &overlay.transparent_segment_paths {
+            let subpaths = flatten_bezpath_for_preview(tpath, 0.75 / self.coords.zoom.max(0.1));
+            for poly in subpaths {
+                let spts: Vec<Pos2> = poly
+                    .iter()
+                    .map(|&p| self.coords.stage_to_screen(p))
+                    .collect();
+                paint_dashed_polyline(
+                    painter,
+                    &spts,
+                    6.0,
+                    5.0,
+                    Stroke::new(1.5, tokens.text_muted),
+                );
+            }
+        }
+
+        // Crisp double highlight for the actively selected stroke segment.
+        if let Some(spath) = &overlay.selected_segment_path {
+            let subpaths = flatten_bezpath_for_preview(spath, 0.5 / self.coords.zoom.max(0.1));
+            for poly in subpaths {
+                if poly.len() >= 2 {
+                    let spts: Vec<Pos2> = poly
+                        .iter()
+                        .map(|&p| self.coords.stage_to_screen(p))
+                        .collect();
+                    let halo = Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        160,
+                    );
+                    painter.add(egui::Shape::line(spts.clone(), Stroke::new(6.0, halo)));
+                    painter.add(egui::Shape::line(spts, Stroke::new(2.0, Color32::WHITE)));
+                }
+            }
+        }
+
         // Hovered curve edge highlight for direct curve bending (A).
         if let Some(edge) = &overlay.hovered_edge {
             let p = self.coords.stage_to_screen(edge.point);
@@ -1109,6 +1237,43 @@ fn create_viewport_wgpu_texture(
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
+}
+
+/// Paints a dashed polyline in screen space (used for visualizing transparent stroke segments).
+fn paint_dashed_polyline(
+    painter: &egui::Painter,
+    pts: &[Pos2],
+    dash_len: f32,
+    gap_len: f32,
+    stroke: Stroke,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let period = (dash_len + gap_len).max(1.0);
+    let mut dist_accum = 0.0f32;
+    for w in pts.windows(2) {
+        let a = w[0];
+        let b = w[1];
+        let seg_vec = b - a;
+        let seg_len = seg_vec.length();
+        if seg_len <= 1e-4 {
+            continue;
+        }
+        let dir = seg_vec / seg_len;
+        let mut cursor = 0.0f32;
+        while cursor < seg_len {
+            let phase = (dist_accum + cursor) % period;
+            if phase < dash_len {
+                let end = (cursor + (dash_len - phase)).min(seg_len);
+                painter.line_segment([a + dir * cursor, a + dir * end], stroke);
+                cursor = end;
+            } else {
+                cursor = (cursor + (period - phase)).min(seg_len);
+            }
+        }
+        dist_accum += seg_len;
+    }
 }
 
 /// Paints a classic subtle checkerboard inside `stage_rect` to visualize transparent stage backgrounds.

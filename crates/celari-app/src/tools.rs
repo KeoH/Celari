@@ -82,6 +82,7 @@ impl ToolSettings {
             cap: self.stroke_cap,
             join: self.stroke_join,
             miter_limit: 4.0,
+            segment_colors: Default::default(),
         })
     }
 
@@ -105,6 +106,14 @@ pub struct SubselectionNodeRef {
     pub shape_id: ElementId,
     pub element_index: usize,
     pub kind: NodePointKind,
+}
+
+/// Identifies a single stroke segment inside a `VectorShape` (`kurbo::BezPath::segments()` index).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedSegmentRef {
+    pub group_id: ElementId,
+    pub shape_id: ElementId,
+    pub segment_index: usize,
 }
 
 /// Visual subselection node data projected in Stage coordinates.
@@ -162,6 +171,8 @@ pub struct ToolOverlayData {
     pub free_transform: Option<FreeTransformOverlay>,
     pub subselection_nodes: Vec<SubselectionNodeOverlay>,
     pub subselection_line_midpoints: Vec<Point>,
+    pub selected_segment_path: Option<BezPath>,
+    pub transparent_segment_paths: Vec<BezPath>,
     pub live_weld_snap: Option<Point>,
     pub live_polyline_points: Vec<Point>,
     pub live_polyline_close_snap: Option<Point>,
@@ -249,6 +260,7 @@ pub struct ToolController {
     pub active_tool: ToolKind,
     pub settings: ToolSettings,
     pub selected_ids: Vec<ElementId>,
+    pub selected_segment: Option<SelectedSegmentRef>,
     pub hovered_edge: Option<EdgeHit>,
     drag: Option<ActiveDrag>,
     active_polyline: Option<ActivePolyline>,
@@ -266,6 +278,7 @@ impl ToolController {
             active_tool: ToolKind::Selection,
             settings: ToolSettings::default(),
             selected_ids: Vec::new(),
+            selected_segment: None,
             hovered_edge: None,
             drag: None,
             active_polyline: None,
@@ -390,15 +403,20 @@ impl ToolController {
 
     pub fn clear_selection(&mut self) {
         self.selected_ids.clear();
+        self.selected_segment = None;
     }
 
     pub fn select_only(&mut self, id: ElementId) {
+        if self.selected_segment.is_some_and(|s| s.group_id != id) {
+            self.selected_segment = None;
+        }
         self.selected_ids.clear();
         self.selected_ids.push(id);
     }
 
     pub fn select_all(&mut self, project: &Project, scene_idx: usize, layer_idx: usize, frame: u32) {
         self.selected_ids.clear();
+        self.selected_segment = None;
         if let Some(elements) = active_elements(project, scene_idx, layer_idx, frame) {
             self.selected_ids.extend(elements.iter().map(|e| e.id()));
         }
@@ -418,6 +436,30 @@ impl ToolController {
         let groups = collect_groups(elements);
         let index = SpatialIndex::build(&groups);
         hit_test_any_element(elements, &index, project, world_pt, tolerance_world)
+    }
+
+    /// Hit-tests the nearest vector edge segment at `world_pt` within stroke-aware tolerance.
+    pub fn hit_test_edge_at(
+        &self,
+        world_pt: Point,
+        tolerance_world: f64,
+        project: &Project,
+        scene_idx: usize,
+        layer_idx: usize,
+        frame: u32,
+    ) -> Option<SelectedSegmentRef> {
+        let elements = active_elements(project, scene_idx, layer_idx, frame)?;
+        let groups = collect_groups(elements);
+        if groups.is_empty() {
+            return None;
+        }
+        let index = SpatialIndex::build(&groups);
+        let edge = nearest_edge_with_stroke_tolerance(&index, &groups, world_pt, tolerance_world)?;
+        Some(SelectedSegmentRef {
+            group_id: edge.group_id,
+            shape_id: edge.shape_id,
+            segment_index: edge.segment_index,
+        })
     }
 
     /// Cancels any active drag and restores temporary mutations on `project`.
@@ -597,6 +639,11 @@ impl ToolController {
                     let inv = group.transform.to_affine().inverse();
                     let inv_linear = linear_only(inv);
                     self.select_only(group.id);
+                    self.selected_segment = Some(SelectedSegmentRef {
+                        group_id: edge.group_id,
+                        shape_id: edge.shape_id,
+                        segment_index: edge.segment_index,
+                    });
                     self.drag = Some(ActiveDrag::BendCurve {
                         group_id: edge.group_id,
                         shape_id: edge.shape_id,
@@ -616,11 +663,16 @@ impl ToolController {
                     if shift {
                         if let Some(pos) = self.selected_ids.iter().position(|x| *x == id) {
                             self.selected_ids.remove(pos);
+                            if self.selected_segment.is_some_and(|s| s.group_id == id) {
+                                self.selected_segment = None;
+                            }
                         } else {
                             self.selected_ids.push(id);
+                            self.selected_segment = None;
                         }
                     } else {
                         self.select_only(id);
+                        self.selected_segment = None;
                     }
                 } else if !shift {
                     self.clear_selection();
@@ -1683,6 +1735,76 @@ impl ToolController {
             overlay.subselection_nodes = collect_subselection_nodes(elements, &self.selected_ids);
             overlay.subselection_line_midpoints =
                 collect_subselection_line_midpoints(elements, &self.selected_ids);
+        }
+
+        if let Some(seg_ref) = self.selected_segment
+            && self.selected_ids.contains(&seg_ref.group_id)
+            && let Some(group) = find_group(elements, seg_ref.group_id)
+            && let Some(shape) = group.shapes.iter().find(|s| s.id == seg_ref.shape_id)
+            && let Some(seg) = shape.path.to_kurbo().segments().nth(seg_ref.segment_index)
+        {
+            let mut seg_path = BezPath::new();
+            match seg {
+                kurbo::PathSeg::Line(l) => {
+                    seg_path.move_to(l.p0);
+                    seg_path.line_to(l.p1);
+                }
+                kurbo::PathSeg::Quad(q) => {
+                    seg_path.move_to(q.p0);
+                    seg_path.quad_to(q.p1, q.p2);
+                }
+                kurbo::PathSeg::Cubic(c) => {
+                    seg_path.move_to(c.p0);
+                    seg_path.curve_to(c.p1, c.p2, c.p3);
+                }
+            }
+            seg_path.apply_affine(group.transform.to_affine());
+            overlay.selected_segment_path = Some(seg_path);
+        }
+
+        if self.active_tool == ToolKind::Subselection || self.selected_segment.is_some() {
+            for el in elements {
+                let DisplayElement::VectorObject(group) = el else {
+                    continue;
+                };
+                if !self.selected_ids.contains(&group.id) {
+                    continue;
+                }
+                let affine = group.transform.to_affine();
+                for shape in &group.shapes {
+                    let Some(stroke) = &shape.stroke else {
+                        continue;
+                    };
+                    if stroke.segment_colors.is_empty() {
+                        continue;
+                    }
+                    let kurbo_path = shape.path.to_kurbo();
+                    for (idx, seg) in kurbo_path.segments().enumerate() {
+                        let resolved = stroke
+                            .color_for_segment(idx)
+                            .resolve(&project.library.swatches);
+                        if resolved.a == 0 {
+                            let mut seg_path = BezPath::new();
+                            match seg {
+                                kurbo::PathSeg::Line(l) => {
+                                    seg_path.move_to(l.p0);
+                                    seg_path.line_to(l.p1);
+                                }
+                                kurbo::PathSeg::Quad(q) => {
+                                    seg_path.move_to(q.p0);
+                                    seg_path.quad_to(q.p1, q.p2);
+                                }
+                                kurbo::PathSeg::Cubic(c) => {
+                                    seg_path.move_to(c.p0);
+                                    seg_path.curve_to(c.p1, c.p2, c.p3);
+                                }
+                            }
+                            seg_path.apply_affine(affine);
+                            overlay.transparent_segment_paths.push(seg_path);
+                        }
+                    }
+                }
+            }
         }
 
         if self.active_tool == ToolKind::FreeTransform

@@ -266,3 +266,14 @@ pub fn format_hex_rgb(c: Color32) -> String {
     let [r, g, b, _] = c.to_srgba_unmultiplied();
     format!("#{r:02X}{g:02X}{b:02X}")
 }
+
+/// Formats a `ColorRgba8` concisely for UI pickers (`Transp.`, `#RRGGBBAA`, or `#RRGGBB`).
+pub fn format_hex_rgba_label(c: ColorRgba8) -> String {
+    if c.a == 0 {
+        "Transp.".to_string()
+    } else if c.a < 255 {
+        c.to_hex()
+    } else {
+        c.to_hex_rgb()
+    }
+}

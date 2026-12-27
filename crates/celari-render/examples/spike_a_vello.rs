@@ -56,6 +56,7 @@ fn build_animated_bezier_scene(frame: usize) -> EvaluatedScene {
                 cap: StrokeCap::Round,
                 join: StrokeJoin::Round,
                 miter_limit: 4.0,
+                segment_colors: Default::default(),
             }),
             color_effect: ColorEffect::default(),
             blend_mode: BlendMode::Normal,

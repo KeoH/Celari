@@ -589,12 +589,18 @@ fn resolve_stroke(
     stroke: &StrokeStyle,
     swatches: &HashMap<ColorSwatchId, ColorSwatch>,
 ) -> ResolvedStroke {
+    let segment_colors = stroke
+        .segment_colors
+        .iter()
+        .map(|(&idx, &color_ref)| (idx, resolve_color_ref(color_ref, swatches)))
+        .collect();
     ResolvedStroke {
         color: resolve_color_ref(stroke.color, swatches),
         width: stroke.width,
         cap: stroke.cap,
         join: stroke.join,
         miter_limit: stroke.miter_limit,
+        segment_colors,
     }
 }
 

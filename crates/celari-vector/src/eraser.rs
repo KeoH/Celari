@@ -384,11 +384,15 @@ fn push_split_shapes(out: &mut Vec<VectorShape>, template: &VectorShape, pieces:
         } else {
             ElementId::new()
         };
+        let split_stroke = template.stroke.clone().map(|mut s| {
+            s.clear_all_segment_colors();
+            s
+        });
         out.push(VectorShape {
             id,
             path: SerializableBezPath::from(piece),
             fill: None,
-            stroke: template.stroke.clone(),
+            stroke: split_stroke,
             fill_rule: template.fill_rule,
         });
     }

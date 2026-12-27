@@ -1007,11 +1007,13 @@ impl CelariApp {
                         els.iter()
                             .filter(|e| self.tools.selected_ids.contains(&e.id()))
                             .filter_map(|e| match e {
-                                DisplayElement::VectorObject(g) => {
-                                    let s = g.shapes.first()?;
-                                    Some((g.id, s.id, s.stroke.clone()))
-                                }
+                                DisplayElement::VectorObject(g) => Some(g),
                                 _ => None,
+                            })
+                            .flat_map(|g| {
+                                g.shapes
+                                    .iter()
+                                    .map(move |s| (g.id, s.id, s.stroke.clone()))
                             })
                             .collect()
                     })
@@ -1026,6 +1028,145 @@ impl CelariApp {
                         sh_id,
                         next_fill.clone(),
                         cur_stroke,
+                    );
+                    let _ = self.history.execute(Box::new(cmd), &mut self.project);
+                }
+            }
+            StageContextAction::StrokeSelectionWithCurrentColor
+            | StageContextAction::ClearSelectionStroke => {
+                let apply_stroke =
+                    matches!(action, StageContextAction::StrokeSelectionWithCurrentColor);
+                let Some((sid, lid)) = self.active_scene_layer_ids() else {
+                    return;
+                };
+                let layer_idx = self.timeline_panel.active_layer_idx;
+                let targets: Vec<(
+                    celari_model::ElementId,
+                    celari_model::ElementId,
+                    Option<FillStyle>,
+                    Option<celari_model::StrokeStyle>,
+                )> = self
+                    .project
+                    .scenes
+                    .get(self.scene_idx)
+                    .and_then(|s| s.timeline.layers.get(layer_idx))
+                    .and_then(|l| l.keyframe_at(self.current_frame))
+                    .and_then(|(_, kf)| kf.content.as_vector())
+                    .map(|els| {
+                        els.iter()
+                            .filter(|e| self.tools.selected_ids.contains(&e.id()))
+                            .filter_map(|e| match e {
+                                DisplayElement::VectorObject(g) => Some(g),
+                                _ => None,
+                            })
+                            .flat_map(|g| {
+                                g.shapes
+                                    .iter()
+                                    .map(move |s| (g.id, s.id, s.fill.clone(), s.stroke.clone()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (gid, sh_id, cur_fill, cur_stroke) in targets {
+                    let next_stroke = if apply_stroke {
+                        let mut st = cur_stroke.unwrap_or_else(|| {
+                            self.tools.settings.build_stroke().unwrap_or_else(|| {
+                                celari_model::StrokeStyle::new(
+                                    self.tools.settings.stroke_color,
+                                    3.0,
+                                )
+                            })
+                        });
+                        st.color = self.tools.settings.stroke_color;
+                        Some(st)
+                    } else {
+                        None
+                    };
+                    let cmd = UpdateShapeStyleCommand::new(
+                        sid,
+                        lid,
+                        self.current_frame,
+                        gid,
+                        sh_id,
+                        cur_fill,
+                        next_stroke,
+                    );
+                    let _ = self.history.execute(Box::new(cmd), &mut self.project);
+                }
+            }
+            StageContextAction::SetSegmentStrokeColor { target, color } => {
+                let Some((sid, lid)) = self.active_scene_layer_ids() else {
+                    return;
+                };
+                let layer_idx = self.timeline_panel.active_layer_idx;
+                let found = self
+                    .project
+                    .scenes
+                    .get(self.scene_idx)
+                    .and_then(|s| s.timeline.layers.get(layer_idx))
+                    .and_then(|l| l.keyframe_at(self.current_frame))
+                    .and_then(|(_, kf)| kf.content.as_vector())
+                    .and_then(|els| {
+                        els.iter().find_map(|e| match e {
+                            DisplayElement::VectorObject(g) if g.id == target.group_id => g
+                                .shapes
+                                .iter()
+                                .find(|s| s.id == target.shape_id)
+                                .map(|s| (s.fill.clone(), s.stroke.clone())),
+                            _ => None,
+                        })
+                    });
+                if let Some((cur_fill, cur_stroke)) = found {
+                    let mut st = cur_stroke.unwrap_or_else(|| {
+                        self.tools.settings.build_stroke().unwrap_or_else(|| {
+                            celari_model::StrokeStyle::new(self.tools.settings.stroke_color, 3.0)
+                        })
+                    });
+                    st.set_segment_color(target.segment_index, color);
+                    let cmd = UpdateShapeStyleCommand::new(
+                        sid,
+                        lid,
+                        self.current_frame,
+                        target.group_id,
+                        target.shape_id,
+                        cur_fill,
+                        Some(st),
+                    );
+                    let _ = self.history.execute(Box::new(cmd), &mut self.project);
+                }
+            }
+            StageContextAction::ResetSegmentStrokeColor { target } => {
+                let Some((sid, lid)) = self.active_scene_layer_ids() else {
+                    return;
+                };
+                let layer_idx = self.timeline_panel.active_layer_idx;
+                let found = self
+                    .project
+                    .scenes
+                    .get(self.scene_idx)
+                    .and_then(|s| s.timeline.layers.get(layer_idx))
+                    .and_then(|l| l.keyframe_at(self.current_frame))
+                    .and_then(|(_, kf)| kf.content.as_vector())
+                    .and_then(|els| {
+                        els.iter().find_map(|e| match e {
+                            DisplayElement::VectorObject(g) if g.id == target.group_id => g
+                                .shapes
+                                .iter()
+                                .find(|s| s.id == target.shape_id)
+                                .map(|s| (s.fill.clone(), s.stroke.clone())),
+                            _ => None,
+                        })
+                    });
+                if let Some((cur_fill, Some(mut st))) = found {
+                    st.clear_segment_color(target.segment_index);
+                    let cmd = UpdateShapeStyleCommand::new(
+                        sid,
+                        lid,
+                        self.current_frame,
+                        target.group_id,
+                        target.shape_id,
+                        cur_fill,
+                        Some(st),
                     );
                     let _ = self.history.execute(Box::new(cmd), &mut self.project);
                 }

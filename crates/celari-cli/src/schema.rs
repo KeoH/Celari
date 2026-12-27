@@ -14,9 +14,9 @@ pub fn build_schema() -> Value {
             "frames": "0-indexed integer frames; keyframes cover [start_frame, start_frame + duration)",
             "aliases": "Any op that creates an entity accepts \"as\": \"$name\" and later ops can reference \"$name\" in place of a UUID",
             "by_name_resolution": "scene accepts 0-based index, UUID, $alias, or name; layer/symbol/swatch/asset accept UUID, $alias, or exact name",
-            "color_syntax": "Hex \"#RGB\", \"#RGBA\", \"#RRGGBB\", \"#RRGGBBAA\", or linked swatch \"swatch:<name|uuid|$alias>\" or \"$swatch_alias\"",
+            "color_syntax": "Hex \"#RGB\", \"#RGBA\", \"#RRGGBB\", \"#RRGGBBAA\", \"transparent\", or linked swatch \"swatch:<name|uuid|$alias>\" or \"$swatch_alias\"",
             "fill_syntax": "Either a color string (solid fill) or { \"type\": \"solid|linear_gradient|radial_gradient\", ... }",
-            "stroke_syntax": "{ \"color\": <color>, \"width\": <f64>, \"cap\"?: \"butt|round|square\", \"join\"?: \"miter|round|bevel\", \"miter_limit\"?: <f64> }",
+            "stroke_syntax": "{ \"color\": <color>, \"width\": <f64>, \"cap\"?: \"butt|round|square\", \"join\"?: \"miter|round|bevel\", \"miter_limit\"?: <f64>, \"segment_colors\"?: { \"<index>\": <color> } }",
             "transform_syntax": "{ \"x\"?, \"y\"?, \"pivot_x\"?, \"pivot_y\"?, \"scale_x\"?, \"scale_y\"?, \"skew_x\"?, \"skew_y\"?, \"rotation\"? (rad), \"rotation_deg\"? (deg) }"
         },
         "subcommands": [
