@@ -10,7 +10,6 @@ use std::sync::{Arc, mpsc};
 use celari_app::app::CelariApp;
 use celari_app::inspector::InspectorTab;
 use celari_app::shortcuts::ToolKind;
-use celari_app::theme::ThemeMode;
 use celari_model::elements::{
     DisplayElement, FillRule, FillStyle, SerializableBezPath, StrokeCap, StrokeJoin, StrokeStyle,
     SymbolKind, Transform2D, TweenConfig, VectorGroup, VectorShape,
@@ -44,7 +43,6 @@ fn main() {
 
     let shots: Vec<(&str, Box<dyn FnOnce(&mut CelariApp)>)> = vec![
         ("01-interfaz-general.png", Box::new(build_01_interfaz_general)),
-        ("02-modo-claro.png", Box::new(build_02_modo_claro)),
         ("03-modo-enfoque.png", Box::new(build_03_modo_enfoque)),
         (
             "04-dibujo-vectorial-curvas.png",
@@ -615,13 +613,6 @@ fn populate_showcase_scene(app: &mut CelariApp) -> (ElementId, ElementId) {
 
 fn build_01_interfaz_general(app: &mut CelariApp) {
     let (_hero_id, _arc_id) = populate_showcase_scene(app);
-    app.tools.active_tool = ToolKind::Selection;
-    app.tools.clear_selection();
-}
-
-fn build_02_modo_claro(app: &mut CelariApp) {
-    let (_hero_id, _arc_id) = populate_showcase_scene(app);
-    app.theme_mode = ThemeMode::ModoClaroNeutro;
     app.tools.active_tool = ToolKind::Selection;
     app.tools.clear_selection();
 }

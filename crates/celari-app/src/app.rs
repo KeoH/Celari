@@ -4521,23 +4521,6 @@ impl CelariApp {
                                     SettingsTab::General => {
                                         settings_heading(ui, tokens, lang.t("Appearance", "Apariencia"));
                                         ui.horizontal(|ui| {
-                                            ui.label(lang.t("Theme:", "Tema:"));
-                                            changed |= ui
-                                                .radio_value(
-                                                    &mut self.prefs.theme_mode,
-                                                    ThemeMode::GrafitoSuave,
-                                                    lang.t("Soft Graphite", "Grafito Suave"),
-                                                )
-                                                .changed();
-                                            changed |= ui
-                                                .radio_value(
-                                                    &mut self.prefs.theme_mode,
-                                                    ThemeMode::ModoClaroNeutro,
-                                                    lang.t("Neutral Light", "Modo Claro Neutro"),
-                                                )
-                                                .changed();
-                                        });
-                                        ui.horizontal(|ui| {
                                             ui.label(lang.t("Language:", "Idioma:"));
                                             for option in Language::ALL {
                                                 changed |= ui

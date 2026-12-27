@@ -68,11 +68,9 @@ fn theme_tokens_match_spec_and_toggle_cleanly() {
     assert!(dark_vis.dark_mode);
     assert_eq!(dark_vis.panel_fill, dark.bg_panel);
 
-    let light_mode = ThemeMode::GrafitoSuave.toggle();
-    assert_eq!(light_mode, ThemeMode::ModoClaroNeutro);
-    let light_vis = light_mode.tokens().to_visuals();
-    assert!(!light_vis.dark_mode);
-    assert_eq!(light_vis.panel_fill, Color32::from_rgb(0xF5, 0xF6, 0xF8));
+    let same_mode = ThemeMode::GrafitoSuave.toggle();
+    assert_eq!(same_mode, ThemeMode::GrafitoSuave);
+    assert!(same_mode.tokens().to_visuals().dark_mode);
 }
 
 #[test]
@@ -2231,7 +2229,7 @@ fn welcome_screen_renders_cleanly_in_egui_dark_and_light() {
     let mut populated = Project::new_default();
     populated.metadata.title = "Episode 01 — Opening Sequence".to_string();
 
-    for theme in [ThemeMode::GrafitoSuave, ThemeMode::ModoClaroNeutro] {
+    for theme in [ThemeMode::GrafitoSuave] {
         for is_populated in [false, true] {
             let mut app = CelariApp::new_headless_welcome();
             app.theme_mode = theme;
@@ -4832,7 +4830,6 @@ fn preferences_legacy_json_loads_with_defaults_and_full_roundtrip() {
     assert!(!loaded.inspector_sections.align_order);
 
     let mut modified = loaded.clone();
-    modified.theme_mode = ThemeMode::ModoClaroNeutro;
     modified.ui_scale = 1.15;
     modified.inspector_width = 320.0;
     modified.default_object_drawing = true;
@@ -4848,6 +4845,10 @@ fn preferences_legacy_json_loads_with_defaults_and_full_roundtrip() {
     let roundtrip = load_preferences_from(&path);
     assert_eq!(roundtrip, modified);
 
+    // Legacy light-mode preference falls back cleanly to dark mode.
+    std::fs::write(&path, r#"{"theme_mode":"ModoClaroNeutro"}"#).expect("write light prefs");
+    assert_eq!(load_preferences_from(&path).theme_mode, ThemeMode::GrafitoSuave);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4859,7 +4860,6 @@ fn preferences_persist_theme_ui_scale_and_drawing_defaults() {
     let mut app = CelariApp::new_headless();
     let mut prefs = AppPreferences::default();
     prefs.language = Language::Spanish;
-    prefs.theme_mode = ThemeMode::ModoClaroNeutro;
     prefs.ui_scale = 1.2;
     prefs.undo_limit = 75;
     prefs.default_object_drawing = true;
@@ -4874,7 +4874,7 @@ fn preferences_persist_theme_ui_scale_and_drawing_defaults() {
 
     app.apply_preferences(prefs.clone());
     assert_eq!(app.language, Language::Spanish);
-    assert_eq!(app.theme_mode, ThemeMode::ModoClaroNeutro);
+    assert_eq!(app.theme_mode, ThemeMode::GrafitoSuave);
     assert!((app.prefs.ui_scale - 1.2).abs() < 1e-6);
     assert_eq!(app.history.max_undo(), Some(75));
     assert!(app.tools.settings.object_drawing);
