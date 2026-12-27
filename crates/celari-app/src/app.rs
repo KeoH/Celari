@@ -657,6 +657,23 @@ impl CelariApp {
                         self.tools.cancel_polyline();
                     }
                 }
+                if self.tools.has_active_pen() && tool != ToolKind::Pen {
+                    if self.tools.active_pen_node_count() >= 2 {
+                        let _ = self.tools.finish_pen(
+                            false,
+                            &mut self.project,
+                            &mut self.history,
+                            self.scene_idx,
+                            self.timeline_panel.active_layer_idx,
+                            self.current_frame,
+                        );
+                    } else {
+                        self.tools.cancel_pen();
+                    }
+                }
+                if self.tools.has_active_poly_lasso() && tool != ToolKind::Lasso {
+                    self.tools.cancel_poly_lasso();
+                }
                 self.tools.active_tool = tool;
             }
             ShortcutAction::PlayPause => {
@@ -674,6 +691,32 @@ impl CelariApp {
                     } else {
                         self.tools.cancel_polyline();
                     }
+                    return;
+                }
+                if self.tools.has_active_pen() {
+                    if self.tools.active_pen_node_count() >= 2 {
+                        let _ = self.tools.finish_pen(
+                            false,
+                            &mut self.project,
+                            &mut self.history,
+                            self.scene_idx,
+                            self.timeline_panel.active_layer_idx,
+                            self.current_frame,
+                        );
+                        self.sync_recovery_snapshot();
+                    } else {
+                        self.tools.cancel_pen();
+                    }
+                    return;
+                }
+                if self.tools.has_active_poly_lasso() {
+                    self.tools.finish_poly_lasso(
+                        false,
+                        &self.project,
+                        self.scene_idx,
+                        self.timeline_panel.active_layer_idx,
+                        self.current_frame,
+                    );
                     return;
                 }
                 self.toggle_play();
@@ -1126,6 +1169,22 @@ impl CelariApp {
             ShortcutAction::DeleteSelection => {
                 if self.tools.has_active_polyline() {
                     self.tools.pop_polyline_vertex();
+                    return;
+                }
+                if self.tools.has_active_pen() {
+                    self.tools.pop_pen_node();
+                    return;
+                }
+                if self.tools.active_tool == ToolKind::Subselection
+                    && !self.tools.selected_nodes.is_empty()
+                {
+                    self.tools.delete_selected_nodes(
+                        &mut self.project,
+                        &mut self.history,
+                        self.scene_idx,
+                        self.timeline_panel.active_layer_idx,
+                        self.current_frame,
+                    );
                     return;
                 }
                 if let Some((sid, lid)) = self.active_scene_layer_ids() {
@@ -4013,28 +4072,33 @@ impl CelariApp {
                 egui::Frame::NONE
                     .fill(tokens.bg_panel)
                     .stroke(Stroke::new(1.0, tokens.divider_color()))
-                    .inner_margin(egui::Margin::symmetric(6, 8)),
+                    .inner_margin(egui::Margin::symmetric(6, 6)),
             )
             .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    for tool in ToolKind::SELECTION_GROUP {
-                        self.tool_icon_button(ui, tokens, tool);
-                        ui.add_space(4.0);
-                    }
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    for tool in ToolKind::CREATION_GROUP {
-                        self.tool_icon_button(ui, tokens, tool);
-                        ui.add_space(4.0);
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt("celari_left_toolbar_scroll")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            for tool in ToolKind::SELECTION_GROUP {
+                                self.tool_icon_button(ui, tokens, tool);
+                                ui.add_space(3.0);
+                            }
+                            ui.add_space(3.0);
+                            ui.separator();
+                            ui.add_space(3.0);
+                            for tool in ToolKind::CREATION_GROUP {
+                                self.tool_icon_button(ui, tokens, tool);
+                                ui.add_space(3.0);
+                            }
+                        });
+                    });
             });
     }
 
     fn tool_icon_button(&mut self, ui: &mut Ui, tokens: &ThemeTokens, tool: ToolKind) {
         let active = self.tools.active_tool == tool;
-        let size = vec2(36.0, 34.0);
+        let size = vec2(36.0, 29.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
 
         let bg = if active {

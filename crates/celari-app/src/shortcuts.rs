@@ -14,26 +14,37 @@ pub enum ToolKind {
     Selection,
     Subselection,
     FreeTransform,
+    Lasso,
+    Pen,
     Pencil,
     Brush,
     Line,
     Oval,
     Rectangle,
     PaintBucket,
+    InkBottle,
+    Eyedropper,
     Eraser,
 }
 
 impl ToolKind {
-    pub const SELECTION_GROUP: [Self; 3] =
-        [Self::Selection, Self::Subselection, Self::FreeTransform];
+    pub const SELECTION_GROUP: [Self; 4] = [
+        Self::Selection,
+        Self::Subselection,
+        Self::FreeTransform,
+        Self::Lasso,
+    ];
 
-    pub const CREATION_GROUP: [Self; 7] = [
+    pub const CREATION_GROUP: [Self; 10] = [
+        Self::Pen,
         Self::Pencil,
         Self::Brush,
         Self::Line,
         Self::Oval,
         Self::Rectangle,
         Self::PaintBucket,
+        Self::InkBottle,
+        Self::Eyedropper,
         Self::Eraser,
     ];
 
@@ -46,12 +57,16 @@ impl ToolKind {
             Self::Selection => lang.t("Selection", "Selección"),
             Self::Subselection => lang.t("Subselection", "Subselección"),
             Self::FreeTransform => lang.t("Free Transform", "Transformación Libre"),
+            Self::Lasso => lang.t("Lasso", "Lazo"),
+            Self::Pen => lang.t("Pen", "Pluma"),
             Self::Pencil => lang.t("Pencil", "Lápiz"),
             Self::Brush => lang.t("Brush", "Pincel"),
             Self::Line => lang.t("Line", "Línea"),
             Self::Oval => lang.t("Oval", "Óvalo"),
             Self::Rectangle => lang.t("Rectangle", "Rectángulo"),
             Self::PaintBucket => lang.t("Paint Bucket", "Bote de Pintura"),
+            Self::InkBottle => lang.t("Ink Bottle", "Bote de Tinta"),
+            Self::Eyedropper => lang.t("Eyedropper", "Cuentagotas"),
             Self::Eraser => lang.t("Eraser", "Borrador"),
         }
     }
@@ -61,12 +76,16 @@ impl ToolKind {
             Self::Selection => "V",
             Self::Subselection => "A",
             Self::FreeTransform => "Q",
+            Self::Lasso => "L",
+            Self::Pen => "P",
             Self::Pencil => "Y",
             Self::Brush => "B",
             Self::Line => "N",
             Self::Oval => "O",
             Self::Rectangle => "R",
             Self::PaintBucket => "K",
+            Self::InkBottle => "S",
+            Self::Eyedropper => "I",
             Self::Eraser => "E",
         }
     }
@@ -194,12 +213,16 @@ pub fn resolve_key_shortcut(
             Key::V => return Some(ShortcutAction::SelectTool(ToolKind::Selection)),
             Key::A => return Some(ShortcutAction::SelectTool(ToolKind::Subselection)),
             Key::Q => return Some(ShortcutAction::SelectTool(ToolKind::FreeTransform)),
+            Key::L => return Some(ShortcutAction::SelectTool(ToolKind::Lasso)),
+            Key::P => return Some(ShortcutAction::SelectTool(ToolKind::Pen)),
             Key::Y => return Some(ShortcutAction::SelectTool(ToolKind::Pencil)),
             Key::B => return Some(ShortcutAction::SelectTool(ToolKind::Brush)),
             Key::N => return Some(ShortcutAction::SelectTool(ToolKind::Line)),
             Key::O => return Some(ShortcutAction::SelectTool(ToolKind::Oval)),
             Key::R => return Some(ShortcutAction::SelectTool(ToolKind::Rectangle)),
             Key::K => return Some(ShortcutAction::SelectTool(ToolKind::PaintBucket)),
+            Key::S => return Some(ShortcutAction::SelectTool(ToolKind::InkBottle)),
+            Key::I => return Some(ShortcutAction::SelectTool(ToolKind::Eyedropper)),
             Key::E => return Some(ShortcutAction::SelectTool(ToolKind::Eraser)),
             // Audit C-03: Space is strictly reserved for Pan/Hand, NEVER Play/Pause.
             Key::Space => return None,

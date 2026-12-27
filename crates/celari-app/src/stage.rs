@@ -230,6 +230,7 @@ impl StageViewport {
             project.settings.height,
         );
         tools.viewport_zoom = self.coords.zoom;
+        tools.alt_held = ui.input(|i| i.modifiers.alt);
         tools.tablet.update_from_egui(ui.ctx());
 
         if !self.has_fitted_initially && rect.width() > 32.0 && rect.height() > 32.0 {
@@ -423,13 +424,33 @@ impl StageViewport {
                     tools.cancel_polyline();
                 }
             }
+            if tools.has_active_pen() {
+                if let Some(pos) = hovered_pos
+                    && rect.contains(pos)
+                {
+                    tools.update_pen_cursor(self.coords.screen_to_stage(pos), tol);
+                }
+                if !ui.ctx().egui_wants_keyboard_input()
+                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    tools.cancel_pen();
+                }
+            }
+            if tools.has_active_poly_lasso()
+                && !ui.ctx().egui_wants_keyboard_input()
+                && ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                tools.cancel_poly_lasso();
+            }
 
             let primary_pressed_on_stage =
                 response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
             if primary_pressed_on_stage
                 || (response.drag_started_by(egui::PointerButton::Primary)
                     && !tools.is_dragging()
-                    && !tools.has_active_polyline())
+                    && !tools.has_active_polyline()
+                    && !tools.has_active_pen()
+                    && !tools.has_active_poly_lasso())
             {
                 if let Some(pos) = response.interact_pointer_pos().or(hovered_pos)
                     && rect.contains(pos)
@@ -510,6 +531,26 @@ impl StageViewport {
                     } else {
                         tools.cancel_polyline();
                     }
+                } else if tools.has_active_pen() {
+                    suppress_context_menu = true;
+                    if tools.active_pen_node_count() >= 2 {
+                        match tools.finish_pen(
+                            false,
+                            project,
+                            history,
+                            scene_idx,
+                            active_layer_idx,
+                            current_frame,
+                        ) {
+                            Ok(changed) => modified |= changed,
+                            Err(err) => tracing::warn!("finish pen failed: {err}"),
+                        }
+                    } else {
+                        tools.cancel_pen();
+                    }
+                } else if tools.has_active_poly_lasso() {
+                    suppress_context_menu = true;
+                    tools.finish_poly_lasso(shift, project, scene_idx, active_layer_idx, current_frame);
                 } else {
                     let world_pt = self.coords.screen_to_stage(pos);
                     self.context_menu_world_pt = world_pt;
@@ -1397,10 +1438,53 @@ impl StageViewport {
                 painter.line_segment([ap, p], Stroke::new(1.0, tokens.text_secondary));
                 painter.circle_filled(p, 3.5, accent);
             } else {
-                let r = Rect::from_center_size(p, vec2(6.5, 6.5));
-                painter.rect_filled(r, CornerRadius::ZERO, Color32::WHITE);
-                painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.2, accent), StrokeKind::Outside);
+                let is_sel = overlay.selected_nodes.contains(&node.node_ref);
+                let r = Rect::from_center_size(p, vec2(if is_sel { 7.5 } else { 6.5 }, if is_sel { 7.5 } else { 6.5 }));
+                painter.rect_filled(r, CornerRadius::ZERO, if is_sel { accent } else { Color32::WHITE });
+                painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.2, if is_sel { Color32::WHITE } else { accent }), StrokeKind::Outside);
             }
+        }
+        // Live Pen nodes, handles, close ring, and +/- hover cue.
+        for &(anchor, h_in, h_out) in &overlay.live_pen_nodes {
+            let ap = self.coords.stage_to_screen(anchor);
+            if let Some(hi) = h_in {
+                let hip = self.coords.stage_to_screen(hi);
+                painter.line_segment([ap, hip], Stroke::new(1.0, tokens.text_secondary));
+                painter.circle_filled(hip, 3.2, accent);
+            }
+            if let Some(ho) = h_out {
+                let hop = self.coords.stage_to_screen(ho);
+                painter.line_segment([ap, hop], Stroke::new(1.0, tokens.text_secondary));
+                painter.circle_filled(hop, 3.2, accent);
+            }
+            let r = Rect::from_center_size(ap, vec2(6.0, 6.0));
+            painter.rect_filled(r, CornerRadius::ZERO, Color32::WHITE);
+            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.3, accent), StrokeKind::Outside);
+        }
+        if let Some(snap_pt) = overlay.live_pen_close_snap {
+            let sp = self.coords.stage_to_screen(snap_pt);
+            painter.circle_stroke(sp, 7.5, Stroke::new(1.8, tokens.onion_next));
+        }
+        if let Some((cue_pt, is_add)) = overlay.pen_hover_cue {
+            let cp = self.coords.stage_to_screen(cue_pt) + vec2(10.0, -10.0);
+            painter.circle_filled(cp, 6.5, tokens.bg_elevated);
+            painter.circle_stroke(cp, 6.5, Stroke::new(1.2, accent));
+            painter.text(
+                cp,
+                egui::Align2::CENTER_CENTER,
+                if is_add { "+" } else { "−" },
+                egui::FontId::monospace(11.0),
+                accent,
+            );
+        }
+        // Live Lasso loop preview.
+        if overlay.live_lasso_points.len() >= 2 {
+            let lpts: Vec<Pos2> = overlay
+                .live_lasso_points
+                .iter()
+                .map(|&p| self.coords.stage_to_screen(p))
+                .collect();
+            paint_dashed_polyline(painter, &lpts, 5.0, 4.0, Stroke::new(1.3, accent));
         }
         if let Some(snap_pt) = overlay.live_weld_snap {
             let sp = self.coords.stage_to_screen(snap_pt);

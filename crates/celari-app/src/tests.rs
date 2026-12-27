@@ -3938,3 +3938,207 @@ fn brush_paint_modes_inside_behind_selection_and_zoom_lock() {
     let h2 = element_world_bbox(zels.iter().find(|e| e.id() == z2_id).unwrap(), &app.project).height();
     assert!((h1 / h2 - 2.0).abs() < 0.25, "expected h1={h1} ~= 2*h2={h2}");
 }
+
+#[test]
+fn phase4_shortcuts_pen_lasso_eyedropper_and_ink_bottle() {
+    use crate::tools::LassoMode;
+
+    let none = Modifiers::NONE;
+    assert_eq!(
+        resolve_key_shortcut(Key::P, none, false),
+        Some(ShortcutAction::SelectTool(ToolKind::Pen))
+    );
+    assert_eq!(
+        resolve_key_shortcut(Key::L, none, false),
+        Some(ShortcutAction::SelectTool(ToolKind::Lasso))
+    );
+    assert_eq!(
+        resolve_key_shortcut(Key::I, none, false),
+        Some(ShortcutAction::SelectTool(ToolKind::Eyedropper))
+    );
+    assert_eq!(
+        resolve_key_shortcut(Key::S, none, false),
+        Some(ShortcutAction::SelectTool(ToolKind::InkBottle))
+    );
+    // Ctrl+S MUST remain SaveProject!
+    assert_eq!(
+        resolve_key_shortcut(Key::S, Modifiers::CTRL, false),
+        Some(ShortcutAction::SaveProject)
+    );
+
+    let mut app = CelariApp::new_headless();
+    // 1. Pen draws a closed curved triangle with Bezier handles.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Pen));
+    app.tools.settings.fill_color = ColorRef::Literal(ColorRgba8::new(0x11, 0x88, 0xCC, 255));
+    app.tools.settings.stroke_color = ColorRef::Literal(ColorRgba8::new(0x22, 0x22, 0x22, 255));
+    app.tools.settings.stroke_width = 5.0;
+
+    for (x, y, dx, dy, t) in [
+        (100.0, 100.0, 20.0, -25.0, 0.0),
+        (240.0, 100.0, 20.0, 25.0, 0.2),
+        (170.0, 230.0, -20.0, 0.0, 0.4),
+    ] {
+        app.tools.on_pointer_down(
+            Point::new(x, y),
+            false,
+            8.0,
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            t,
+        );
+        app.tools
+            .on_pointer_drag(Point::new(x + dx, y + dy), false, &mut app.project, 0, 0, 0, t + 0.05);
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap();
+    }
+    // Click near start node to close.
+    assert!(app.tools.on_pointer_down(
+        Point::new(102.0, 101.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.6,
+    ));
+    let pen_id = app.tools.selected_ids[0];
+    assert_eq!(app.tools.active_pen_node_count(), 0);
+
+    // 2. Eyedropper samples the pen shape's fill and stroke width.
+    app.tools.settings.fill_color = ColorRef::Literal(ColorRgba8::new(0xFF, 0x00, 0x00, 255));
+    app.tools.settings.stroke_width = 1.0;
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Eyedropper));
+    app.tools.on_pointer_down(
+        Point::new(170.0, 140.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.8,
+    );
+    assert_eq!(
+        app.tools.settings.fill_color,
+        ColorRef::Literal(ColorRgba8::new(0x11, 0x88, 0xCC, 255))
+    );
+    assert!((app.tools.settings.stroke_width - 5.0).abs() < 1e-6);
+
+    // 3. Ink Bottle updates stroke color/width without altering fill.
+    let new_stroke = ColorRef::Literal(ColorRgba8::new(0xEE, 0x55, 0x22, 255));
+    app.tools.settings.stroke_color = new_stroke;
+    app.tools.settings.stroke_width = 9.0;
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::InkBottle));
+    assert!(app.tools.on_pointer_down(
+        Point::new(170.0, 140.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.9,
+    ));
+    let DisplayElement::VectorObject(g) = &app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+    else {
+        panic!("expected VectorObject");
+    };
+    assert_eq!(g.shapes[0].stroke.as_ref().unwrap().color, new_stroke);
+    assert!((g.shapes[0].stroke.as_ref().unwrap().width - 9.0).abs() < 1e-6);
+    assert!(g.shapes[0].fill.is_some());
+
+    // 4. Lasso selects the shape inside its freehand loop.
+    app.tools.clear_selection();
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Lasso));
+    app.tools.settings.lasso_mode = LassoMode::Freehand;
+    app.tools.on_pointer_down(
+        Point::new(50.0, 50.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        1.0,
+    );
+    for (x, y) in [(320.0, 50.0), (320.0, 300.0), (50.0, 300.0)] {
+        app.tools
+            .on_pointer_drag(Point::new(x, y), false, &mut app.project, 0, 0, 0, 1.05);
+    }
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    assert_eq!(app.tools.selected_ids, vec![pen_id]);
+}
+
+#[test]
+fn subselection_multi_node_marquee_and_delete_nodes() {
+    let mut app = CelariApp::new_headless();
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(220.0, 220.0), false, &mut app.project, 0, 0, 0, 0.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+
+    // Subselection node marquee captures only top edge anchors (2 nodes).
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Subselection));
+    app.tools.on_pointer_down(
+        Point::new(80.0, 80.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.2,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(240.0, 130.0), false, &mut app.project, 0, 0, 0, 0.3);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    assert_eq!(app.tools.selected_nodes.len(), 2);
+
+    // Deleting 1 selected node turns the 4-corner rect into a triangle.
+    app.tools.selected_nodes.truncate(1);
+    app.handle_shortcut(ShortcutAction::DeleteSelection);
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    let DisplayElement::VectorObject(g) = &els[0] else {
+        panic!("expected VectorObject");
+    };
+    assert_eq!(g.shapes[0].path.to_kurbo().segments().count(), 3);
+}

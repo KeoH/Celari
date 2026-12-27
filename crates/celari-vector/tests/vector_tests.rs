@@ -1254,3 +1254,66 @@ fn brush_calligraphic_square_stabilizer_and_clean_self_intersections() {
     assert_all_finite(&clean);
     assert!(!clean.elements().is_empty());
 }
+
+#[test]
+fn node_edit_insert_delete_convert_and_handle_symmetry() {
+    use celari_vector::{
+        NodeCornerMode, convert_anchor_mode, delete_anchor_nodes, insert_node_at_segment,
+        move_handle_with_symmetry,
+    };
+    use kurbo::ParamCurve;
+
+    // 1. De Casteljau subdivision preserves curve geometry identically.
+    let ser = SerializableBezPath::new(vec![
+        PathElement::MoveTo([0.0, 0.0]),
+        PathElement::CurveTo([30.0, -80.0], [90.0, 80.0], [120.0, 0.0]),
+    ]);
+    let orig_seg = ser.to_kurbo().segments().next().unwrap();
+    let split = insert_node_at_segment(&ser, 0, 0.35).expect("split cubic");
+    assert_eq!(split.to_kurbo().segments().count(), 2);
+    let p_mid = orig_seg.eval(0.35);
+    let first_end = split.to_kurbo().segments().next().unwrap().end();
+    assert!(p_mid.distance(first_end) < 1e-6);
+
+    // 2. Delete anchor from a closed 4-corner rect -> triangle (3 segments).
+    let rect_ser = SerializableBezPath::from(&rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap());
+    let tri = delete_anchor_nodes(&rect_ser, &[2]).expect("rect minus corner");
+    assert!(matches!(tri.elements.last(), Some(PathElement::ClosePath)));
+    assert_eq!(tri.to_kurbo().segments().count(), 3);
+
+    // 3. Convert corner anchor to Smooth & back to Corner.
+    let smooth = convert_anchor_mode(&tri, 1, NodeCornerMode::Smooth).expect("smooth");
+    assert!(
+        smooth
+            .elements
+            .iter()
+            .any(|el| matches!(el, PathElement::CurveTo(..)))
+    );
+    let back_corner = convert_anchor_mode(&smooth, 1, NodeCornerMode::Corner).expect("corner");
+    assert!(
+        back_corner
+            .elements
+            .iter()
+            .all(|el| !matches!(el, PathElement::CurveTo(..)))
+    );
+
+    // 4. Symmetric handle drag mirrors opposite handle when break_tangent=false, leaves it alone when true.
+    let wave = SerializableBezPath::new(vec![
+        PathElement::MoveTo([0.0, 0.0]),
+        PathElement::CurveTo([30.0, 0.0], [70.0, 0.0], [100.0, 0.0]),
+        PathElement::CurveTo([130.0, 0.0], [170.0, 0.0], [200.0, 0.0]),
+    ]);
+    let coupled = move_handle_with_symmetry(&wave, 2, true, Point::new(130.0, 30.0), false)
+        .expect("coupled handle drag");
+    let PathElement::CurveTo(_, c2_coupled, _) = coupled.elements[1] else {
+        panic!("expected CurveTo");
+    };
+    assert!(c2_coupled[1] < -10.0, "opposite handle should tilt down: {c2_coupled:?}");
+
+    let broken = move_handle_with_symmetry(&wave, 2, true, Point::new(130.0, 30.0), true)
+        .expect("broken handle drag");
+    let PathElement::CurveTo(_, c2_broken, _) = broken.elements[1] else {
+        panic!("expected CurveTo");
+    };
+    assert!(c2_broken[1].abs() < 1e-6, "broken tangent must not move opposite handle: {c2_broken:?}");
+}

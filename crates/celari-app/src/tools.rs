@@ -10,11 +10,12 @@ use celari_model::{
 };
 use celari_vector::{
     BooleanOp, BrushConfig, BrushSample, BrushStabilizer, BrushTipShape, CurveDragOptions,
-    EdgeHit, EndpointEnd, EraserMode, EraserStroke, GapCloseSize, MarqueeMode, PaintBucketAction,
-    SpatialIndex, StabilizerConfig, StrokeStabilizer, boolean_op, can_close_open_subpath,
-    close_open_path_welding_ends, deform_path_segment, ellipse_in_rect,
-    erase_stroke_from_groups_with_selection, expand_brush_stroke, expand_brush_stroke_clean,
-    line_path, open_subpath_endpoints, rect_path, resolve_paint_bucket,
+    EdgeHit, EndpointEnd, EraserMode, EraserStroke, GapCloseSize, MarqueeMode, NodeCornerMode,
+    PaintBucketAction, SpatialIndex, StabilizerConfig, StrokeStabilizer, boolean_op,
+    can_close_open_subpath, close_open_path_welding_ends, convert_anchor_mode, deform_path_segment,
+    delete_anchor_nodes, ellipse_in_rect, erase_stroke_from_groups_with_selection,
+    expand_brush_stroke, expand_brush_stroke_clean, insert_node_at_segment, line_path,
+    move_handle_with_symmetry, open_subpath_endpoints, rect_path, resolve_paint_bucket,
     transform_serializable_path, weld_open_paths,
 };
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape, Vec2};
@@ -32,6 +33,14 @@ pub enum BrushPaintMode {
     Fills,
     Selection,
     Inside,
+}
+
+/// Selection mode for the `Lasso` tool (`L`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LassoMode {
+    #[default]
+    Freehand,
+    Polygon,
 }
 
 /// Drawing mode for the `Line` tool (`N`).
@@ -53,6 +62,8 @@ pub struct ToolSettings {
     pub stroke_cap: StrokeCap,
     pub stroke_join: StrokeJoin,
     pub line_mode: LineMode,
+    pub lasso_mode: LassoMode,
+    pub eyedropper_auto_switch_bucket: bool,
     pub pencil_config: StabilizerConfig,
     pub brush_config: BrushConfig,
     pub brush_paint_mode: BrushPaintMode,
@@ -76,6 +87,8 @@ impl Default for ToolSettings {
             stroke_cap: StrokeCap::Round,
             stroke_join: StrokeJoin::Round,
             line_mode: LineMode::Single,
+            lasso_mode: LassoMode::Freehand,
+            eyedropper_auto_switch_bucket: false,
             pencil_config: StabilizerConfig::default(),
             brush_config: BrushConfig::default(),
             brush_paint_mode: BrushPaintMode::Normal,
@@ -191,12 +204,17 @@ pub struct ToolOverlayData {
     pub selection_bounds: Vec<Rect>,
     pub free_transform: Option<FreeTransformOverlay>,
     pub subselection_nodes: Vec<SubselectionNodeOverlay>,
+    pub selected_nodes: Vec<SubselectionNodeRef>,
     pub subselection_line_midpoints: Vec<Point>,
     pub selected_segment_path: Option<BezPath>,
     pub transparent_segment_paths: Vec<BezPath>,
     pub live_weld_snap: Option<Point>,
     pub live_polyline_points: Vec<Point>,
     pub live_polyline_close_snap: Option<Point>,
+    pub live_lasso_points: Vec<Point>,
+    pub live_pen_nodes: Vec<(Point, Option<Point>, Option<Point>)>,
+    pub live_pen_close_snap: Option<Point>,
+    pub pen_hover_cue: Option<(Point, bool)>,
 }
 
 #[derive(Debug, Clone)]
@@ -230,6 +248,17 @@ enum ActiveDrag {
     Marquee {
         start_world: Point,
         current_world: Point,
+    },
+    NodeMarquee {
+        start_world: Point,
+        current_world: Point,
+    },
+    Lasso {
+        points: Vec<Point>,
+    },
+    PenHandle {
+        node_idx: usize,
+        anchor: Point,
     },
     SubselectNode {
         target: SubselectionNodeRef,
@@ -281,6 +310,20 @@ struct ActivePolyline {
     last_click_pos: Point,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PenNode {
+    anchor: Point,
+    handle_in: Option<Point>,
+    handle_out: Option<Point>,
+}
+
+#[derive(Debug, Clone)]
+struct ActivePenPath {
+    nodes: Vec<PenNode>,
+    cursor_world: Point,
+    snap_to_close: bool,
+}
+
 /// Stateful controller managing active tool, selection, hover hit-testing, and drag gestures.
 #[derive(Debug)]
 pub struct ToolController {
@@ -289,13 +332,20 @@ pub struct ToolController {
     pub snap: SnapSettings,
     pub tablet: TabletInputState,
     pub viewport_zoom: f64,
+    pub alt_held: bool,
     pub selected_ids: Vec<ElementId>,
+    pub selected_nodes: Vec<SubselectionNodeRef>,
     pub selected_segment: Option<SelectedSegmentRef>,
     pub hovered_edge: Option<EdgeHit>,
     pub hovered_vertex: Option<Point>,
+    pub pen_hover_cue: Option<(Point, bool)>,
     pub live_smart_guides: Vec<SmartGuideLine>,
     drag: Option<ActiveDrag>,
     active_polyline: Option<ActivePolyline>,
+    active_pen: Option<ActivePenPath>,
+    active_poly_lasso: Option<Vec<Point>>,
+    last_node_click: Option<(f64, SubselectionNodeRef)>,
+    last_poly_lasso_click: Option<(f64, Point)>,
 }
 
 impl Default for ToolController {
@@ -312,14 +362,250 @@ impl ToolController {
             snap: SnapSettings::default(),
             tablet: TabletInputState::new(),
             viewport_zoom: 1.0,
+            alt_held: false,
             selected_ids: Vec::new(),
+            selected_nodes: Vec::new(),
             selected_segment: None,
             hovered_edge: None,
             hovered_vertex: None,
+            pen_hover_cue: None,
             live_smart_guides: Vec::new(),
             drag: None,
             active_polyline: None,
+            active_pen: None,
+            active_poly_lasso: None,
+            last_node_click: None,
+            last_poly_lasso_click: None,
         }
+    }
+
+    pub fn has_active_pen(&self) -> bool {
+        self.active_pen.is_some()
+    }
+
+    pub fn active_pen_node_count(&self) -> usize {
+        self.active_pen.as_ref().map_or(0, |p| p.nodes.len())
+    }
+
+    pub fn cancel_pen(&mut self) {
+        self.active_pen = None;
+    }
+
+    pub fn pop_pen_node(&mut self) -> bool {
+        if let Some(ref mut pen) = self.active_pen {
+            pen.nodes.pop();
+            if pen.nodes.is_empty() {
+                self.active_pen = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn update_pen_cursor(&mut self, world_pt: Point, tolerance_world: f64) {
+        if let Some(ref mut pen) = self.active_pen {
+            if pen.nodes.len() >= 2
+                && world_pt.distance(pen.nodes[0].anchor) <= tolerance_world * 1.6
+            {
+                pen.cursor_world = pen.nodes[0].anchor;
+                pen.snap_to_close = true;
+            } else {
+                pen.cursor_world = world_pt;
+                pen.snap_to_close = false;
+            }
+        }
+    }
+
+    pub fn finish_pen(
+        &mut self,
+        close: bool,
+        project: &mut Project,
+        history: &mut CommandHistory,
+        scene_idx: usize,
+        layer_idx: usize,
+        frame: u32,
+    ) -> Result<bool, String> {
+        let Some(pen) = self.active_pen.take() else {
+            return Ok(false);
+        };
+        if pen.nodes.len() < 2 {
+            return Ok(false);
+        }
+        let Some((scene_id, layer_id, locked)) = layer_ids(project, scene_idx, layer_idx) else {
+            return Ok(false);
+        };
+        if locked {
+            return Ok(false);
+        }
+        let closed = close && pen.nodes.len() >= 2;
+        let path = build_pen_bezpath(&pen.nodes, closed);
+        let stroke = self
+            .settings
+            .build_stroke()
+            .unwrap_or_else(|| StrokeStyle::new(self.settings.stroke_color, 3.0));
+        let fill = if closed {
+            self.settings.build_fill()
+        } else {
+            None
+        };
+        let shape = VectorShape {
+            id: ElementId::new(),
+            path: SerializableBezPath::from(&path),
+            fill,
+            stroke: Some(stroke),
+            fill_rule: FillRule::NonZero,
+        };
+        let group = VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![shape],
+            transform: Transform2D::IDENTITY,
+        };
+        let group_id = group.id;
+        let cmd = AddElementCommand::new(
+            scene_id,
+            layer_id,
+            frame,
+            DisplayElement::VectorObject(group),
+        );
+        history
+            .execute(Box::new(cmd), project)
+            .map_err(|e| e.to_string())?;
+        self.select_only(group_id);
+        Ok(true)
+    }
+
+    pub fn has_active_poly_lasso(&self) -> bool {
+        self.active_poly_lasso.is_some()
+    }
+
+    pub fn cancel_poly_lasso(&mut self) {
+        self.active_poly_lasso = None;
+        self.last_poly_lasso_click = None;
+    }
+
+    pub fn finish_poly_lasso(
+        &mut self,
+        shift: bool,
+        project: &Project,
+        scene_idx: usize,
+        layer_idx: usize,
+        frame: u32,
+    ) {
+        let Some(pts) = self.active_poly_lasso.take() else {
+            return;
+        };
+        self.last_poly_lasso_click = None;
+        if pts.len() >= 3 {
+            select_elements_in_lasso(&mut self.selected_ids, &pts, shift, project, scene_idx, layer_idx, frame);
+        }
+    }
+
+    /// Deletes all currently selected anchor nodes in `Subselection (A)` as a single undo step.
+    pub fn delete_selected_nodes(
+        &mut self,
+        project: &mut Project,
+        history: &mut CommandHistory,
+        scene_idx: usize,
+        layer_idx: usize,
+        frame: u32,
+    ) -> bool {
+        if self.selected_nodes.is_empty() {
+            return false;
+        }
+        let Some((scene_id, layer_id, locked)) = layer_ids(project, scene_idx, layer_idx) else {
+            return false;
+        };
+        if locked {
+            return false;
+        }
+        let Some(mut updated) =
+            active_elements(project, scene_idx, layer_idx, frame).map(|els| els.to_vec())
+        else {
+            return false;
+        };
+
+        let mut changed = false;
+        for el in &mut updated {
+            let DisplayElement::VectorObject(g) = el else {
+                continue;
+            };
+            let mut next_shapes = Vec::with_capacity(g.shapes.len());
+            for mut s in g.shapes.drain(..) {
+                let indices: Vec<usize> = self
+                    .selected_nodes
+                    .iter()
+                    .filter(|n| {
+                        n.group_id == g.id
+                            && n.shape_id == s.id
+                            && n.kind == NodePointKind::Anchor
+                    })
+                    .map(|n| n.element_index)
+                    .collect();
+                if indices.is_empty() {
+                    next_shapes.push(s);
+                } else {
+                    changed = true;
+                    if let Some(new_path) = delete_anchor_nodes(&s.path, &indices) {
+                        s.path = new_path;
+                        next_shapes.push(s);
+                    }
+                }
+            }
+            g.shapes = next_shapes;
+        }
+        updated.retain(|el| !matches!(el, DisplayElement::VectorObject(g) if g.shapes.is_empty()));
+
+        if !changed {
+            return false;
+        }
+        self.selected_nodes.clear();
+        let cmd = ReplaceKeyframeElementsCommand::new(scene_id, layer_id, frame, updated);
+        history.execute(Box::new(cmd), project).is_ok()
+    }
+
+    /// Converts all currently selected anchor nodes to `mode` (`Corner`/`Smooth`/`Symmetric`).
+    pub fn convert_selected_nodes(
+        &mut self,
+        mode: NodeCornerMode,
+        project: &mut Project,
+        history: &mut CommandHistory,
+        scene_idx: usize,
+        layer_idx: usize,
+        frame: u32,
+    ) -> bool {
+        if self.selected_nodes.is_empty() {
+            return false;
+        }
+        let Some((scene_id, layer_id, locked)) = layer_ids(project, scene_idx, layer_idx) else {
+            return false;
+        };
+        if locked {
+            return false;
+        }
+        let Some(mut updated) =
+            active_elements(project, scene_idx, layer_idx, frame).map(|els| els.to_vec())
+        else {
+            return false;
+        };
+        let mut changed = false;
+        for nr in &self.selected_nodes {
+            if nr.kind != NodePointKind::Anchor {
+                continue;
+            }
+            if let Some(shape) = find_shape_mut(&mut updated, nr.group_id, nr.shape_id)
+                && let Some(next_path) = convert_anchor_mode(&shape.path, nr.element_index, mode)
+                && next_path != shape.path
+            {
+                shape.path = next_path;
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        let cmd = ReplaceKeyframeElementsCommand::new(scene_id, layer_id, frame, updated);
+        history.execute(Box::new(cmd), project).is_ok()
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -440,6 +726,7 @@ impl ToolController {
 
     pub fn clear_selection(&mut self) {
         self.selected_ids.clear();
+        self.selected_nodes.clear();
         self.selected_segment = None;
     }
 
@@ -447,6 +734,7 @@ impl ToolController {
         if self.selected_segment.is_some_and(|s| s.group_id != id) {
             self.selected_segment = None;
         }
+        self.selected_nodes.retain(|n| n.group_id == id);
         self.selected_ids.clear();
         self.selected_ids.push(id);
     }
@@ -531,12 +819,39 @@ impl ToolController {
             self.update_polyline_cursor(world_pt, false, tolerance_world);
             return;
         }
+        if self.active_pen.is_some() {
+            self.update_pen_cursor(world_pt, tolerance_world);
+            self.pen_hover_cue = None;
+            return;
+        }
         self.hovered_edge = None;
         self.hovered_vertex = None;
+        self.pen_hover_cue = None;
 
         let Some(elements) = active_elements(project, scene_idx, layer_idx, frame) else {
             return;
         };
+
+        if self.active_tool == ToolKind::Pen {
+            let nodes = collect_subselection_nodes(elements, &[]);
+            if let Some(node) = nodes.iter().find(|n| {
+                n.node_ref.kind == NodePointKind::Anchor
+                    && n.world_pos.distance(world_pt) <= tolerance_world * 1.15
+            }) {
+                self.pen_hover_cue = Some((node.world_pos, false));
+                return;
+            }
+            let groups = collect_groups(elements);
+            if !groups.is_empty() {
+                let index = SpatialIndex::build(&groups);
+                if let Some(edge) =
+                    nearest_edge_with_stroke_tolerance(&index, &groups, world_pt, tolerance_world)
+                {
+                    self.pen_hover_cue = Some((edge.point, true));
+                }
+            }
+            return;
+        }
 
         if self.active_tool == ToolKind::Selection {
             // If cursor is on an already-selected element, prioritize moving over bending.
@@ -798,6 +1113,54 @@ impl ToolController {
                     && let Some(group) = find_group(&elements, node.node_ref.group_id)
                     && let Some(shape) = group.shapes.iter().find(|s| s.id == node.node_ref.shape_id)
                 {
+                    if node.node_ref.kind == NodePointKind::Anchor {
+                        // Double-click toggles Corner <-> Smooth.
+                        if let Some((prev_t, prev_ref)) = self.last_node_click
+                            && (now_secs - prev_t) <= 0.35
+                            && prev_ref == node.node_ref
+                        {
+                            self.last_node_click = None;
+                            let has_handles = shape
+                                .path
+                                .elements
+                                .get(node.node_ref.element_index)
+                                .is_some_and(|el| {
+                                    matches!(el, PathElement::CurveTo(..) | PathElement::QuadTo(..))
+                                });
+                            let mode = if has_handles {
+                                NodeCornerMode::Corner
+                            } else {
+                                NodeCornerMode::Smooth
+                            };
+                            let mut updated = elements;
+                            if let Some(sh) =
+                                find_shape_mut(&mut updated, node.node_ref.group_id, node.node_ref.shape_id)
+                                && let Some(next_path) =
+                                    convert_anchor_mode(&sh.path, node.node_ref.element_index, mode)
+                            {
+                                sh.path = next_path;
+                                let cmd = ReplaceKeyframeElementsCommand::new(
+                                    scene_id, layer_id, frame, updated,
+                                );
+                                return history.execute(Box::new(cmd), project).is_ok();
+                            }
+                            return false;
+                        }
+                        self.last_node_click = Some((now_secs, node.node_ref));
+                        if shift {
+                            if let Some(pos) =
+                                self.selected_nodes.iter().position(|n| *n == node.node_ref)
+                            {
+                                self.selected_nodes.remove(pos);
+                            } else {
+                                self.selected_nodes.push(node.node_ref);
+                            }
+                        } else if !self.selected_nodes.contains(&node.node_ref) {
+                            self.selected_nodes.clear();
+                            self.selected_nodes.push(node.node_ref);
+                        }
+                    }
+
                     let inv_affine = group.transform.to_affine().inverse();
                     let dragged_end = if node.node_ref.kind == NodePointKind::Anchor
                         && open_subpath_endpoints(&shape.path, Affine::IDENTITY).is_some()
@@ -876,9 +1239,224 @@ impl ToolController {
                         self.select_only(id);
                         self.selected_segment = None;
                     }
-                } else if !shift {
-                    self.clear_selection();
+                } else {
+                    if !shift {
+                        self.clear_selection();
+                    }
+                    self.drag = Some(ActiveDrag::NodeMarquee {
+                        start_world: world_pt,
+                        current_world: world_pt,
+                    });
                 }
+            }
+            ToolKind::Lasso => {
+                match self.settings.lasso_mode {
+                    LassoMode::Freehand => {
+                        self.drag = Some(ActiveDrag::Lasso {
+                            points: vec![world_pt],
+                        });
+                    }
+                    LassoMode::Polygon => {
+                        if let Some(mut pts) = self.active_poly_lasso.take() {
+                            let is_close = pts.len() >= 3
+                                && world_pt.distance(pts[0]) <= tolerance_world * 1.6;
+                            let is_dbl = self.last_poly_lasso_click.is_some_and(|(t, p)| {
+                                (now_secs - t) <= 0.35 && world_pt.distance(p) <= tolerance_world * 1.5
+                            });
+                            if (is_close || is_dbl) && pts.len() >= 3 {
+                                self.active_poly_lasso = Some(pts);
+                                self.finish_poly_lasso(shift, project, scene_idx, layer_idx, frame);
+                                return false;
+                            }
+                            pts.push(world_pt);
+                            self.last_poly_lasso_click = Some((now_secs, world_pt));
+                            self.active_poly_lasso = Some(pts);
+                        } else {
+                            self.last_poly_lasso_click = Some((now_secs, world_pt));
+                            self.active_poly_lasso = Some(vec![world_pt]);
+                        }
+                    }
+                }
+            }
+            ToolKind::Pen => {
+                if let Some(mut pen) = self.active_pen.take() {
+                    if pen.nodes.len() >= 2
+                        && world_pt.distance(pen.nodes[0].anchor) <= tolerance_world * 1.6
+                    {
+                        self.active_pen = Some(pen);
+                        return self
+                            .finish_pen(true, project, history, scene_idx, layer_idx, frame)
+                            .unwrap_or(false);
+                    }
+                    let stage_size = (
+                        f64::from(project.settings.width),
+                        f64::from(project.settings.height),
+                    );
+                    let pt = if self.snap.any_snap_enabled() {
+                        snap_point(world_pt, &self.snap, stage_size, &[], tolerance_world).point
+                    } else {
+                        world_pt
+                    };
+                    let idx = pen.nodes.len();
+                    pen.nodes.push(PenNode {
+                        anchor: pt,
+                        handle_in: None,
+                        handle_out: None,
+                    });
+                    pen.cursor_world = pt;
+                    pen.snap_to_close = false;
+                    self.active_pen = Some(pen);
+                    self.drag = Some(ActiveDrag::PenHandle {
+                        node_idx: idx,
+                        anchor: pt,
+                    });
+                    return false;
+                }
+
+                // No active Pen path yet: click anchor to delete (-), click segment to insert (+), or start new path.
+                let elements = active_elements(project, scene_idx, layer_idx, frame)
+                    .unwrap_or(&[])
+                    .to_vec();
+                let nodes = collect_subselection_nodes(&elements, &[]);
+                if let Some(node) = nodes.iter().find(|n| {
+                    n.node_ref.kind == NodePointKind::Anchor
+                        && n.world_pos.distance(world_pt) <= tolerance_world * 1.15
+                }) {
+                    let mut updated = elements;
+                    if let Some(shape) =
+                        find_shape_mut(&mut updated, node.node_ref.group_id, node.node_ref.shape_id)
+                        && let Some(new_path) =
+                            delete_anchor_nodes(&shape.path, &[node.node_ref.element_index])
+                    {
+                        shape.path = new_path;
+                        let cmd = ReplaceKeyframeElementsCommand::new(
+                            scene_id, layer_id, frame, updated,
+                        );
+                        return history.execute(Box::new(cmd), project).is_ok();
+                    }
+                    return false;
+                }
+
+                let groups = collect_groups(&elements);
+                if !groups.is_empty() {
+                    let index = SpatialIndex::build(&groups);
+                    if let Some(edge) = nearest_edge_with_stroke_tolerance(
+                        &index,
+                        &groups,
+                        world_pt,
+                        tolerance_world,
+                    ) {
+                        let t_clamped = edge.t.clamp(0.05, 0.95);
+                        let mut updated = elements;
+                        if let Some(shape) =
+                            find_shape_mut(&mut updated, edge.group_id, edge.shape_id)
+                            && let Ok(new_path) =
+                                insert_node_at_segment(&shape.path, edge.segment_index, t_clamped)
+                        {
+                            shape.path = new_path;
+                            self.select_only(edge.group_id);
+                            let cmd = ReplaceKeyframeElementsCommand::new(
+                                scene_id, layer_id, frame, updated,
+                            );
+                            return history.execute(Box::new(cmd), project).is_ok();
+                        }
+                    }
+                }
+
+                let stage_size = (
+                    f64::from(project.settings.width),
+                    f64::from(project.settings.height),
+                );
+                let pt = if self.snap.any_snap_enabled() {
+                    snap_point(world_pt, &self.snap, stage_size, &[], tolerance_world).point
+                } else {
+                    world_pt
+                };
+                self.active_pen = Some(ActivePenPath {
+                    nodes: vec![PenNode {
+                        anchor: pt,
+                        handle_in: None,
+                        handle_out: None,
+                    }],
+                    cursor_world: pt,
+                    snap_to_close: false,
+                });
+                self.drag = Some(ActiveDrag::PenHandle {
+                    node_idx: 0,
+                    anchor: pt,
+                });
+            }
+            ToolKind::Eyedropper => {
+                let Some(elements) = active_elements(project, scene_idx, layer_idx, frame) else {
+                    return false;
+                };
+                let groups = collect_groups(elements);
+                if groups.is_empty() {
+                    return false;
+                }
+                let index = SpatialIndex::build(&groups);
+                if let Some(hit) = index.hit_test_point(world_pt, tolerance_world).first()
+                    && let Some(group) = groups.iter().find(|g| g.id == hit.group_id)
+                    && let Some(shape) = group.shapes.iter().find(|s| s.id == hit.shape_id)
+                {
+                    let mut sampled_fill = false;
+                    if let Some(FillStyle::Solid(c)) = shape.fill {
+                        self.settings.fill_color = c;
+                        self.settings.use_fill = true;
+                        sampled_fill = true;
+                    }
+                    if let Some(ref st) = shape.stroke {
+                        self.settings.stroke_color = st.color;
+                        self.settings.stroke_width = st.width;
+                        self.settings.stroke_cap = st.cap;
+                        self.settings.stroke_join = st.join;
+                        self.settings.use_stroke = true;
+                    }
+                    if sampled_fill && self.settings.eyedropper_auto_switch_bucket {
+                        self.active_tool = ToolKind::PaintBucket;
+                    }
+                }
+                return false;
+            }
+            ToolKind::InkBottle => {
+                let Some(elements) = active_elements(project, scene_idx, layer_idx, frame) else {
+                    return false;
+                };
+                let groups = collect_groups(elements);
+                if groups.is_empty() {
+                    return false;
+                }
+                let index = SpatialIndex::build(&groups);
+                if let Some(hit) = index.hit_test_point(world_pt, tolerance_world).first()
+                    && let Some(group) = groups.iter().find(|g| g.id == hit.group_id)
+                {
+                    let new_stroke = Some(self.settings.build_stroke().unwrap_or_else(|| {
+                        StrokeStyle::new(
+                            self.settings.stroke_color,
+                            self.settings.stroke_width.max(1.0),
+                        )
+                    }));
+                    let mut changed = false;
+                    for shape in &group.shapes {
+                        let cmd = UpdateShapeStyleCommand::new(
+                            scene_id,
+                            layer_id,
+                            frame,
+                            group.id,
+                            shape.id,
+                            shape.fill.clone(),
+                            new_stroke.clone(),
+                        );
+                        if history.execute(Box::new(cmd), project).is_ok() {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.select_only(group.id);
+                        return true;
+                    }
+                }
+                return false;
             }
             ToolKind::FreeTransform => {
                 let elements = active_elements(project, scene_idx, layer_idx, frame)
@@ -1246,8 +1824,27 @@ impl ToolController {
                     shape.path = SerializableBezPath::from(&deformed);
                 }
             }
-            ActiveDrag::Marquee { current_world, .. } => {
+            ActiveDrag::Marquee { current_world, .. }
+            | ActiveDrag::NodeMarquee { current_world, .. } => {
                 *current_world = world_pt;
+            }
+            ActiveDrag::Lasso { points } => {
+                if points.last().is_none_or(|p| p.distance(world_pt) >= 2.0) {
+                    points.push(world_pt);
+                }
+            }
+            ActiveDrag::PenHandle { node_idx, anchor } => {
+                if let Some(ref mut pen) = self.active_pen
+                    && let Some(node) = pen.nodes.get_mut(*node_idx)
+                {
+                    let v = world_pt - *anchor;
+                    if v.hypot() >= 2.0 {
+                        node.handle_out = Some(*anchor + v);
+                        if !self.alt_held {
+                            node.handle_in = Some(*anchor - v);
+                        }
+                    }
+                }
             }
             ActiveDrag::SubselectNode {
                 target,
@@ -1324,7 +1921,17 @@ impl ToolController {
                     let pt = [local_pt.x, local_pt.y];
                     match target.kind {
                         NodePointKind::Control1 => {
-                            if let Some(path_el) = shape.path.elements.get_mut(target.element_index)
+                            let orig_ser = SerializableBezPath::new(initial_elements.clone());
+                            if let Some(moved) = move_handle_with_symmetry(
+                                &orig_ser,
+                                target.element_index,
+                                true,
+                                local_pt,
+                                self.alt_held,
+                            ) {
+                                shape.path = moved;
+                            } else if let Some(path_el) =
+                                shape.path.elements.get_mut(target.element_index)
                             {
                                 match path_el {
                                     PathElement::QuadTo(c1, _)
@@ -1334,7 +1941,16 @@ impl ToolController {
                             }
                         }
                         NodePointKind::Control2 => {
-                            if let Some(PathElement::CurveTo(_, c2, _)) =
+                            let orig_ser = SerializableBezPath::new(initial_elements.clone());
+                            if let Some(moved) = move_handle_with_symmetry(
+                                &orig_ser,
+                                target.element_index,
+                                false,
+                                local_pt,
+                                self.alt_held,
+                            ) {
+                                shape.path = moved;
+                            } else if let Some(PathElement::CurveTo(_, c2, _)) =
                                 shape.path.elements.get_mut(target.element_index)
                             {
                                 *c2 = pt;
@@ -1353,52 +1969,77 @@ impl ToolController {
                             if let Some(old_a) = old_anchor {
                                 let dx = pt[0] - old_a[0];
                                 let dy = pt[1] - old_a[1];
-                                if let Some(path_el) =
-                                    shape.path.elements.get_mut(target.element_index)
-                                {
-                                    match path_el {
-                                        PathElement::MoveTo(p)
-                                        | PathElement::LineTo(p)
-                                        | PathElement::QuadTo(_, p) => *p = pt,
-                                        PathElement::CurveTo(_, c2, p) => {
-                                            *p = pt;
-                                            c2[0] += dx;
-                                            c2[1] += dy;
+                                // Translate all selected anchors belonging to this shape together.
+                                let mut move_indices: Vec<usize> = self
+                                    .selected_nodes
+                                    .iter()
+                                    .filter(|n| {
+                                        n.group_id == target.group_id
+                                            && n.shape_id == target.shape_id
+                                            && n.kind == NodePointKind::Anchor
+                                    })
+                                    .map(|n| n.element_index)
+                                    .collect();
+                                if !move_indices.contains(&target.element_index) {
+                                    move_indices.push(target.element_index);
+                                }
+                                let is_closed =
+                                    matches!(initial_elements.last(), Some(PathElement::ClosePath));
+                                for m_idx in move_indices {
+                                    let Some(orig_pos) = initial_elements.get(m_idx).and_then(|el| {
+                                        match *el {
+                                            PathElement::MoveTo(p)
+                                            | PathElement::LineTo(p)
+                                            | PathElement::QuadTo(_, p)
+                                            | PathElement::CurveTo(_, _, p) => Some(p),
+                                            PathElement::ClosePath => None,
                                         }
-                                        PathElement::ClosePath => {}
-                                    }
-                                }
-                                if let Some(PathElement::CurveTo(c1, _, _)) =
-                                    shape.path.elements.get_mut(target.element_index + 1)
-                                {
-                                    c1[0] += dx;
-                                    c1[1] += dy;
-                                }
-                                // Keep closed-loop seam watertight if a closing segment was bent.
-                                if target.element_index == 0
-                                    && matches!(initial_elements.last(), Some(PathElement::ClosePath))
-                                    && initial_elements.len() >= 3
-                                {
-                                    let closing_idx = initial_elements.len() - 2;
-                                    let matches_start = |p: [f64; 2]| {
-                                        (p[0] - old_a[0]).abs() < 1e-4
-                                            && (p[1] - old_a[1]).abs() < 1e-4
+                                    }) else {
+                                        continue;
                                     };
-                                    match shape.path.elements.get_mut(closing_idx) {
-                                        Some(PathElement::CurveTo(_, c2, p))
-                                            if matches_start(*p) =>
-                                        {
-                                            *p = pt;
-                                            c2[0] += dx;
-                                            c2[1] += dy;
+                                    let next_p = [orig_pos[0] + dx, orig_pos[1] + dy];
+                                    if let Some(path_el) = shape.path.elements.get_mut(m_idx) {
+                                        match path_el {
+                                            PathElement::MoveTo(p)
+                                            | PathElement::LineTo(p)
+                                            | PathElement::QuadTo(_, p) => *p = next_p,
+                                            PathElement::CurveTo(_, c2, p) => {
+                                                *p = next_p;
+                                                c2[0] += dx;
+                                                c2[1] += dy;
+                                            }
+                                            PathElement::ClosePath => {}
                                         }
-                                        Some(PathElement::QuadTo(_, p))
-                                        | Some(PathElement::LineTo(p))
-                                            if matches_start(*p) =>
-                                        {
-                                            *p = pt;
+                                    }
+                                    if let Some(PathElement::CurveTo(c1, _, _)) =
+                                        shape.path.elements.get_mut(m_idx + 1)
+                                    {
+                                        c1[0] += dx;
+                                        c1[1] += dy;
+                                    }
+                                    // Keep closed-loop seam watertight if anchor 0 moves.
+                                    if m_idx == 0 && is_closed && initial_elements.len() >= 3 {
+                                        let closing_idx = initial_elements.len() - 2;
+                                        let matches_start = |p: [f64; 2]| {
+                                            (p[0] - orig_pos[0]).abs() < 1e-4
+                                                && (p[1] - orig_pos[1]).abs() < 1e-4
+                                        };
+                                        match shape.path.elements.get_mut(closing_idx) {
+                                            Some(PathElement::CurveTo(_, c2, p))
+                                                if matches_start(*p) =>
+                                            {
+                                                *p = next_p;
+                                                c2[0] += dx;
+                                                c2[1] += dy;
+                                            }
+                                            Some(PathElement::QuadTo(_, p))
+                                            | Some(PathElement::LineTo(p))
+                                                if matches_start(*p) =>
+                                            {
+                                                *p = next_p;
+                                            }
+                                            _ => {}
                                         }
-                                        _ => {}
                                     }
                                 }
                             }
@@ -1611,6 +2252,45 @@ impl ToolController {
                 }
                 Ok(false)
             }
+            ActiveDrag::NodeMarquee {
+                start_world,
+                current_world,
+            } => {
+                let rect = Rect::from_points(start_world, current_world);
+                if rect.width() < 2.0 && rect.height() < 2.0 {
+                    return Ok(false);
+                }
+                if let Some(elements) = active_elements(project, scene_idx, layer_idx, frame) {
+                    let nodes = collect_subselection_nodes(elements, &self.selected_ids);
+                    if !shift {
+                        self.selected_nodes.clear();
+                    }
+                    for n in nodes {
+                        if n.node_ref.kind == NodePointKind::Anchor
+                            && rect.contains(n.world_pos)
+                            && !self.selected_nodes.contains(&n.node_ref)
+                        {
+                            self.selected_nodes.push(n.node_ref);
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            ActiveDrag::Lasso { points } => {
+                if points.len() >= 3 {
+                    select_elements_in_lasso(
+                        &mut self.selected_ids,
+                        &points,
+                        shift,
+                        project,
+                        scene_idx,
+                        layer_idx,
+                        frame,
+                    );
+                }
+                Ok(false)
+            }
+            ActiveDrag::PenHandle { .. } => Ok(false),
             ActiveDrag::SubselectNode {
                 target,
                 initial_elements,
@@ -2150,6 +2830,8 @@ impl ToolController {
         let mut overlay = ToolOverlayData {
             hovered_edge: self.hovered_edge,
             hovered_vertex: self.hovered_vertex,
+            pen_hover_cue: self.pen_hover_cue,
+            selected_nodes: self.selected_nodes.clone(),
             live_smart_guides: self.live_smart_guides.clone(),
             ..ToolOverlayData::default()
         };
@@ -2267,13 +2949,50 @@ impl ToolController {
             }
         }
 
+        if let Some(ref pen) = self.active_pen {
+            overlay.live_pen_nodes = pen
+                .nodes
+                .iter()
+                .map(|n| (n.anchor, n.handle_in, n.handle_out))
+                .collect();
+            if pen.snap_to_close && !pen.nodes.is_empty() {
+                overlay.live_pen_close_snap = Some(pen.nodes[0].anchor);
+            }
+            if pen.nodes.len() >= 1 {
+                let mut preview_nodes = pen.nodes.clone();
+                if !pen.snap_to_close {
+                    preview_nodes.push(PenNode {
+                        anchor: pen.cursor_world,
+                        handle_in: None,
+                        handle_out: None,
+                    });
+                }
+                overlay.live_preview_path = Some(build_pen_bezpath(
+                    &preview_nodes,
+                    pen.snap_to_close && pen.nodes.len() >= 2,
+                ));
+                overlay.live_preview_filled = false;
+            }
+        }
+
+        if let Some(ref pts) = self.active_poly_lasso {
+            overlay.live_lasso_points = pts.clone();
+        }
+
         if let Some(drag) = &self.drag {
             match drag {
                 ActiveDrag::Marquee {
                     start_world,
                     current_world,
+                }
+                | ActiveDrag::NodeMarquee {
+                    start_world,
+                    current_world,
                 } => {
                     overlay.marquee_rect = Some(Rect::from_points(*start_world, *current_world));
+                }
+                ActiveDrag::Lasso { points } => {
+                    overlay.live_lasso_points = points.clone();
                 }
                 ActiveDrag::Pencil {
                     stabilizer,
@@ -3069,6 +3788,88 @@ fn collect_subselection_nodes(
         }
     }
     nodes
+}
+
+fn build_pen_bezpath(nodes: &[PenNode], closed: bool) -> BezPath {
+    let mut path = BezPath::new();
+    let Some(first) = nodes.first() else {
+        return path;
+    };
+    path.move_to(first.anchor);
+    for w in nodes.windows(2) {
+        let a = w[0];
+        let b = w[1];
+        if a.handle_out.is_none() && b.handle_in.is_none() {
+            path.line_to(b.anchor);
+        } else {
+            let c1 = a.handle_out.unwrap_or(a.anchor);
+            let c2 = b.handle_in.unwrap_or(b.anchor);
+            path.curve_to(c1, c2, b.anchor);
+        }
+    }
+    if closed && nodes.len() >= 2 {
+        let last = nodes.last().unwrap();
+        if last.handle_out.is_some() || first.handle_in.is_some() {
+            let c1 = last.handle_out.unwrap_or(last.anchor);
+            let c2 = first.handle_in.unwrap_or(first.anchor);
+            path.curve_to(c1, c2, first.anchor);
+        }
+        path.close_path();
+    }
+    path
+}
+
+fn select_elements_in_lasso(
+    selected_ids: &mut Vec<ElementId>,
+    lasso_pts: &[Point],
+    shift: bool,
+    project: &Project,
+    scene_idx: usize,
+    layer_idx: usize,
+    frame: u32,
+) {
+    if lasso_pts.len() < 3 {
+        return;
+    }
+    let mut poly = BezPath::new();
+    poly.move_to(lasso_pts[0]);
+    for &p in &lasso_pts[1..] {
+        poly.line_to(p);
+    }
+    poly.close_path();
+    if !shift {
+        selected_ids.clear();
+    }
+    let Some(elements) = active_elements(project, scene_idx, layer_idx, frame) else {
+        return;
+    };
+    for el in elements {
+        let bb = element_world_bbox(el, project);
+        let mut inside = poly.winding(bb.center()) != 0;
+        if !inside && let DisplayElement::VectorObject(g) = el {
+            let aff = g.transform.to_affine();
+            'outer: for s in &g.shapes {
+                for path_el in &s.path.elements {
+                    let pt = match *path_el {
+                        PathElement::MoveTo([x, y])
+                        | PathElement::LineTo([x, y])
+                        | PathElement::QuadTo(_, [x, y])
+                        | PathElement::CurveTo(_, _, [x, y]) => Some(aff * Point::new(x, y)),
+                        PathElement::ClosePath => None,
+                    };
+                    if let Some(p) = pt
+                        && poly.winding(p) != 0
+                    {
+                        inside = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if inside && !selected_ids.contains(&el.id()) {
+            selected_ids.push(el.id());
+        }
+    }
 }
 
 fn find_topmost_filled_element(

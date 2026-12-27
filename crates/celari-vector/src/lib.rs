@@ -7,6 +7,7 @@ pub mod curve_edit;
 pub mod eraser;
 pub mod error;
 pub(crate) mod geom;
+pub mod node_edit;
 pub mod paint_bucket;
 pub mod path_join;
 pub mod path_ops;
@@ -31,6 +32,10 @@ pub use eraser::{
     erase_stroke_from_groups, erase_stroke_from_groups_with_selection,
 };
 pub use error::VectorError;
+pub use node_edit::{
+    NodeCornerMode, convert_anchor_mode, delete_anchor_nodes, insert_node_at_segment,
+    move_handle_with_symmetry,
+};
 pub use paint_bucket::{
     GapCloseSize, PaintBucketAction, PaintBucketHit, Phase3BPlanarFloodFillStub, PlanarFloodFill,
     apply_paint_bucket, find_fill_target, resolve_paint_bucket,

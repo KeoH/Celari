@@ -50,8 +50,8 @@ use crate::path_actions::{
 };
 use crate::shortcuts::ToolKind;
 use crate::tablet::PressureCurve;
-use crate::tools::BrushPaintMode;
-use celari_vector::{BooleanOp, BrushTipShape};
+use crate::tools::{BrushPaintMode, LassoMode};
+use celari_vector::{BooleanOp, BrushTipShape, NodeCornerMode};
 use crate::theme::{
     ThemeTokens, color32_to_rgba8, format_hex_rgb, format_hex_rgba_label, rgba8_to_color32,
 };
@@ -1985,11 +1985,13 @@ impl InspectorPanel {
             |ui| {
                 let shows_colors = matches!(
                     tools.active_tool,
-                    ToolKind::Pencil
+                    ToolKind::Pen
+                        | ToolKind::Pencil
                         | ToolKind::Brush
                         | ToolKind::Line
                         | ToolKind::Oval
                         | ToolKind::Rectangle
+                        | ToolKind::InkBottle
                 ) || (tools.active_tool == ToolKind::Selection && !has_selected_vector);
                 if shows_colors {
                     if has_selected_vector {
@@ -2438,10 +2440,136 @@ impl InspectorPanel {
                         );
                     }
                     ToolKind::Subselection => {
+                        if !tools.selected_nodes.is_empty() {
+                            ui.label(
+                                RichText::new(match lang {
+                                    Language::English => {
+                                        format!("{} node(s) selected", tools.selected_nodes.len())
+                                    }
+                                    Language::Spanish => {
+                                        format!("{} nodo(s) seleccionado(s)", tools.selected_nodes.len())
+                                    }
+                                })
+                                .size(11.0)
+                                .color(tokens.accent),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                                for (mode, en, es) in [
+                                    (NodeCornerMode::Corner, "Corner", "Esquina"),
+                                    (NodeCornerMode::Smooth, "Smooth", "Suave"),
+                                    (NodeCornerMode::Symmetric, "Symmetric", "Simétrico"),
+                                ] {
+                                    if ui.small_button(lang.t(en, es)).clicked() {
+                                        tools.convert_selected_nodes(
+                                            mode, project, history, scene_idx, layer_idx, current_frame,
+                                        );
+                                    }
+                                }
+                                if ui
+                                    .small_button(lang.t("Delete Nodes", "Borrar nodos"))
+                                    .clicked()
+                                {
+                                    tools.delete_selected_nodes(
+                                        project, history, scene_idx, layer_idx, current_frame,
+                                    );
+                                }
+                            });
+                        }
                         ui.label(
                             RichText::new(lang.t(
-                                "Drag anchors or Bézier handles, or pull any line segment to curve it.",
-                                "Arrastra nodos o manejadores Bézier, o tira de cualquier línea para curvarla.",
+                                "Drag anchors/handles (Alt breaks tangent), marquee-select nodes, double-click anchor for corner↔smooth, or pull any segment to curve it.",
+                                "Arrastra nodos/manejadores (Alt rompe tangente), selecciona varios con marquesina, doble clic alterna esquina↔suave, o tira de un segmento para curvarlo.",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::Pen => {
+                        if tools.has_active_pen() {
+                            let ncount = tools.active_pen_node_count();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                if ui
+                                    .add_enabled(
+                                        ncount >= 2,
+                                        egui::Button::new(lang.t("Finish (Enter)", "Terminar (Enter)")).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = tools.finish_pen(
+                                        false, project, history, scene_idx, layer_idx, current_frame,
+                                    );
+                                }
+                                if ui
+                                    .add_enabled(
+                                        ncount >= 2,
+                                        egui::Button::new(lang.t("Close", "Cerrar")).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = tools.finish_pen(
+                                        true, project, history, scene_idx, layer_idx, current_frame,
+                                    );
+                                }
+                                if ui.small_button(lang.t("Undo pt", "Quitar pto")).clicked() {
+                                    tools.pop_pen_node();
+                                }
+                                if ui.small_button(lang.t("Cancel", "Cancelar")).clicked() {
+                                    tools.cancel_pen();
+                                }
+                            });
+                        }
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Click for corner, click+drag for smooth Bézier (Alt breaks tangent). Click existing segment to add node, or anchor to delete.",
+                                "Clic = esquina, clic+arrastrar = curva suave (Alt rompe tangente). Clic en segmento añade nodo; en ancla lo borra.",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::Lasso => {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut tools.settings.lasso_mode,
+                                LassoMode::Freehand,
+                                lang.t("Freehand", "Mano alzada"),
+                            );
+                            ui.selectable_value(
+                                &mut tools.settings.lasso_mode,
+                                LassoMode::Polygon,
+                                lang.t("Polygon", "Poligonal"),
+                            );
+                        });
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Draw a freehand or polygonal loop around objects to select them (Shift adds to selection).",
+                                "Traza un lazo libre o poligonal alrededor de los objetos para seleccionarlos (Shift suma).",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::Eyedropper => {
+                        ui.checkbox(
+                            &mut tools.settings.eyedropper_auto_switch_bucket,
+                            lang.t("Switch to Paint Bucket after fill", "Cambiar a Bote al muestrear relleno"),
+                        );
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Click any shape on the Stage to sample its fill, stroke color, width, cap and join.",
+                                "Haz clic en una forma para copiar su relleno, color de trazo, grosor, remate y unión.",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::InkBottle => {
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Click any vector shape to apply the current stroke style without changing its fill.",
+                                "Haz clic en una forma vectorial para aplicar el trazo actual sin alterar su relleno.",
                             ))
                             .size(11.0)
                             .color(tokens.text_secondary),
