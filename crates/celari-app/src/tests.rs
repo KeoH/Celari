@@ -5206,3 +5206,45 @@ fn stage_cursor_hint_reflects_active_tool_and_handles() {
         StageCursorHint::ResizeNeSw
     );
 }
+
+#[test]
+fn settings_dialog_renders_all_tabs_within_expected_bounds() {
+    use crate::app::SettingsTab;
+    use crate::i18n::Language;
+
+    let mut app = CelariApp::new_headless();
+    app.language = Language::Spanish;
+    app.settings_open = true;
+
+    let tabs = [
+        SettingsTab::General,
+        SettingsTab::Drawing,
+        SettingsTab::Stage,
+        SettingsTab::Animation,
+        SettingsTab::Performance,
+        SettingsTab::Shortcuts,
+    ];
+
+    for tab in tabs {
+        app.settings_tab = tab;
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+                app.show_ui(ui);
+            });
+            out.textures_delta.clear();
+        }
+        let area_rect = ctx.memory(|m| m.area_rect(egui::Id::NULL.with("celari_settings_window")));
+        if let Some(rect) = area_rect {
+            assert!(
+                (600.0..=720.0).contains(&rect.width()),
+                "Settings tab {tab:?} rendered with unexpected width {:.1} (expected 600..=720)",
+                rect.width()
+            );
+        }
+    }
+}

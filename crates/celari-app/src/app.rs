@@ -4488,70 +4488,89 @@ impl CelariApp {
         let mut reset_defaults = false;
         let mut reset_layout = false;
 
+        const WIN_CONTENT_W: f32 = 660.0;
+        const SIDEBAR_INNER_W: f32 = 148.0;
+        const GAP_W: f32 = 10.0;
+        const RIGHT_W: f32 = WIN_CONTENT_W - (SIDEBAR_INNER_W + 12.0) - GAP_W;
+        const BODY_H: f32 = 388.0;
+
         egui::Window::new(lang.t("Preferences", "Preferencias"))
             .id(egui::Id::NULL.with("celari_settings_window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .fixed_size(vec2(660.0, 460.0))
+            .auto_sized()
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
+                ui.set_width(WIN_CONTENT_W);
                 let divider = tokens.divider_color();
                 ui.horizontal_top(|ui| {
-                    // Left category sidebar (156 px)
+                    // Left category sidebar (160 px outer, 148 px inner)
                     egui::Frame::NONE
                         .fill(tokens.bg_elevated)
                         .corner_radius(CornerRadius::same(6))
                         .stroke(Stroke::new(1.0, divider))
                         .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
-                            ui.set_width(144.0);
-                            ui.set_min_height(376.0);
-                            let tabs = [
-                                (SettingsTab::General, lang.t("General", "General")),
-                                (
-                                    SettingsTab::Drawing,
-                                    lang.t("Drawing & Tablet", "Dibujo y Tableta"),
-                                ),
-                                (SettingsTab::Stage, lang.t("Stage", "Escenario")),
-                                (SettingsTab::Animation, lang.t("Animation", "Animación")),
-                                (
-                                    SettingsTab::Performance,
-                                    lang.t("Performance", "Rendimiento"),
-                                ),
-                                (SettingsTab::Shortcuts, lang.t("Shortcuts", "Atajos")),
-                            ];
-                            for (tab, label) in tabs {
-                                let selected = self.settings_tab == tab;
-                                let btn = egui::Button::new(
-                                    RichText::new(label)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(if selected {
-                                            tokens.accent
-                                        } else {
-                                            tokens.text_primary
-                                        }),
-                                )
-                                .selected(selected)
-                                .min_size(vec2(ui.available_width(), 28.0));
-                                if ui.add(btn).clicked() {
-                                    self.settings_tab = tab;
+                            ui.vertical(|ui| {
+                                ui.set_width(SIDEBAR_INNER_W);
+                                ui.set_min_height(BODY_H - 12.0);
+                                let tabs = [
+                                    (SettingsTab::General, lang.t("General", "General")),
+                                    (
+                                        SettingsTab::Drawing,
+                                        lang.t("Drawing & Tablet", "Dibujo y Tableta"),
+                                    ),
+                                    (SettingsTab::Stage, lang.t("Stage", "Escenario")),
+                                    (SettingsTab::Animation, lang.t("Animation", "Animación")),
+                                    (
+                                        SettingsTab::Performance,
+                                        lang.t("Performance", "Rendimiento"),
+                                    ),
+                                    (SettingsTab::Shortcuts, lang.t("Shortcuts", "Atajos")),
+                                ];
+                                for (tab, label) in tabs {
+                                    let selected = self.settings_tab == tab;
+                                    let btn = egui::Button::new(
+                                        RichText::new(label)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(if selected {
+                                                tokens.accent
+                                            } else {
+                                                tokens.text_primary
+                                            }),
+                                    )
+                                    .selected(selected)
+                                    .min_size(vec2(SIDEBAR_INNER_W, 28.0));
+                                    if ui
+                                        .with_layout(
+                                            egui::Layout::top_down_justified(egui::Align::LEFT),
+                                            |ui| ui.add(btn),
+                                        )
+                                        .inner
+                                        .clicked()
+                                    {
+                                        self.settings_tab = tab;
+                                    }
+                                    ui.add_space(2.0);
                                 }
-                                ui.add_space(2.0);
-                            }
+                            });
                         });
 
-                    ui.add_space(8.0);
+                    ui.add_space(GAP_W);
 
                     // Right scrollable pane
                     ui.vertical(|ui| {
-                        ui.set_min_width(470.0);
-                        ui.set_max_height(388.0);
+                        ui.set_width(RIGHT_W);
+                        ui.set_max_width(RIGHT_W);
+                        ui.set_min_height(BODY_H);
                         egui::ScrollArea::vertical()
                             .id_salt(("celari_settings_scroll", self.settings_tab as u8))
+                            .max_height(BODY_H)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                ui.set_width(RIGHT_W - 14.0);
                                 match self.settings_tab {
                                     SettingsTab::General => {
                                         settings_heading(ui, tokens, lang.t("Appearance", "Apariencia"));
@@ -4701,7 +4720,7 @@ impl CelariApp {
                                     }
                                     SettingsTab::Drawing => {
                                         settings_heading(ui, tokens, lang.t("Drawing Mode", "Modo de dibujo"));
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             if ui
                                                 .radio_value(
                                                     &mut self.prefs.default_object_drawing,
@@ -5093,7 +5112,7 @@ impl CelariApp {
                                                 .add(
                                                     egui::TextEdit::singleline(&mut path_str)
                                                         .hint_text(lang.t("System PATH (default)", "PATH del sistema (por defecto)"))
-                                                        .desired_width(210.0),
+                                                        .desired_width(185.0),
                                                 )
                                                 .changed()
                                             {
@@ -5137,20 +5156,26 @@ impl CelariApp {
                                         if let Some(status) = &self.ffmpeg_check_status {
                                             match status {
                                                 Ok(line) => {
-                                                    ui.label(
-                                                        RichText::new(format!("OK: {line}"))
-                                                            .size(11.0)
-                                                            .color(tokens.onion_next),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!("OK: {line}"))
+                                                                .size(11.0)
+                                                                .color(tokens.onion_next),
+                                                        )
+                                                        .wrap(),
                                                     );
                                                 }
                                                 Err(err) => {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{}: {err}",
-                                                            lang.t("Unavailable", "No disponible")
-                                                        ))
-                                                        .size(11.0)
-                                                        .color(tokens.onion_prev),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "{}: {err}",
+                                                                lang.t("Unavailable", "No disponible")
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(tokens.onion_prev),
+                                                        )
+                                                        .wrap(),
                                                     );
                                                 }
                                             }
@@ -5193,7 +5218,7 @@ impl CelariApp {
                                             ui.add(
                                                 egui::TextEdit::singleline(&mut self.shortcuts_search)
                                                     .hint_text(lang.t("Search action or key...", "Buscar acción o tecla..."))
-                                                    .desired_width(ui.available_width() - 32.0),
+                                                    .desired_width((RIGHT_W - 48.0).max(160.0)),
                                             );
                                             if !self.shortcuts_search.is_empty()
                                                 && ui.small_button("×").clicked()
@@ -5226,6 +5251,7 @@ impl CelariApp {
                                                 );
                                                 egui::Grid::new(("shortcuts_grid", cat as u8))
                                                     .num_columns(2)
+                                                    .min_col_width(240.0)
                                                     .spacing([12.0, 3.0])
                                                     .striped(true)
                                                     .show(ui, |ui| {
