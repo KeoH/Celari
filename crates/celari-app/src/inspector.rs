@@ -49,7 +49,9 @@ use crate::path_actions::{
     apply_optimize_selection, apply_smooth_selection, apply_straighten_selection,
 };
 use crate::shortcuts::ToolKind;
-use celari_vector::BooleanOp;
+use crate::tablet::PressureCurve;
+use crate::tools::BrushPaintMode;
+use celari_vector::{BooleanOp, BrushTipShape};
 use crate::theme::{
     ThemeTokens, color32_to_rgba8, format_hex_rgb, format_hex_rgba_label, rgba8_to_color32,
 };
@@ -2243,6 +2245,83 @@ impl InspectorPanel {
                         );
                     }
                     ToolKind::Brush => {
+                        ui.label(
+                            RichText::new(lang.t("Paint mode", "Modo de pintado"))
+                                .size(11.0)
+                                .color(tokens.text_secondary),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for (mode, en, es) in [
+                                (BrushPaintMode::Normal, "Normal", "Normal"),
+                                (BrushPaintMode::Behind, "Behind", "Detrás"),
+                                (BrushPaintMode::Fills, "Fills", "Rellenos"),
+                                (BrushPaintMode::Selection, "Selection", "Selección"),
+                                (BrushPaintMode::Inside, "Inside", "Interior"),
+                            ] {
+                                ui.selectable_value(
+                                    &mut tools.settings.brush_paint_mode,
+                                    mode,
+                                    lang.t(en, es),
+                                );
+                            }
+                        });
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(lang.t("Tip shape", "Punta"))
+                                .size(11.0)
+                                .color(tokens.text_secondary),
+                        );
+                        ui.horizontal(|ui| {
+                            let is_circle =
+                                matches!(tools.settings.brush_config.tip_shape, BrushTipShape::Circle);
+                            let is_calli = matches!(
+                                tools.settings.brush_config.tip_shape,
+                                BrushTipShape::Calligraphic { .. }
+                            );
+                            let is_square =
+                                matches!(tools.settings.brush_config.tip_shape, BrushTipShape::Square);
+                            if ui
+                                .selectable_label(is_circle, lang.t("Round", "Redonda"))
+                                .clicked()
+                            {
+                                tools.settings.brush_config.tip_shape = BrushTipShape::Circle;
+                            }
+                            if ui
+                                .selectable_label(is_calli, lang.t("Calligraphic", "Caligráfica"))
+                                .clicked()
+                                && !is_calli
+                            {
+                                tools.settings.brush_config.tip_shape =
+                                    BrushTipShape::calligraphic_default();
+                            }
+                            if ui
+                                .selectable_label(is_square, lang.t("Square", "Cuadrada"))
+                                .clicked()
+                            {
+                                tools.settings.brush_config.tip_shape = BrushTipShape::Square;
+                            }
+                        });
+                        if let BrushTipShape::Calligraphic {
+                            ref mut angle_rad,
+                            ref mut roundness,
+                        } = tools.settings.brush_config.tip_shape
+                        {
+                            let mut deg = angle_rad.to_degrees();
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut deg, -90.0..=90.0)
+                                        .suffix("°")
+                                        .text(lang.t("Nib angle", "Ángulo")),
+                                )
+                                .changed()
+                            {
+                                *angle_rad = deg.to_radians();
+                            }
+                            ui.add(
+                                egui::Slider::new(roundness, 0.15..=1.0)
+                                    .text(lang.t("Roundness", "Redondez")),
+                            );
+                        }
                         ui.add(
                             egui::Slider::new(&mut tools.settings.brush_config.min_width, 0.5..=24.0)
                                 .text(lang.t("Min width", "Ancho mín.")),
@@ -2251,6 +2330,63 @@ impl InspectorPanel {
                             egui::Slider::new(&mut tools.settings.brush_config.max_width, 1.0..=64.0)
                                 .text(lang.t("Max width", "Ancho máx.")),
                         );
+                        ui.add(
+                            egui::Slider::new(&mut tools.settings.brush_config.smoothing, 0.0..=0.95)
+                                .text(lang.t("Stabilizer", "Estabilizador")),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut tools.settings.brush_config.lazy_radius, 0.0..=40.0)
+                                .text(lang.t("Lazy radius", "Radio lazo")),
+                        );
+                        ui.checkbox(
+                            &mut tools.settings.brush_config.lock_size_to_zoom,
+                            lang.t("Lock size to zoom", "Tamaño relativo al zoom"),
+                        );
+                        ui.checkbox(
+                            &mut tools.settings.brush_config.clean_self_intersections,
+                            lang.t("Clean self-intersections", "Limpiar auto-intersecciones"),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(if tools.tablet.has_hardware_pressure() {
+                                lang.t("Pressure (stylus detected)", "Presión (lápiz detectado)")
+                            } else {
+                                lang.t("Pressure & tablet", "Presión y tableta")
+                            })
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                        ui.checkbox(
+                            &mut tools.settings.tablet_settings.use_pressure,
+                            lang.t("Use pressure", "Usar presión"),
+                        );
+                        if tools.settings.tablet_settings.use_pressure {
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(
+                                    &mut tools.settings.tablet_settings.pressure_curve,
+                                    PressureCurve::Soft,
+                                    lang.t("Soft", "Suave"),
+                                );
+                                ui.selectable_value(
+                                    &mut tools.settings.tablet_settings.pressure_curve,
+                                    PressureCurve::Linear,
+                                    lang.t("Linear", "Lineal"),
+                                );
+                                ui.selectable_value(
+                                    &mut tools.settings.tablet_settings.pressure_curve,
+                                    PressureCurve::Firm,
+                                    lang.t("Firm", "Firme"),
+                                );
+                            });
+                            ui.checkbox(
+                                &mut tools.settings.tablet_settings.mouse_velocity_pressure,
+                                lang.t("Mouse velocity fallback", "Simular con velocidad"),
+                            );
+                            ui.checkbox(
+                                &mut tools.settings.tablet_settings.use_tilt,
+                                lang.t("Tilt controls nib angle", "Inclinación controla ángulo"),
+                            );
+                        }
                     }
                     ToolKind::Rectangle => {
                         ui.add(

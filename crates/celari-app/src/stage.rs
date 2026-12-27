@@ -229,6 +229,8 @@ impl StageViewport {
             project.settings.width,
             project.settings.height,
         );
+        tools.viewport_zoom = self.coords.zoom;
+        tools.tablet.update_from_egui(ui.ctx());
 
         if !self.has_fitted_initially && rect.width() > 32.0 && rect.height() > 32.0 {
             self.coords.fit_stage(28.0);

@@ -15,6 +15,7 @@ pub mod scene_panel;
 pub mod shortcuts;
 pub mod snap;
 pub mod stage;
+pub mod tablet;
 pub mod theme;
 pub mod timeline_ui;
 pub mod tools;

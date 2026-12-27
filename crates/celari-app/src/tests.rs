@@ -3655,3 +3655,286 @@ fn boolean_combine_sculpting_eraser_and_path_actions_undo_cleanly() {
     };
     assert_eq!(bg.shapes.len(), 2, "brush stroke should be split into 2 carved halves");
 }
+
+#[test]
+fn tablet_pressure_curves_external_stylus_and_eraser_tip_auto_switch() {
+    use crate::tablet::{PressureCurve, StylusSample};
+    use crate::tools::element_world_bbox;
+
+    // Curve ordering & monotonicity
+    assert!(PressureCurve::Soft.apply(0.5) > PressureCurve::Linear.apply(0.5));
+    assert!(PressureCurve::Linear.apply(0.5) > PressureCurve::Firm.apply(0.5));
+
+    let mut app = CelariApp::new_headless();
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Brush));
+    app.tools.settings.brush_config.min_width = 2.0;
+    app.tools.settings.brush_config.max_width = 28.0;
+    app.tools.settings.brush_config.smoothing = 0.0;
+
+    // Low pressure stroke
+    app.tools.tablet.feed_external_stylus(StylusSample {
+        pressure: Some(0.1),
+        ..Default::default()
+    });
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(220.0, 100.0), false, &mut app.project, 0, 0, 0, 0.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let thin_id = app.tools.selected_ids[0];
+
+    // High pressure stroke
+    app.tools.tablet.feed_external_stylus(StylusSample {
+        pressure: Some(1.0),
+        ..Default::default()
+    });
+    app.tools.on_pointer_down(
+        Point::new(100.0, 220.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.2,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(220.0, 220.0), false, &mut app.project, 0, 0, 0, 0.3);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let thick_id = app.tools.selected_ids[0];
+
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    let thin_h = element_world_bbox(els.iter().find(|e| e.id() == thin_id).unwrap(), &app.project).height();
+    let thick_h = element_world_bbox(els.iter().find(|e| e.id() == thick_id).unwrap(), &app.project).height();
+    assert!(thick_h > thin_h * 3.0, "expected thick={thick_h} >> thin={thin_h}");
+
+    // Flipping stylus to eraser tip while Brush is active automatically erases.
+    app.tools.tablet.feed_external_stylus(StylusSample {
+        pressure: Some(1.0),
+        is_eraser_tip: true,
+        ..Default::default()
+    });
+    app.tools.settings.eraser_radius = 12.0;
+    app.tools.on_pointer_down(
+        Point::new(160.0, 180.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.4,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(160.0, 260.0), false, &mut app.project, 0, 0, 0, 0.5);
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap()
+    );
+    app.tools.tablet.clear_hardware_stylus();
+}
+
+#[test]
+fn brush_paint_modes_inside_behind_selection_and_zoom_lock() {
+    use crate::tools::{BrushPaintMode, element_world_bbox};
+
+    let mut app = CelariApp::new_headless();
+    // Base filled rectangle [100..250, 100..250]
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(250.0, 250.0), false, &mut app.project, 0, 0, 0, 0.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let base_id = app.tools.selected_ids[0];
+
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Brush));
+    app.tools.settings.brush_config.min_width = 16.0;
+    app.tools.settings.brush_config.max_width = 16.0;
+    app.tools.settings.brush_config.smoothing = 0.0;
+
+    // 1. Paint Inside starting inside rect and dragging far right -> clipped to x <= 251.
+    app.tools.settings.brush_paint_mode = BrushPaintMode::Inside;
+    app.tools.on_pointer_down(
+        Point::new(150.0, 150.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.2,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(400.0, 150.0), false, &mut app.project, 0, 0, 0, 0.3);
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap()
+    );
+    let inside_id = app.tools.selected_ids[0];
+    let inside_bb = element_world_bbox(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .iter()
+            .find(|e| e.id() == inside_id)
+            .unwrap(),
+        &app.project,
+    );
+    assert!(inside_bb.x1 <= 251.0, "Paint Inside leaked right: {inside_bb:?}");
+    app.handle_shortcut(ShortcutAction::Undo);
+
+    // 2. Paint Behind inserts at index 0 behind the base rect.
+    app.tools.settings.brush_paint_mode = BrushPaintMode::Behind;
+    app.tools.on_pointer_down(
+        Point::new(50.0, 150.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.4,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(300.0, 150.0), false, &mut app.project, 0, 0, 0, 0.5);
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap()
+    );
+    let els_behind = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els_behind[0].id(), app.tools.selected_ids[0]);
+    assert_eq!(els_behind[1].id(), base_id);
+    app.handle_shortcut(ShortcutAction::Undo);
+
+    // 3. Paint Selection clips strictly to selected base rect.
+    app.tools.select_only(base_id);
+    app.tools.settings.brush_paint_mode = BrushPaintMode::Selection;
+    app.tools.on_pointer_down(
+        Point::new(20.0, 180.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.6,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(350.0, 180.0), false, &mut app.project, 0, 0, 0, 0.7);
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap()
+    );
+    let sel_els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    let clipped_bb = element_world_bbox(sel_els.last().unwrap(), &app.project);
+    assert!(clipped_bb.x0 >= 99.0 && clipped_bb.x1 <= 251.0);
+    app.handle_shortcut(ShortcutAction::Undo);
+
+    // 4. Lock size to zoom scales world width by 1 / zoom.
+    app.tools.settings.brush_paint_mode = BrushPaintMode::Normal;
+    app.tools.settings.brush_config.lock_size_to_zoom = true;
+    app.tools.viewport_zoom = 1.0;
+    app.tools.on_pointer_down(
+        Point::new(100.0, 400.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.8,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(200.0, 400.0), false, &mut app.project, 0, 0, 0, 0.9);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let z1_id = app.tools.selected_ids[0];
+
+    app.tools.viewport_zoom = 2.0;
+    app.tools.on_pointer_down(
+        Point::new(100.0, 500.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        1.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(200.0, 500.0), false, &mut app.project, 0, 0, 0, 1.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let z2_id = app.tools.selected_ids[0];
+
+    let zels = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    let h1 = element_world_bbox(zels.iter().find(|e| e.id() == z1_id).unwrap(), &app.project).height();
+    let h2 = element_world_bbox(zels.iter().find(|e| e.id() == z2_id).unwrap(), &app.project).height();
+    assert!((h1 / h2 - 2.0).abs() < 0.25, "expected h1={h1} ~= 2*h2={h2}");
+}

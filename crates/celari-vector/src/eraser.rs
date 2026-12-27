@@ -278,6 +278,7 @@ impl<'a> PreparedEraser<'a> {
             max_width: 2.0 * radius,
             arc_tolerance: 0.25,
             min_sample_distance: (radius * 0.2).max(0.5),
+            ..BrushConfig::default()
         };
         let world_path = expand_brush_stroke(&samples, &brush_cfg);
 

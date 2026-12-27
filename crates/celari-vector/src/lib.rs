@@ -18,7 +18,10 @@ pub use boolean::{
     BooleanOp, boolean_op, boolean_op_shapes, offset_closed_path, simplify_closed_path,
     stroke_to_fill_outline,
 };
-pub use brush::{BrushConfig, BrushSample, expand_brush_stroke};
+pub use brush::{
+    BrushConfig, BrushSample, BrushStabilizer, BrushTipShape, expand_brush_stroke,
+    expand_brush_stroke_clean,
+};
 pub use celari_model;
 pub use curve_edit::{
     CurveDragOptions, PathHit, closest_segment_on_path, deform_path_segment, eval_segment_at,

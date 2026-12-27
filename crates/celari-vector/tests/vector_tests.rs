@@ -133,6 +133,7 @@ fn brush_expansion_covers_variable_pressure_and_degenerates() {
         max_width: 20.0,
         arc_tolerance: 0.1,
         min_sample_distance: 0.5,
+        ..BrushConfig::default()
     };
 
     // Empty / zero-width / NaN
@@ -1194,4 +1195,62 @@ proptest! {
         let st = straighten_path(&out, 15.0, 3.0);
         assert_all_finite(&st);
     }
+}
+
+#[test]
+fn brush_calligraphic_square_stabilizer_and_clean_self_intersections() {
+    use celari_vector::{BrushStabilizer, BrushTipShape, expand_brush_stroke_clean};
+
+    // 1. Calligraphic nib creates an asymmetric contour (wider along the nib axis).
+    let calli_cfg = BrushConfig {
+        min_width: 24.0,
+        max_width: 24.0,
+        tip_shape: BrushTipShape::Calligraphic {
+            angle_rad: 0.0,
+            roundness: 0.25,
+        },
+        ..BrushConfig::default()
+    };
+    let dot = expand_brush_stroke(&[BrushSample::new(100.0, 100.0, 1.0)], &calli_cfg);
+    assert_all_finite(&dot);
+    let bb = dot.bounding_box();
+    assert!(bb.width() > bb.height() * 2.5);
+
+    // 2. Square tip produces sharp finite bounds.
+    let sq_cfg = BrushConfig {
+        min_width: 10.0,
+        max_width: 16.0,
+        tip_shape: BrushTipShape::Square,
+        ..BrushConfig::default()
+    };
+    let sq = expand_brush_stroke(
+        &[BrushSample::new(0.0, 0.0, 1.0), BrushSample::new(80.0, 0.0, 0.5)],
+        &sq_cfg,
+    );
+    assert_all_finite(&sq);
+    assert!(sq.bounding_box().height() >= 15.5);
+
+    // 3. BrushStabilizer smooths jitter while keeping pressures normalized.
+    let mut stab = BrushStabilizer::new(&BrushConfig {
+        smoothing: 0.7,
+        ..BrushConfig::default()
+    });
+    for i in 0..10 {
+        let y = if i % 2 == 0 { 0.0 } else { 20.0 };
+        stab.push(BrushSample::new(i as f64 * 10.0, y, 0.3 + i as f64 * 0.05));
+    }
+    let out = stab.finish();
+    assert!(out.len() >= 2);
+    assert!(out.iter().all(|s| (0.0..=1.0).contains(&s.pressure)));
+
+    // 4. Clean self-intersection on a loop stroke produces a valid finite closed path.
+    let loop_samples: Vec<BrushSample> = (0..=24)
+        .map(|i| {
+            let t = i as f64 / 24.0 * std::f64::consts::TAU;
+            BrushSample::new(100.0 + t.sin() * 40.0, 100.0 + (2.0 * t).sin() * 25.0, 0.8)
+        })
+        .collect();
+    let clean = expand_brush_stroke_clean(&loop_samples, &BrushConfig::default());
+    assert_all_finite(&clean);
+    assert!(!clean.elements().is_empty());
 }

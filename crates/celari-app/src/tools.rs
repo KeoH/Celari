@@ -9,16 +9,30 @@ use celari_model::{
     UpdateElementTransformCommand, UpdateShapeStyleCommand, VectorGroup, VectorShape,
 };
 use celari_vector::{
-    BrushConfig, BrushSample, CurveDragOptions, EdgeHit, EndpointEnd, EraserMode, EraserStroke,
-    GapCloseSize, MarqueeMode, PaintBucketAction, SpatialIndex, StabilizerConfig, StrokeStabilizer,
-    can_close_open_subpath, close_open_path_welding_ends, deform_path_segment, ellipse_in_rect,
-    erase_stroke_from_groups_with_selection, expand_brush_stroke, line_path, open_subpath_endpoints, rect_path,
-    resolve_paint_bucket, transform_serializable_path, weld_open_paths,
+    BooleanOp, BrushConfig, BrushSample, BrushStabilizer, BrushTipShape, CurveDragOptions,
+    EdgeHit, EndpointEnd, EraserMode, EraserStroke, GapCloseSize, MarqueeMode, PaintBucketAction,
+    SpatialIndex, StabilizerConfig, StrokeStabilizer, boolean_op, can_close_open_subpath,
+    close_open_path_welding_ends, deform_path_segment, ellipse_in_rect,
+    erase_stroke_from_groups_with_selection, expand_brush_stroke, expand_brush_stroke_clean,
+    line_path, open_subpath_endpoints, rect_path, resolve_paint_bucket,
+    transform_serializable_path, weld_open_paths,
 };
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape, Vec2};
 
 use crate::shortcuts::ToolKind;
 use crate::snap::{SmartGuideLine, SnapSettings, snap_point, snap_rect_delta};
+use crate::tablet::{TabletInputState, TabletSettings};
+
+/// Paint mode for the Brush tool (`B`), matching Adobe Animate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrushPaintMode {
+    #[default]
+    Normal,
+    Behind,
+    Fills,
+    Selection,
+    Inside,
+}
 
 /// Drawing mode for the `Line` tool (`N`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,6 +55,8 @@ pub struct ToolSettings {
     pub line_mode: LineMode,
     pub pencil_config: StabilizerConfig,
     pub brush_config: BrushConfig,
+    pub brush_paint_mode: BrushPaintMode,
+    pub tablet_settings: TabletSettings,
     pub rect_corner_radius: f64,
     pub eraser_mode: EraserMode,
     pub eraser_radius: f64,
@@ -62,6 +78,8 @@ impl Default for ToolSettings {
             line_mode: LineMode::Single,
             pencil_config: StabilizerConfig::default(),
             brush_config: BrushConfig::default(),
+            brush_paint_mode: BrushPaintMode::Normal,
+            tablet_settings: TabletSettings::default(),
             rect_corner_radius: 0.0,
             eraser_mode: EraserMode::Normal,
             eraser_radius: 14.0,
@@ -236,9 +254,11 @@ enum ActiveDrag {
         sample_count: usize,
     },
     Brush {
-        samples: Vec<BrushSample>,
+        stabilizer: BrushStabilizer,
+        effective_config: BrushConfig,
         last_pos: Point,
         last_time: f64,
+        inside_target: Option<(usize, BezPath, FillRule)>,
     },
     Primitive {
         kind: PrimitiveKind,
@@ -267,6 +287,8 @@ pub struct ToolController {
     pub active_tool: ToolKind,
     pub settings: ToolSettings,
     pub snap: SnapSettings,
+    pub tablet: TabletInputState,
+    pub viewport_zoom: f64,
     pub selected_ids: Vec<ElementId>,
     pub selected_segment: Option<SelectedSegmentRef>,
     pub hovered_edge: Option<EdgeHit>,
@@ -288,6 +310,8 @@ impl ToolController {
             active_tool: ToolKind::Selection,
             settings: ToolSettings::default(),
             snap: SnapSettings::default(),
+            tablet: TabletInputState::new(),
+            viewport_zoom: 1.0,
             selected_ids: Vec::new(),
             selected_segment: None,
             hovered_edge: None,
@@ -902,6 +926,12 @@ impl ToolController {
                 }
             }
             ToolKind::Pencil => {
+                if self.tablet.is_eraser_tip_active() {
+                    self.drag = Some(ActiveDrag::Eraser {
+                        points: vec![world_pt],
+                    });
+                    return false;
+                }
                 let mut stabilizer = StrokeStabilizer::new(self.settings.pencil_config);
                 stabilizer.push(world_pt.x, world_pt.y);
                 self.drag = Some(ActiveDrag::Pencil {
@@ -912,10 +942,50 @@ impl ToolController {
                 });
             }
             ToolKind::Brush => {
+                if self.tablet.is_eraser_tip_active() {
+                    self.drag = Some(ActiveDrag::Eraser {
+                        points: vec![world_pt],
+                    });
+                    return false;
+                }
+                let mut effective_config = self.settings.brush_config;
+                if effective_config.lock_size_to_zoom {
+                    let inv_z = 1.0 / self.viewport_zoom.max(0.1);
+                    effective_config.min_width *= inv_z;
+                    effective_config.max_width *= inv_z;
+                    effective_config.lazy_radius *= inv_z;
+                }
+                if self.settings.tablet_settings.use_tilt
+                    && let BrushTipShape::Calligraphic { roundness, .. } =
+                        effective_config.tip_shape
+                {
+                    let (tx, ty) = self.tablet.current_tilt();
+                    if tx.abs() > 1e-3 || ty.abs() > 1e-3 {
+                        effective_config.tip_shape = BrushTipShape::Calligraphic {
+                            angle_rad: ty.atan2(tx),
+                            roundness,
+                        };
+                    }
+                }
+                let pressure = self
+                    .tablet
+                    .resolve_pressure(&self.settings.tablet_settings, 0.0);
+                let mut stabilizer = BrushStabilizer::new(&effective_config);
+                stabilizer.push(BrushSample::new(world_pt.x, world_pt.y, pressure));
+
+                let inside_target = if self.settings.brush_paint_mode == BrushPaintMode::Inside {
+                    active_elements(project, scene_idx, layer_idx, frame)
+                        .and_then(|els| find_topmost_filled_element(els, world_pt))
+                } else {
+                    None
+                };
+
                 self.drag = Some(ActiveDrag::Brush {
-                    samples: vec![BrushSample::new(world_pt.x, world_pt.y, 0.7)],
+                    stabilizer,
+                    effective_config,
                     last_pos: world_pt,
                     last_time: now_secs,
+                    inside_target,
                 });
             }
             ToolKind::Line => {
@@ -1369,17 +1439,19 @@ impl ToolController {
                 *sample_count += 1;
             }
             ActiveDrag::Brush {
-                samples,
+                stabilizer,
                 last_pos,
                 last_time,
+                ..
             } => {
                 let dt = (now_secs - *last_time).max(1e-3);
                 let dist = last_pos.distance(world_pt);
                 if dist >= 0.75 {
-                    // Velocity-modulated pressure feel when using a mouse.
                     let speed = dist / dt;
-                    let pressure = (1.0 - (speed / 2200.0)).clamp(0.25, 1.0);
-                    samples.push(BrushSample::new(world_pt.x, world_pt.y, pressure));
+                    let pressure = self
+                        .tablet
+                        .resolve_pressure(&self.settings.tablet_settings, speed);
+                    stabilizer.push(BrushSample::new(world_pt.x, world_pt.y, pressure));
                     *last_pos = world_pt;
                     *last_time = now_secs;
                 }
@@ -1822,8 +1894,14 @@ impl ToolController {
                 self.select_only(group_id);
                 Ok(true)
             }
-            ActiveDrag::Brush { samples, .. } => {
-                let contour = expand_brush_stroke(&samples, &self.settings.brush_config);
+            ActiveDrag::Brush {
+                mut stabilizer,
+                effective_config,
+                inside_target,
+                ..
+            } => {
+                let samples = stabilizer.finish();
+                let mut contour = expand_brush_stroke_clean(&samples, &effective_config);
                 if contour.elements().is_empty() {
                     return Ok(false);
                 }
@@ -1832,12 +1910,105 @@ impl ToolController {
                 } else {
                     self.settings.stroke_color
                 };
+
+                let mode = self.settings.brush_paint_mode;
+                let existing = active_elements(project, scene_idx, layer_idx, frame)
+                    .unwrap_or(&[])
+                    .to_vec();
+
+                let mut insert_idx: Option<usize> = None;
+                let mut fill_rule = FillRule::NonZero;
+
+                match mode {
+                    BrushPaintMode::Normal => {}
+                    BrushPaintMode::Behind => {
+                        if let Some(all_fills) = union_all_filled_paths(&existing, None)
+                            && let Ok(diff) = boolean_op(
+                                &contour,
+                                &all_fills,
+                                BooleanOp::Difference,
+                                FillRule::NonZero,
+                                0.25,
+                                0.45,
+                            )
+                        {
+                            contour = diff;
+                            fill_rule = FillRule::EvenOdd;
+                        }
+                        insert_idx = Some(0);
+                    }
+                    BrushPaintMode::Fills => {
+                        let first_stroke_idx = existing.iter().position(|el| {
+                            matches!(el, DisplayElement::VectorObject(g) if g.shapes.iter().any(|s| s.stroke.is_some()))
+                        });
+                        if let Some(idx) = first_stroke_idx {
+                            insert_idx = Some(idx);
+                        }
+                    }
+                    BrushPaintMode::Selection => {
+                        let Some(sel_fills) =
+                            union_all_filled_paths(&existing, Some(&self.selected_ids))
+                        else {
+                            return Ok(false);
+                        };
+                        let Ok(clipped) = boolean_op(
+                            &contour,
+                            &sel_fills,
+                            BooleanOp::Intersection,
+                            FillRule::NonZero,
+                            0.25,
+                            0.45,
+                        ) else {
+                            return Ok(false);
+                        };
+                        contour = clipped;
+                        fill_rule = FillRule::EvenOdd;
+                    }
+                    BrushPaintMode::Inside => {
+                        if let Some((target_idx, target_world_path, target_rule)) = inside_target {
+                            let Ok(clipped) = boolean_op(
+                                &contour,
+                                &target_world_path,
+                                BooleanOp::Intersection,
+                                target_rule,
+                                0.25,
+                                0.45,
+                            ) else {
+                                return Ok(false);
+                            };
+                            contour = clipped;
+                            fill_rule = FillRule::EvenOdd;
+                            insert_idx = Some((target_idx + 1).min(existing.len()));
+                        } else {
+                            // Animate rule: starting Paint Inside on empty stage behaves like Paint Behind.
+                            if let Some(all_fills) = union_all_filled_paths(&existing, None)
+                                && let Ok(diff) = boolean_op(
+                                    &contour,
+                                    &all_fills,
+                                    BooleanOp::Difference,
+                                    FillRule::NonZero,
+                                    0.25,
+                                    0.45,
+                                )
+                            {
+                                contour = diff;
+                                fill_rule = FillRule::EvenOdd;
+                            }
+                            insert_idx = Some(0);
+                        }
+                    }
+                }
+
+                if contour.elements().is_empty() {
+                    return Ok(false);
+                }
+
                 let shape = VectorShape {
                     id: ElementId::new(),
                     path: SerializableBezPath::from(&contour),
                     fill: Some(FillStyle::Solid(fill_color)),
                     stroke: None,
-                    fill_rule: FillRule::NonZero,
+                    fill_rule,
                 };
                 let group = VectorGroup {
                     id: ElementId::new(),
@@ -1845,16 +2016,29 @@ impl ToolController {
                     transform: Transform2D::IDENTITY,
                 };
                 let group_id = group.id;
-                let cmd = AddElementCommand::new(
-                    scene_id,
-                    layer_id,
-                    frame,
-                    DisplayElement::VectorObject(group),
-                );
-                history
-                    .execute(Box::new(cmd), project)
-                    .map_err(|e| e.to_string())?;
-                self.select_only(group_id);
+
+                if let Some(pos) = insert_idx {
+                    let mut updated = existing;
+                    updated.insert(pos.min(updated.len()), DisplayElement::VectorObject(group));
+                    let cmd =
+                        ReplaceKeyframeElementsCommand::new(scene_id, layer_id, frame, updated);
+                    history
+                        .execute(Box::new(cmd), project)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    let cmd = AddElementCommand::new(
+                        scene_id,
+                        layer_id,
+                        frame,
+                        DisplayElement::VectorObject(group),
+                    );
+                    history
+                        .execute(Box::new(cmd), project)
+                        .map_err(|e| e.to_string())?;
+                }
+                if mode != BrushPaintMode::Selection {
+                    self.select_only(group_id);
+                }
                 Ok(true)
             }
             ActiveDrag::Primitive {
@@ -2106,8 +2290,12 @@ impl ToolController {
                     }
                     overlay.live_stroke_points = pts;
                 }
-                ActiveDrag::Brush { samples, .. } => {
-                    let contour = expand_brush_stroke(samples, &self.settings.brush_config);
+                ActiveDrag::Brush {
+                    stabilizer,
+                    effective_config,
+                    ..
+                } => {
+                    let contour = expand_brush_stroke(stabilizer.samples(), effective_config);
                     if !contour.elements().is_empty() {
                         overlay.live_preview_path = Some(contour);
                         overlay.live_preview_filled = true;
@@ -2881,6 +3069,72 @@ fn collect_subselection_nodes(
         }
     }
     nodes
+}
+
+fn find_topmost_filled_element(
+    elements: &[DisplayElement],
+    world_pt: Point,
+) -> Option<(usize, BezPath, FillRule)> {
+    for (idx, el) in elements.iter().enumerate().rev() {
+        let DisplayElement::VectorObject(group) = el else {
+            continue;
+        };
+        let affine = group.transform.to_affine();
+        for shape in group.shapes.iter().rev() {
+            if shape.fill.is_none() {
+                continue;
+            }
+            let mut wp = shape.path.to_kurbo();
+            wp.apply_affine(affine);
+            let winding = wp.winding(world_pt);
+            let inside = match shape.fill_rule {
+                FillRule::NonZero => winding != 0,
+                FillRule::EvenOdd => winding % 2 != 0,
+            };
+            if inside {
+                return Some((idx, wp, shape.fill_rule));
+            }
+        }
+    }
+    None
+}
+
+fn union_all_filled_paths(
+    elements: &[DisplayElement],
+    only_ids: Option<&[ElementId]>,
+) -> Option<BezPath> {
+    let mut acc: Option<BezPath> = None;
+    for el in elements {
+        if let Some(ids) = only_ids
+            && !ids.contains(&el.id())
+        {
+            continue;
+        }
+        let DisplayElement::VectorObject(group) = el else {
+            continue;
+        };
+        let affine = group.transform.to_affine();
+        for shape in &group.shapes {
+            if shape.fill.is_none() {
+                continue;
+            }
+            let mut wp = shape.path.to_kurbo();
+            wp.apply_affine(affine);
+            acc = Some(match acc {
+                Some(prev) => boolean_op(
+                    &prev,
+                    &wp,
+                    BooleanOp::Union,
+                    FillRule::NonZero,
+                    0.25,
+                    0.45,
+                )
+                .unwrap_or(prev),
+                None => wp,
+            });
+        }
+    }
+    acc
 }
 
 fn constrain_line_endpoint(start: Point, end: Point, shift: bool) -> Point {
