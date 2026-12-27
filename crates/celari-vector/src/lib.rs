@@ -68,4 +68,7 @@ pub use spatial::{
     EdgeHit, HitObject, IndexedObject, IndexedSegment, MarqueeMode, SpatialIndex, hit_test_group,
 };
 pub use svg_import::{SvgImportResult, import_svg};
-pub use text::{OutlinedGlyph, layout_text_to_glyphs, layout_text_to_path, text_local_bbox};
+pub use text::{
+    OutlinedGlyph, layout_text_to_glyphs, layout_text_to_path, list_system_font_families,
+    text_local_bbox,
+};

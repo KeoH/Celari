@@ -68,11 +68,9 @@ fn theme_tokens_match_spec_and_toggle_cleanly() {
     assert!(dark_vis.dark_mode);
     assert_eq!(dark_vis.panel_fill, dark.bg_panel);
 
-    let light_mode = ThemeMode::GrafitoSuave.toggle();
-    assert_eq!(light_mode, ThemeMode::ModoClaroNeutro);
-    let light_vis = light_mode.tokens().to_visuals();
-    assert!(!light_vis.dark_mode);
-    assert_eq!(light_vis.panel_fill, Color32::from_rgb(0xF5, 0xF6, 0xF8));
+    let same_mode = ThemeMode::GrafitoSuave.toggle();
+    assert_eq!(same_mode, ThemeMode::GrafitoSuave);
+    assert!(same_mode.tokens().to_visuals().dark_mode);
 }
 
 #[test]
@@ -1390,7 +1388,7 @@ fn external_master_library_import_sync_unlink_and_clr_roundtrip() {
 
 #[test]
 fn language_defaults_to_english_switches_to_spanish_and_persists_preferences() {
-    use crate::i18n::{AppPreferences, Language, load_preferences_from, save_preferences_to};
+    use crate::i18n::{Language, load_preferences_from, save_preferences_to};
     use crate::scene_panel::ScenePanelAction;
 
     let mut app = CelariApp::new_headless();
@@ -1434,8 +1432,9 @@ fn language_defaults_to_english_switches_to_spanish_and_persists_preferences() {
     let prefs_path = tmp_dir.join("preferences.json");
     assert_eq!(load_preferences_from(&prefs_path).language, Language::English);
 
-    let prefs = AppPreferences {
+    let prefs = crate::i18n::AppPreferences {
         language: Language::Spanish,
+        ..crate::i18n::AppPreferences::default()
     };
     save_preferences_to(&prefs_path, &prefs).expect("save preferences");
     assert_eq!(load_preferences_from(&prefs_path), prefs);
@@ -2230,7 +2229,7 @@ fn welcome_screen_renders_cleanly_in_egui_dark_and_light() {
     let mut populated = Project::new_default();
     populated.metadata.title = "Episode 01 — Opening Sequence".to_string();
 
-    for theme in [ThemeMode::GrafitoSuave, ThemeMode::ModoClaroNeutro] {
+    for theme in [ThemeMode::GrafitoSuave] {
         for is_populated in [false, true] {
             let mut app = CelariApp::new_headless_welcome();
             app.theme_mode = theme;
@@ -4808,4 +4807,444 @@ fn phase7_merge_drawing_default_object_toggle_j_and_close_unsaved_confirmation()
     app.request_quit(&ctx);
     assert!(app.allow_close);
     assert!(app.pending_transition.is_none());
+}
+
+#[test]
+fn preferences_legacy_json_loads_with_defaults_and_full_roundtrip() {
+    use crate::i18n::{Language, load_preferences_from, save_preferences_to};
+    use crate::tablet::PressureCurve;
+
+    let dir = temp_test_dir("legacy_prefs");
+    let path = dir.join("preferences.json");
+    std::fs::write(&path, r#"{"language":"Spanish"}"#).expect("write legacy prefs");
+
+    let loaded = load_preferences_from(&path);
+    assert_eq!(loaded.language, Language::Spanish);
+    assert_eq!(loaded.theme_mode, ThemeMode::GrafitoSuave);
+    assert!((loaded.ui_scale - 1.0).abs() < 1e-6);
+    assert!((loaded.inspector_width - 288.0).abs() < 1e-6);
+    assert_eq!(loaded.undo_limit, 200);
+    assert_eq!(loaded.tablet_curve, PressureCurve::Linear);
+    assert!(loaded.inspector_sections.style);
+    assert!(loaded.inspector_sections.transform);
+    assert!(!loaded.inspector_sections.align_order);
+
+    let mut modified = loaded.clone();
+    modified.ui_scale = 1.15;
+    modified.inspector_width = 320.0;
+    modified.default_object_drawing = true;
+    modified.tablet_curve = PressureCurve::Firm;
+    modified.invert_zoom_wheel = true;
+    modified.snap_tolerance_px = 12.0;
+    modified.onion_prev_frames = 4;
+    modified.onion_outlines_only = true;
+    modified.default_export_format = "webm".to_string();
+    modified.inspector_sections.align_order = true;
+
+    save_preferences_to(&path, &modified).expect("save full prefs");
+    let roundtrip = load_preferences_from(&path);
+    assert_eq!(roundtrip, modified);
+
+    // Legacy light-mode preference falls back cleanly to dark mode.
+    std::fs::write(&path, r#"{"theme_mode":"ModoClaroNeutro"}"#).expect("write light prefs");
+    assert_eq!(load_preferences_from(&path).theme_mode, ThemeMode::GrafitoSuave);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preferences_persist_theme_ui_scale_and_drawing_defaults() {
+    use crate::i18n::{AppPreferences, Language};
+    use crate::tablet::PressureCurve;
+
+    let mut app = CelariApp::new_headless();
+    let mut prefs = AppPreferences::default();
+    prefs.language = Language::Spanish;
+    prefs.ui_scale = 1.2;
+    prefs.undo_limit = 75;
+    prefs.default_object_drawing = true;
+    prefs.tablet_curve = PressureCurve::Soft;
+    prefs.default_pencil_smoothing = 0.72;
+    prefs.default_grid_size = 64.0;
+    prefs.snap_tolerance_px = 14.0;
+    prefs.invert_zoom_wheel = true;
+    prefs.onion_prev_frames = 5;
+    prefs.onion_outlines_only = true;
+    prefs.default_export_format = "png-seq".to_string();
+
+    app.apply_preferences(prefs.clone());
+    assert_eq!(app.language, Language::Spanish);
+    assert_eq!(app.theme_mode, ThemeMode::GrafitoSuave);
+    assert!((app.prefs.ui_scale - 1.2).abs() < 1e-6);
+    assert_eq!(app.history.max_undo(), Some(75));
+    assert!(app.tools.settings.object_drawing);
+    assert_eq!(app.tools.settings.tablet_settings.pressure_curve, PressureCurve::Soft);
+    assert!((app.tools.settings.pencil_config.smoothing - 0.72).abs() < 1e-6);
+    assert!((app.tools.snap.grid_size - 64.0).abs() < 1e-6);
+    assert!((app.stage.snap_tolerance_px - 14.0).abs() < 1e-6);
+    assert!(app.stage.invert_zoom_wheel);
+    assert_eq!(app.onion_skin.prev_frames, 5);
+    assert!(app.onion_skin.outlines_only);
+    assert_eq!(
+        app.export_dialog.mode,
+        crate::export_dialog::ExportModeChoice::PngSequenceWav
+    );
+
+    // CommandHistory limit trimming keeps dirty state intact.
+    use celari_model::AddLayerCommand;
+    use celari_model::timeline::Layer;
+    app.history.set_max_undo(Some(2));
+    app.history.mark_saved();
+    let scene_id = app.project.scenes[0].id;
+    for i in 0..4u8 {
+        let layer = Layer::new_default(format!("Layer {i}"));
+        let cmd = AddLayerCommand::new(scene_id, layer, None);
+        app.history.execute(Box::new(cmd), &mut app.project).unwrap();
+    }
+    assert_eq!(app.history.undo_len(), 2);
+    assert!(app.history.is_dirty());
+}
+
+#[test]
+fn shortcuts_catalog_search_filters_by_action_and_key() {
+    use crate::i18n::Language;
+    use crate::shortcuts::filter_shortcuts;
+
+    let by_key = filter_shortcuts("Ctrl+B", Language::Spanish);
+    assert!(by_key.iter().any(|e| e.keys == "Ctrl+B"));
+
+    let by_es = filter_shortcuts("degradado", Language::Spanish);
+    assert!(by_es.iter().any(|e| e.keys == "F"));
+
+    let by_j = filter_shortcuts("J", Language::English);
+    assert!(by_j.iter().any(|e| e.keys == "J"));
+    assert!(by_j.iter().any(|e| e.keys == "Ctrl+J"));
+
+    let empty = filter_shortcuts("no_such_shortcut_xyz", Language::English);
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn blend_mode_label_returns_localized_strings_for_all_variants() {
+    use crate::i18n::Language;
+    use crate::inspector::blend_mode_label;
+    use celari_model::project::BlendMode;
+
+    for mode in [
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Add,
+        BlendMode::Overlay,
+        BlendMode::Darken,
+        BlendMode::Lighten,
+    ] {
+        let en = blend_mode_label(mode, Language::English);
+        let es = blend_mode_label(mode, Language::Spanish);
+        assert!(!en.is_empty());
+        assert!(!es.is_empty());
+        if mode != BlendMode::Normal {
+            assert_ne!(en, es, "expected localized Spanish label for {mode:?}");
+        }
+    }
+    assert_eq!(blend_mode_label(BlendMode::Multiply, Language::Spanish), "Multiplicar");
+    assert_eq!(blend_mode_label(BlendMode::Screen, Language::Spanish), "Trama");
+    assert_eq!(blend_mode_label(BlendMode::Overlay, Language::Spanish), "Superponer");
+}
+
+#[test]
+fn inspector_transform_wh_aspect_lock_and_skew_update_with_undo() {
+    use crate::inspector::apply_transform_wh_update;
+    use celari_model::elements::Transform2D;
+    use celari_model::{UpdateElementTransformCommand};
+
+    let mut tr = Transform2D::IDENTITY;
+    let local_bb = kurbo::Rect::new(-50.0, -25.0, 50.0, 25.0); // 100×50
+
+    // Locked aspect: doubling W doubles H too.
+    apply_transform_wh_update(&mut tr, local_bb, Some(200.0), None, true);
+    assert!((tr.scale_x - 2.0).abs() < 1e-6);
+    assert!((tr.scale_y - 2.0).abs() < 1e-6);
+
+    // Unlocked aspect: changing H leaves scale_x untouched.
+    apply_transform_wh_update(&mut tr, local_bb, None, Some(150.0), false);
+    assert!((tr.scale_x - 2.0).abs() < 1e-6);
+    assert!((tr.scale_y - 3.0).abs() < 1e-6);
+
+    // Skew & Undo via UpdateElementTransformCommand on a real shape.
+    let mut app = CelariApp::new_headless();
+    app.tools.active_tool = ToolKind::Rectangle;
+    let tol = 4.0;
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        tol,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools.on_pointer_drag(Point::new(200.0, 150.0), false, &mut app.project, 0, 0, 0, 0.05);
+    app.tools.on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0).unwrap();
+
+    let id = app.tools.selected_ids[0];
+    let scene_id = app.project.scenes[0].id;
+    let layer_id = app.project.scenes[0].timeline.layers[0].id;
+    let orig_tr = *app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+        .transform()
+        .unwrap();
+
+    let mut next_tr = orig_tr;
+    next_tr.scale_x = 1.5;
+    next_tr.skew_x = 15.0_f64.to_radians().tan();
+    app.history
+        .execute(
+            Box::new(UpdateElementTransformCommand::new(scene_id, layer_id, 0, id, next_tr)),
+            &mut app.project,
+        )
+        .unwrap();
+
+    let after_tr = *app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+        .transform()
+        .unwrap();
+    assert!((after_tr.skew_x.atan().to_degrees() - 15.0).abs() < 1e-4);
+
+    app.history.undo(&mut app.project).unwrap();
+    let undone_tr = *app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+        .transform()
+        .unwrap();
+    assert!(undone_tr.skew_x.abs() < 1e-6);
+}
+
+#[test]
+fn merge_selection_double_click_selects_connected_edges() {
+    use celari_model::elements::{
+        FillRule, FillStyle, SerializableBezPath, StrokeStyle, Transform2D, VectorGroup,
+        VectorShape,
+    };
+    use celari_model::{AddElementCommand, ElementId};
+    use kurbo::BezPath;
+
+    let mut app = CelariApp::new_headless();
+    let scene_id = app.project.scenes[0].id;
+    let layer_id = app.project.scenes[0].timeline.layers[0].id;
+
+    let add_stroke = |app: &mut CelariApp, p0: Point, p1: Point| -> ElementId {
+        let mut bp = BezPath::new();
+        bp.move_to(p0);
+        bp.line_to(p1);
+        let id = ElementId::new();
+        let g = VectorGroup {
+            id,
+            shapes: vec![VectorShape {
+                id: ElementId::new(),
+                path: SerializableBezPath::from(&bp),
+                fill: None,
+                stroke: Some(StrokeStyle::new(
+                    ColorRef::Literal(ColorRgba8::BLACK),
+                    3.0,
+                )),
+                fill_rule: FillRule::NonZero,
+            }],
+            transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
+        };
+        app.history
+            .execute(
+                Box::new(AddElementCommand::new(
+                    scene_id,
+                    layer_id,
+                    0,
+                    DisplayElement::VectorObject(g),
+                )),
+                &mut app.project,
+            )
+            .unwrap();
+        id
+    };
+
+    // Connected chain of 3 strokes + 1 disconnected stroke far away.
+    let s1 = add_stroke(&mut app, Point::new(100.0, 100.0), Point::new(200.0, 100.0));
+    let s2 = add_stroke(&mut app, Point::new(200.0, 100.0), Point::new(200.0, 200.0));
+    let s3 = add_stroke(&mut app, Point::new(200.0, 200.0), Point::new(100.0, 200.0));
+    let s_far = add_stroke(&mut app, Point::new(500.0, 500.0), Point::new(600.0, 500.0));
+
+    let hit = app
+        .tools
+        .select_merge_connected_at(Point::new(150.0, 100.0), 8.0, &app.project, 0, 0, 0);
+    assert!(hit);
+    assert!(app.tools.selected_ids.contains(&s1));
+    assert!(app.tools.selected_ids.contains(&s2));
+    assert!(app.tools.selected_ids.contains(&s3));
+    assert!(!app.tools.selected_ids.contains(&s_far));
+    assert_eq!(app.tools.selected_ids.len(), 3);
+
+    // Add a filled Merge rect touching the 3 strokes; double-clicking fill selects fill + touching strokes.
+    let mut rect_bp = BezPath::new();
+    rect_bp.move_to(Point::new(100.0, 100.0));
+    rect_bp.line_to(Point::new(200.0, 100.0));
+    rect_bp.line_to(Point::new(200.0, 200.0));
+    rect_bp.line_to(Point::new(100.0, 200.0));
+    rect_bp.close_path();
+    let fill_id = ElementId::new();
+    let fill_g = VectorGroup {
+        id: fill_id,
+        shapes: vec![VectorShape {
+            id: ElementId::new(),
+            path: SerializableBezPath::from(&rect_bp),
+            fill: Some(FillStyle::Solid(ColorRef::Literal(ColorRgba8::new(
+                220, 120, 60, 255,
+            )))),
+            stroke: None,
+            fill_rule: FillRule::NonZero,
+        }],
+        transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
+    };
+    app.history
+        .execute(
+            Box::new(AddElementCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                DisplayElement::VectorObject(fill_g),
+            )),
+            &mut app.project,
+        )
+        .unwrap();
+
+    let hit_fill = app
+        .tools
+        .select_merge_connected_at(Point::new(150.0, 150.0), 8.0, &app.project, 0, 0, 0);
+    assert!(hit_fill);
+    assert!(app.tools.selected_ids.contains(&fill_id));
+    assert!(app.tools.selected_ids.contains(&s1));
+    assert!(app.tools.selected_ids.contains(&s2));
+    assert!(app.tools.selected_ids.contains(&s3));
+    assert!(!app.tools.selected_ids.contains(&s_far));
+}
+
+#[test]
+fn stage_cursor_hint_reflects_active_tool_and_handles() {
+    use crate::tools::StageCursorHint;
+
+    let mut app = CelariApp::new_headless();
+    let tol = 8.0;
+
+    // Text tool -> TextBeam cursor.
+    app.tools.active_tool = ToolKind::Text;
+    assert_eq!(
+        app.tools
+            .hover_cursor_hint(Point::new(50.0, 50.0), tol, &app.project, 0, 0, 0),
+        StageCursorHint::TextBeam
+    );
+
+    // Draw a rectangle (100,100)-(200,150) and keep it selected.
+    app.tools.active_tool = ToolKind::Rectangle;
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        tol,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(200.0, 150.0), false, &mut app.project, 0, 0, 0, 0.05);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+
+    // Selection over selected shape interior -> Move cursor.
+    app.tools.active_tool = ToolKind::Selection;
+    assert_eq!(
+        app.tools
+            .hover_cursor_hint(Point::new(150.0, 125.0), tol, &app.project, 0, 0, 0),
+        StageCursorHint::Move
+    );
+
+    // FreeTransform over rotate / corner handles.
+    app.tools.active_tool = ToolKind::FreeTransform;
+    let ov = app.tools.build_overlay(&app.project, 0, 0, 0);
+    let ft = ov.free_transform.expect("free transform overlay");
+    assert_eq!(
+        app.tools
+            .hover_cursor_hint(ft.rotate_handle_world, tol, &app.project, 0, 0, 0),
+        StageCursorHint::Rotate
+    );
+    assert_eq!(
+        app.tools
+            .hover_cursor_hint(ft.corners_world[0], tol, &app.project, 0, 0, 0),
+        StageCursorHint::ResizeNwSe
+    );
+    assert_eq!(
+        app.tools
+            .hover_cursor_hint(ft.corners_world[1], tol, &app.project, 0, 0, 0),
+        StageCursorHint::ResizeNeSw
+    );
+}
+
+#[test]
+fn settings_dialog_renders_all_tabs_within_expected_bounds() {
+    use crate::app::SettingsTab;
+    use crate::i18n::Language;
+
+    let mut app = CelariApp::new_headless();
+    app.language = Language::Spanish;
+    app.settings_open = true;
+
+    let tabs = [
+        SettingsTab::General,
+        SettingsTab::Drawing,
+        SettingsTab::Stage,
+        SettingsTab::Animation,
+        SettingsTab::Performance,
+        SettingsTab::Shortcuts,
+    ];
+
+    for tab in tabs {
+        app.settings_tab = tab;
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+                app.show_ui(ui);
+            });
+            out.textures_delta.clear();
+        }
+        let area_rect = ctx.memory(|m| m.area_rect(egui::Id::NULL.with("celari_settings_window")));
+        if let Some(rect) = area_rect {
+            assert!(
+                (600.0..=720.0).contains(&rect.width()),
+                "Settings tab {tab:?} rendered with unexpected width {:.1} (expected 600..=720)",
+                rect.width()
+            );
+        }
+    }
 }

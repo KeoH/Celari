@@ -1,24 +1,23 @@
-//! Visual design system for Celari: Grafito Suave (default dark) & Modo Claro Neutro.
+//! Visual design system for Celari: Grafito Suave (dark studio theme).
 
 use crate::i18n::Language;
 use celari_model::ColorRgba8;
 use egui::epaint::{CornerRadius, Shadow};
 use egui::{Color32, Context, Stroke, Visuals};
 
-/// Available UI theme modes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+use serde::{Deserialize, Serialize};
+
+/// Available UI theme modes (dark-only: Soft Graphite).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeMode {
     #[default]
+    #[serde(alias = "ModoClaroNeutro")]
     GrafitoSuave,
-    ModoClaroNeutro,
 }
 
 impl ThemeMode {
     pub fn toggle(self) -> Self {
-        match self {
-            Self::GrafitoSuave => Self::ModoClaroNeutro,
-            Self::ModoClaroNeutro => Self::GrafitoSuave,
-        }
+        Self::GrafitoSuave
     }
 
     pub fn label(self) -> &'static str {
@@ -26,17 +25,11 @@ impl ThemeMode {
     }
 
     pub fn label_for(self, lang: Language) -> &'static str {
-        match self {
-            Self::GrafitoSuave => lang.t("Soft Graphite", "Grafito Suave"),
-            Self::ModoClaroNeutro => lang.t("Neutral Light", "Modo Claro Neutro"),
-        }
+        lang.t("Soft Graphite", "Grafito Suave")
     }
 
     pub fn tokens(self) -> ThemeTokens {
-        match self {
-            Self::GrafitoSuave => ThemeTokens::grafito_suave(),
-            Self::ModoClaroNeutro => ThemeTokens::claro_neutro(),
-        }
+        ThemeTokens::grafito_suave()
     }
 }
 
@@ -82,51 +75,20 @@ impl ThemeTokens {
         }
     }
 
-    /// High-daylight neutral light theme: Modo Claro Neutro.
-    pub const fn claro_neutro() -> Self {
-        Self {
-            mode: ThemeMode::ModoClaroNeutro,
-            bg_canvas: Color32::from_rgb(0xE6, 0xE8, 0xEC),
-            bg_panel: Color32::from_rgb(0xF5, 0xF6, 0xF8),
-            bg_elevated: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            bg_hover: Color32::from_rgb(0xEB, 0xEE, 0xF2),
-            text_primary: Color32::from_rgb(0x18, 0x1B, 0x22),
-            text_secondary: Color32::from_rgb(0x52, 0x58, 0x66),
-            text_muted: Color32::from_rgb(0x8B, 0x92, 0xA2),
-            border_subtle: Color32::from_rgba_premultiplied(2, 2, 3, 20),
-            accent: Color32::from_rgb(0xD9, 0x77, 0x36),
-            tween_band: Color32::from_rgba_premultiplied(16, 16, 39, 41),
-            tween_accent: Color32::from_rgb(0x63, 0x66, 0xF1),
-            audio_wave: Color32::from_rgb(0x0D, 0x94, 0x88),
-            onion_prev: Color32::from_rgb(0xE0, 0x5A, 0x6D),
-            onion_next: Color32::from_rgb(0x34, 0xB3, 0x8A),
-        }
-    }
-
     /// Converts `border_subtle` to unmultiplied subtle divider color.
     pub fn divider_color(&self) -> Color32 {
-        match self.mode {
-            ThemeMode::GrafitoSuave => Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-            ThemeMode::ModoClaroNeutro => Color32::from_rgba_unmultiplied(24, 27, 34, 21),
-        }
+        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
     }
 
-    /// Translucent classic tween band fill (`#818CF8` / `#6366F1` at 16% alpha).
+    /// Translucent classic tween band fill (`#818CF8` at 16% alpha).
     pub fn tween_band_fill(&self) -> Color32 {
-        match self.mode {
-            ThemeMode::GrafitoSuave => Color32::from_rgba_unmultiplied(129, 140, 248, 41),
-            ThemeMode::ModoClaroNeutro => Color32::from_rgba_unmultiplied(99, 102, 241, 41),
-        }
+        Color32::from_rgba_unmultiplied(129, 140, 248, 41)
     }
 
     /// Converts semantic tokens into `egui::Visuals`.
     pub fn to_visuals(&self) -> Visuals {
-        let is_dark = self.mode == ThemeMode::GrafitoSuave;
-        let mut visuals = if is_dark {
-            Visuals::dark()
-        } else {
-            Visuals::light()
-        };
+        let is_dark = true;
+        let mut visuals = Visuals::dark();
 
         let divider = self.divider_color();
         let radius_sm = CornerRadius::same(6);
@@ -201,10 +163,7 @@ impl ThemeTokens {
 
     /// Applies the theme visuals and clean 4px-grid spacing to an `egui::Context`.
     pub fn apply(&self, ctx: &Context) {
-        let egui_theme = match self.mode {
-            ThemeMode::GrafitoSuave => egui::Theme::Dark,
-            ThemeMode::ModoClaroNeutro => egui::Theme::Light,
-        };
+        let egui_theme = egui::Theme::Dark;
         ctx.set_theme(egui_theme);
         let mut style = (*ctx.style_of(egui_theme)).clone();
         style.visuals = self.to_visuals();

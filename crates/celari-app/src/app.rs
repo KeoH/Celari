@@ -17,8 +17,8 @@ use celari_model::elements::{
 use celari_model::eval_types::OnionSkinConfig;
 use celari_model::ids::{AudioAssetId, BitmapAssetId, ElementId, ExternalLibraryId, SymbolId};
 use celari_model::project::{
-    AudioAssetMeta, BitmapAssetMeta, BlendMode, ExternalLibraryRef, Project, ProjectMetadata,
-    StageSettings,
+    AudioAssetMeta, BitmapAssetMeta, BlendMode, ColorRgba8, ExternalLibraryRef, Project,
+    ProjectMetadata, StageSettings,
 };
 use celari_model::timeline::{Keyframe, KeyframeContent, Layer, LayerKind};
 use celari_model::{
@@ -62,8 +62,11 @@ use crate::inspector::{
 };
 use crate::recent_projects::RecentProjectsStore;
 use crate::scene_panel::{ScenePanel, ScenePanelAction};
-use crate::shortcuts::{ShortcutAction, ToolKind, collect_frame_shortcuts};
-use crate::stage::{StageContextAction, StageViewport};
+use crate::shortcuts::{
+    ShortcutAction, ShortcutCategory, ToolKind, collect_frame_shortcuts, filter_shortcuts,
+};
+use crate::stage::{StageContextAction, StageViewport, SymbolParentContext};
+use crate::tablet::PressureCurve;
 use crate::theme::{ThemeMode, ThemeTokens};
 use crate::timeline_ui::TimelinePanel;
 use crate::tools::ToolController;
@@ -412,6 +415,18 @@ pub struct SymbolEditEntry {
     pub instance_transform: celari_model::Transform2D,
 }
 
+/// Active category tab inside the 2-column Preferences dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Drawing,
+    Stage,
+    Animation,
+    Performance,
+    Shortcuts,
+}
+
 /// Complete Alpha 1 Celari desktop application state.
 pub struct CelariApp {
     pub has_active_project: bool,
@@ -425,6 +440,12 @@ pub struct CelariApp {
     pub onion_skin: OnionSkinConfig,
     pub theme_mode: ThemeMode,
     pub language: Language,
+    pub prefs: AppPreferences,
+    pub settings_tab: SettingsTab,
+    pub shortcuts_search: String,
+    ffmpeg_check_status: Option<Result<String, String>>,
+    applied_ui_scale: f32,
+    last_autosave: Instant,
     pub focus_mode: bool,
     pub show_toolbar: bool,
     pub show_timeline: bool,
@@ -462,15 +483,19 @@ pub struct CelariApp {
 impl CelariApp {
     /// Initializes `CelariApp` inside `eframe`, starting on the Welcome / Recent Projects screen.
     pub fn new(cc: &eframe::CreationContext<'_>, recovery_slot: Option<RecoverySlot>) -> Self {
+        let prefs = load_preferences();
         let project = Project::new_default();
-        let wgpu_state = cc.wgpu_render_state.as_ref();
+        let wgpu_state = if prefs.prefer_gpu {
+            cc.wgpu_render_state.as_ref()
+        } else {
+            None
+        };
         let stage = StageViewport::new(wgpu_state, project.settings.width, project.settings.height);
         let audio_engine = AudioEngine::start_or_headless(&project.settings);
 
         let mut app = Self::from_parts(project, AssetStore::new(), stage, audio_engine, recovery_slot);
-        let prefs = load_preferences();
-        app.language = prefs.language;
         app.persist_preferences = true;
+        app.apply_preferences(prefs);
         app.has_active_project = false;
         app.recent_projects = RecentProjectsStore::load_default();
         let recovery_dir = std::env::temp_dir().join("celari_recovery");
@@ -478,6 +503,9 @@ impl CelariApp {
         app.sync_recovery_snapshot();
         app.theme_mode.tokens().apply(&cc.egui_ctx);
         app.theme_applied = Some(app.theme_mode);
+        let zoom = app.prefs.ui_scale.clamp(0.9, 1.3);
+        cc.egui_ctx.set_zoom_factor(zoom);
+        app.applied_ui_scale = zoom;
         app
     }
 
@@ -498,13 +526,119 @@ impl CelariApp {
         app
     }
 
-    /// Updates the active UI language and persists it when running in desktop GUI mode.
+    /// Updates the active UI language and persists preferences when running in desktop GUI mode.
     pub fn set_language(&mut self, language: Language) {
-        if self.language != language {
+        if self.language != language || self.prefs.language != language {
             self.language = language;
-            if self.persist_preferences {
-                save_preferences(&AppPreferences { language });
-            }
+            self.prefs.language = language;
+            self.save_current_preferences();
+        }
+    }
+
+    /// Updates the active theme mode and persists preferences when running in desktop GUI mode.
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) {
+        if self.theme_mode != mode || self.prefs.theme_mode != mode {
+            self.theme_mode = mode;
+            self.prefs.theme_mode = mode;
+            self.save_current_preferences();
+        }
+    }
+
+    /// Applies all fields of `prefs` onto the live application state.
+    pub fn apply_preferences(&mut self, mut prefs: AppPreferences) {
+        prefs.ui_scale = prefs.ui_scale.clamp(0.9, 1.3);
+        prefs.inspector_width = prefs.inspector_width.clamp(276.0, 360.0);
+        prefs.undo_limit = prefs.undo_limit.clamp(50, 1000);
+        prefs.tablet_min_pressure = prefs.tablet_min_pressure.clamp(0.0, 0.95);
+        prefs.tablet_max_pressure = prefs
+            .tablet_max_pressure
+            .clamp(prefs.tablet_min_pressure + 0.05, 1.0);
+        prefs.default_pencil_smoothing = prefs.default_pencil_smoothing.clamp(0.0, 0.95);
+        prefs.default_brush_smoothing = prefs.default_brush_smoothing.clamp(0.0, 0.95);
+        prefs.default_grid_size = prefs.default_grid_size.clamp(4.0, 256.0);
+        prefs.snap_tolerance_px = prefs.snap_tolerance_px.clamp(2.0, 24.0);
+        prefs.onion_base_opacity = prefs.onion_base_opacity.clamp(0.05, 1.0);
+
+        self.language = prefs.language;
+        self.theme_mode = prefs.theme_mode;
+        if prefs.remember_panels {
+            self.show_toolbar = prefs.show_toolbar;
+            self.show_timeline = prefs.show_timeline;
+            self.show_properties = prefs.show_properties;
+            self.show_library = prefs.show_library;
+        }
+        self.history.set_max_undo(Some(prefs.undo_limit));
+
+        // Drawing & Tablet defaults
+        self.tools.settings.object_drawing = prefs.default_object_drawing;
+        self.tools.settings.tablet_settings.pressure_curve = prefs.tablet_curve;
+        self.tools.settings.tablet_settings.min_pressure = prefs.tablet_min_pressure;
+        self.tools.settings.tablet_settings.max_pressure = prefs.tablet_max_pressure;
+        self.tools.settings.tablet_settings.use_tilt = prefs.tablet_use_tilt;
+        self.tools.settings.tablet_settings.auto_eraser_tip = prefs.tablet_auto_eraser_tip;
+        self.tools.settings.pencil_config.smoothing = prefs.default_pencil_smoothing;
+        self.tools.settings.auto_close_pencil = prefs.default_pencil_auto_close;
+        self.tools.settings.pencil_close_distance = prefs.default_pencil_close_dist;
+        self.tools.settings.brush_config.smoothing = prefs.default_brush_smoothing;
+
+        // Stage & Snapping defaults
+        self.tools.snap.grid_size = prefs.default_grid_size;
+        self.tools.snap.show_grid = prefs.show_grid_on_start;
+        self.tools.snap.show_rulers = prefs.show_rulers_on_start;
+        self.tools.snap.snap_to_grid = prefs.snap_to_grid_on_start;
+        self.tools.snap.snap_to_guides = prefs.snap_to_guides_on_start;
+        self.tools.snap.snap_to_objects = prefs.snap_to_objects_on_start;
+        self.tools.snap.snap_to_stage = prefs.snap_to_stage_on_start;
+        self.stage.snap_tolerance_px = prefs.snap_tolerance_px;
+        self.stage.invert_zoom_wheel = prefs.invert_zoom_wheel;
+        self.stage.clip_to_stage = prefs.clip_to_stage_on_start;
+
+        // Onion Skin defaults
+        self.onion_skin.prev_frames = prefs.onion_prev_frames;
+        self.onion_skin.next_frames = prefs.onion_next_frames;
+        self.onion_skin.base_opacity = prefs.onion_base_opacity;
+        self.onion_skin.outlines_only = prefs.onion_outlines_only;
+        self.onion_skin.prev_tint = ColorRgba8::new(
+            prefs.onion_prev_rgb[0],
+            prefs.onion_prev_rgb[1],
+            prefs.onion_prev_rgb[2],
+            0x42,
+        );
+        self.onion_skin.next_tint = ColorRgba8::new(
+            prefs.onion_next_rgb[0],
+            prefs.onion_next_rgb[1],
+            prefs.onion_next_rgb[2],
+            0x3D,
+        );
+
+        // Export defaults
+        self.export_dialog.apply_preference_defaults(
+            &prefs.default_export_format,
+            prefs.default_export_transparent_png,
+            prefs.ffmpeg_path.clone(),
+            prefs.prefer_gpu,
+        );
+
+        self.inspector_panel.sections = prefs.inspector_sections.clone();
+        self.prefs = prefs;
+    }
+
+    /// Synchronizes live runtime fields from `self.prefs` and persists to disk if enabled.
+    pub fn save_current_preferences(&mut self) {
+        if self.prefs.remember_panels {
+            self.prefs.show_toolbar = self.show_toolbar;
+            self.prefs.show_timeline = self.show_timeline;
+            self.prefs.show_properties = self.show_properties;
+            self.prefs.show_library = self.show_library;
+        }
+        self.prefs.inspector_sections = self.inspector_panel.sections.clone();
+        self.language = self.prefs.language;
+        self.theme_mode = self.prefs.theme_mode;
+        self.history.set_max_undo(Some(self.prefs.undo_limit));
+        self.stage.snap_tolerance_px = self.prefs.snap_tolerance_px.clamp(2.0, 24.0);
+        self.stage.invert_zoom_wheel = self.prefs.invert_zoom_wheel;
+        if self.persist_preferences {
+            save_preferences(&self.prefs);
         }
     }
 
@@ -532,6 +666,12 @@ impl CelariApp {
             onion_skin: OnionSkinConfig::default(),
             theme_mode: ThemeMode::GrafitoSuave,
             language: Language::default(),
+            prefs: AppPreferences::default(),
+            settings_tab: SettingsTab::General,
+            shortcuts_search: String::new(),
+            ffmpeg_check_status: None,
+            applied_ui_scale: 1.0,
+            last_autosave: Instant::now(),
             focus_mode: false,
             show_toolbar: true,
             show_timeline: true,
@@ -2515,7 +2655,14 @@ impl CelariApp {
         match transition {
             PendingProjectTransition::GoWelcome => self.close_project_to_welcome(),
             PendingProjectTransition::OpenNewProjectDialog => {
-                self.document_dialog.open_for_new_project(self.language);
+                self.document_dialog.open_for_new_project_with_defaults(
+                    self.language,
+                    self.prefs.default_new_width,
+                    self.prefs.default_new_height,
+                    self.prefs.default_new_fps_num,
+                    self.prefs.default_new_fps_den,
+                    self.prefs.clip_to_stage_on_start,
+                );
             }
             PendingProjectTransition::OpenProjectDialog => self.open_project_dialog(),
             PendingProjectTransition::OpenRecentPath(path) => {
@@ -3368,7 +3515,7 @@ impl CelariApp {
 
                     ui.add_space(4.0);
 
-                    // 2. Classic menu bar items (File, Edit, View, Settings)
+                    // 2. Classic menu bar items (File, Edit, View)
                     self.show_menu_bar_items(ui, &ctx, tokens);
 
                     if self.has_active_project {
@@ -3473,7 +3620,7 @@ impl CelariApp {
                             vec2(26.0, 26.0),
                             true,
                             self.settings_open,
-                            lang.t("Settings", "Configuración"),
+                            lang.t("Preferences", "Preferencias"),
                             |painter, center, color| paint_settings_icon(painter, center, color),
                         ) {
                             self.settings_open = !self.settings_open;
@@ -3705,6 +3852,11 @@ impl CelariApp {
                             ui.close();
                         }
                     });
+                    ui.separator();
+                    if menu_row_button(ui, lang.t("Preferences...", "Preferencias..."), "") {
+                        self.settings_open = true;
+                        ui.close();
+                    }
                     ui.separator();
                     if menu_row_button(ui, lang.t("Quit", "Salir"), "Alt+F4") {
                         self.request_quit(&ctx);
@@ -4270,62 +4422,6 @@ impl CelariApp {
                     });
                 },
             );
-
-            // --- SETTINGS / CONFIGURACIÓN ---
-            ui.menu_button(
-                RichText::new(lang.t("Settings", "Configuración"))
-                    .size(12.5)
-                    .color(tokens.text_primary),
-                |ui| {
-                    ui.set_min_width(220.0);
-                    ui.label(
-                        RichText::new(lang.t("Interface Theme", "Tema de interfaz"))
-                            .size(11.0)
-                            .color(tokens.text_muted),
-                    );
-                    if ui
-                        .radio_value(
-                            &mut self.theme_mode,
-                            ThemeMode::GrafitoSuave,
-                            lang.t("Soft Graphite (Dark)", "Grafito Suave (Oscuro)"),
-                        )
-                        .clicked()
-                    {
-                        ui.close();
-                    }
-                    if ui
-                        .radio_value(
-                            &mut self.theme_mode,
-                            ThemeMode::ModoClaroNeutro,
-                            lang.t("Neutral Light (Light)", "Modo Claro Neutro (Claro)"),
-                        )
-                        .clicked()
-                    {
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.label(
-                        RichText::new(lang.t("Language", "Idioma"))
-                            .size(11.0)
-                            .color(tokens.text_muted),
-                    );
-                    for option in Language::ALL {
-                        let mut selected = self.language;
-                        if ui
-                            .radio_value(&mut selected, option, option.native_name())
-                            .clicked()
-                        {
-                            self.set_language(option);
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    if menu_row_button(ui, lang.t("Preferences...", "Preferencias..."), "") {
-                        self.settings_open = true;
-                        ui.close();
-                    }
-                },
-            );
     }
 
     fn show_settings_dialog(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
@@ -4334,102 +4430,792 @@ impl CelariApp {
         }
         let lang = self.language;
         let mut open = self.settings_open;
-        egui::Window::new(lang.t("Settings", "Configuración"))
+        let mut changed = false;
+        let mut reset_defaults = false;
+        let mut reset_layout = false;
+
+        const WIN_CONTENT_W: f32 = 660.0;
+        const SIDEBAR_INNER_W: f32 = 148.0;
+        const GAP_W: f32 = 10.0;
+        const RIGHT_W: f32 = WIN_CONTENT_W - (SIDEBAR_INNER_W + 12.0) - GAP_W;
+        const BODY_H: f32 = 388.0;
+
+        egui::Window::new(lang.t("Preferences", "Preferencias"))
             .id(egui::Id::NULL.with("celari_settings_window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(360.0)
+            .auto_sized()
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(344.0);
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(lang.t("Appearance", "Apariencia"))
-                        .strong()
-                        .size(13.0)
-                        .color(tokens.text_primary),
-                );
-                ui.add_space(4.0);
-                ui.radio_value(
-                    &mut self.theme_mode,
-                    ThemeMode::GrafitoSuave,
-                    lang.t("Soft Graphite (Dark)", "Grafito Suave (Oscuro)"),
-                );
-                ui.radio_value(
-                    &mut self.theme_mode,
-                    ThemeMode::ModoClaroNeutro,
-                    lang.t("Neutral Light (Light)", "Modo Claro Neutro (Claro)"),
-                );
+                ui.set_width(WIN_CONTENT_W);
+                let divider = tokens.divider_color();
+                ui.horizontal_top(|ui| {
+                    // Left category sidebar (160 px outer, 148 px inner)
+                    egui::Frame::NONE
+                        .fill(tokens.bg_elevated)
+                        .corner_radius(CornerRadius::same(6))
+                        .stroke(Stroke::new(1.0, divider))
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(SIDEBAR_INNER_W);
+                                ui.set_min_height(BODY_H - 12.0);
+                                let tabs = [
+                                    (SettingsTab::General, lang.t("General", "General")),
+                                    (
+                                        SettingsTab::Drawing,
+                                        lang.t("Drawing & Tablet", "Dibujo y Tableta"),
+                                    ),
+                                    (SettingsTab::Stage, lang.t("Stage", "Escenario")),
+                                    (SettingsTab::Animation, lang.t("Animation", "Animación")),
+                                    (
+                                        SettingsTab::Performance,
+                                        lang.t("Performance", "Rendimiento"),
+                                    ),
+                                    (SettingsTab::Shortcuts, lang.t("Shortcuts", "Atajos")),
+                                ];
+                                for (tab, label) in tabs {
+                                    let selected = self.settings_tab == tab;
+                                    let btn = egui::Button::new(
+                                        RichText::new(label)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(if selected {
+                                                tokens.accent
+                                            } else {
+                                                tokens.text_primary
+                                            }),
+                                    )
+                                    .selected(selected)
+                                    .min_size(vec2(SIDEBAR_INNER_W, 28.0));
+                                    if ui
+                                        .with_layout(
+                                            egui::Layout::top_down_justified(egui::Align::LEFT),
+                                            |ui| ui.add(btn),
+                                        )
+                                        .inner
+                                        .clicked()
+                                    {
+                                        self.settings_tab = tab;
+                                    }
+                                    ui.add_space(2.0);
+                                }
+                            });
+                        });
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
+                    ui.add_space(GAP_W);
 
-                ui.label(
-                    RichText::new(lang.t("Language", "Idioma"))
-                        .strong()
-                        .size(13.0)
-                        .color(tokens.text_primary),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    for option in Language::ALL {
-                        let mut selected = self.language;
-                        if ui
-                            .radio_value(&mut selected, option, option.native_name())
-                            .clicked()
-                        {
-                            self.set_language(option);
-                        }
-                    }
+                    // Right scrollable pane
+                    ui.vertical(|ui| {
+                        ui.set_width(RIGHT_W);
+                        ui.set_max_width(RIGHT_W);
+                        ui.set_min_height(BODY_H);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("celari_settings_scroll", self.settings_tab as u8))
+                            .max_height(BODY_H)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(RIGHT_W - 14.0);
+                                match self.settings_tab {
+                                    SettingsTab::General => {
+                                        settings_heading(ui, tokens, lang.t("Appearance", "Apariencia"));
+                                        ui.horizontal(|ui| {
+                                            ui.label(lang.t("Language:", "Idioma:"));
+                                            for option in Language::ALL {
+                                                changed |= ui
+                                                    .radio_value(
+                                                        &mut self.prefs.language,
+                                                        option,
+                                                        option.native_name(),
+                                                    )
+                                                    .changed();
+                                            }
+                                        });
+                                        let mut scale_pct = self.prefs.ui_scale * 100.0;
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut scale_pct, 90.0..=130.0)
+                                                    .step_by(5.0)
+                                                    .suffix("%")
+                                                    .text(lang.t("UI Scale", "Escala de interfaz")),
+                                            )
+                                            .changed()
+                                        {
+                                            self.prefs.ui_scale = scale_pct / 100.0;
+                                            changed = true;
+                                        }
+
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                        settings_heading(ui, tokens, lang.t("Workspace Panels", "Paneles"));
+                                        changed |= ui
+                                            .checkbox(
+                                                &mut self.prefs.remember_panels,
+                                                lang.t("Remember panel visibility", "Recordar paneles visibles"),
+                                            )
+                                            .changed();
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui
+                                                .checkbox(&mut self.show_toolbar, lang.t("Toolbar", "Herramientas"))
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                            let mut tl_vis = self.show_timeline;
+                                            if ui
+                                                .checkbox(&mut tl_vis, lang.t("Timeline", "Línea de tiempo"))
+                                                .changed()
+                                            {
+                                                self.set_timeline_visible(tl_vis);
+                                                changed = true;
+                                            }
+                                            if ui
+                                                .checkbox(&mut self.show_properties, lang.t("Properties", "Propiedades"))
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                            if ui
+                                                .checkbox(&mut self.show_library, lang.t("Library", "Biblioteca"))
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                        });
+                                        if ui.small_button(lang.t("Reset Layout", "Restablecer diseño")).clicked() {
+                                            reset_layout = true;
+                                        }
+
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                        settings_heading(ui, tokens, lang.t("History & Recovery", "Historial y Recuperación"));
+                                        ui.horizontal(|ui| {
+                                            ui.label(lang.t("Undo limit:", "Límite de deshacer:"));
+                                            changed |= ui
+                                                .add(
+                                                    egui::DragValue::new(&mut self.prefs.undo_limit)
+                                                        .range(50..=1000)
+                                                        .speed(10),
+                                                )
+                                                .changed();
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(lang.t("Autosave interval (0 = off):", "Autoguardado (0 = off):"));
+                                            changed |= ui
+                                                .add(
+                                                    egui::DragValue::new(&mut self.prefs.autosave_interval_secs)
+                                                        .range(0..=600)
+                                                        .speed(10)
+                                                        .suffix(" s"),
+                                                )
+                                                .changed();
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(lang.t("Projects folder:", "Carpeta de proyectos:"));
+                                            let mut dir_str = self
+                                                .prefs
+                                                .default_projects_dir
+                                                .as_ref()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_default();
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut dir_str)
+                                                        .desired_width(180.0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.prefs.default_projects_dir = if dir_str.trim().is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(PathBuf::from(dir_str.trim()))
+                                                };
+                                                changed = true;
+                                            }
+                                            if ui.small_button(lang.t("Browse...", "Examinar...")).clicked()
+                                                && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                                            {
+                                                self.prefs.default_projects_dir = Some(folder);
+                                                changed = true;
+                                            }
+                                            if self.prefs.default_projects_dir.is_some()
+                                                && ui.small_button("×").clicked()
+                                            {
+                                                self.prefs.default_projects_dir = None;
+                                                changed = true;
+                                            }
+                                        });
+                                    }
+                                    SettingsTab::Drawing => {
+                                        settings_heading(ui, tokens, lang.t("Drawing Mode", "Modo de dibujo"));
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui
+                                                .radio_value(
+                                                    &mut self.prefs.default_object_drawing,
+                                                    false,
+                                                    lang.t("Merge Drawing (DCEL)", "Dibujo Combinado (DCEL)"),
+                                                )
+                                                .changed()
+                                            {
+                                                self.tools.settings.object_drawing = false;
+                                                changed = true;
+                                            }
+                                            if ui
+                                                .radio_value(
+                                                    &mut self.prefs.default_object_drawing,
+                                                    true,
+                                                    lang.t("Object Drawing (J)", "Dibujo de Objetos (J)"),
+                                                )
+                                                .changed()
+                                            {
+                                                self.tools.settings.object_drawing = true;
+                                                changed = true;
+                                            }
+                                        });
+
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                        settings_heading(ui, tokens, lang.t("Tablet & Stylus", "Tableta y Lápiz Óptico"));
+                                        ui.horizontal(|ui| {
+                                            ui.label(lang.t("Pressure curve:", "Curva de presión:"));
+                                            for (curve, lbl) in [
+                                                (PressureCurve::Soft, lang.t("Soft", "Suave")),
+                                                (PressureCurve::Linear, lang.t("Linear", "Lineal")),
+                                                (PressureCurve::Firm, lang.t("Firm", "Firme")),
+                                            ] {
+                                                if ui
+                                                    .radio_value(&mut self.prefs.tablet_curve, curve, lbl)
+                                                    .changed()
+                                                {
+                                                    self.tools.settings.tablet_settings.pressure_curve = curve;
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                        // Mini pressure curve visualization
+                                        let (graph_rect, _) = ui.allocate_exact_size(vec2(180.0, 56.0), Sense::hover());
+                                        let gp = ui.painter_at(graph_rect);
+                                        gp.rect_filled(graph_rect, CornerRadius::same(4), tokens.bg_canvas);
+                                        gp.rect_stroke(
+                                            graph_rect,
+                                            CornerRadius::same(4),
+                                            Stroke::new(1.0, divider),
+                                            egui::epaint::StrokeKind::Inside,
+                                        );
+                                        let mut pts = Vec::with_capacity(25);
+                                        for i in 0..=24 {
+                                            let x = i as f64 / 24.0;
+                                            let y = self.prefs.tablet_curve.apply(x);
+                                            let px = graph_rect.left() + 8.0 + (graph_rect.width() - 16.0) * x as f32;
+                                            let py = graph_rect.bottom() - 6.0 - (graph_rect.height() - 12.0) * y as f32;
+                                            pts.push(egui::pos2(px, py));
+                                        }
+                                        gp.add(egui::Shape::line(pts, Stroke::new(2.0, tokens.accent)));
+
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut self.prefs.tablet_min_pressure, 0.0..=0.9)
+                                                    .text(lang.t("Min pressure", "Presión mínima")),
+                                            )
+                                            .changed()
+                                        {
+                                            if self.prefs.tablet_max_pressure < self.prefs.tablet_min_pressure + 0.05 {
+                                                self.prefs.tablet_max_pressure = (self.prefs.tablet_min_pressure + 0.05).min(1.0);
+                                            }
+                                            self.tools.settings.tablet_settings.min_pressure = self.prefs.tablet_min_pressure;
+                                            self.tools.settings.tablet_settings.max_pressure = self.prefs.tablet_max_pressure;
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut self.prefs.tablet_max_pressure, 0.1..=1.0)
+                                                    .text(lang.t("Max pressure", "Presión máxima")),
+                                            )
+                                            .changed()
+                                        {
+                                            if self.prefs.tablet_min_pressure > self.prefs.tablet_max_pressure - 0.05 {
+                                                self.prefs.tablet_min_pressure = (self.prefs.tablet_max_pressure - 0.05).max(0.0);
+                                            }
+                                            self.tools.settings.tablet_settings.min_pressure = self.prefs.tablet_min_pressure;
+                                            self.tools.settings.tablet_settings.max_pressure = self.prefs.tablet_max_pressure;
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .checkbox(
+                                                &mut self.prefs.tablet_use_tilt,
+                                                lang.t("Use stylus tilt for nib angle", "Usar inclinación para ángulo del plumín"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.tools.settings.tablet_settings.use_tilt = self.prefs.tablet_use_tilt;
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .checkbox(
+                                                &mut self.prefs.tablet_auto_eraser_tip,
+                                                lang.t("Auto-switch to Eraser with rear tip", "Auto-borrador con punta trasera"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.tools.settings.tablet_settings.auto_eraser_tip = self.prefs.tablet_auto_eraser_tip;
+                                            changed = true;
+                                        }
+
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                        settings_heading(ui, tokens, lang.t("Pencil & Brush Defaults", "Lápiz y Pincel por defecto"));
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut self.prefs.default_pencil_smoothing, 0.0..=0.95)
+                                                    .text(lang.t("Pencil smoothing", "Suavizado lápiz")),
+                                            )
+                                            .changed()
+                                        {
+                                            self.tools.settings.pencil_config.smoothing = self.prefs.default_pencil_smoothing;
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .checkbox(
+                                                &mut self.prefs.default_pencil_auto_close,
+                                                lang.t("Auto-close pencil loops", "Auto-cerrar trazos de lápiz"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.tools.settings.auto_close_pencil = self.prefs.default_pencil_auto_close;
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut self.prefs.default_pencil_close_dist, 4.0..=64.0)
+                                                    .suffix(" px")
+                                                    .text(lang.t("Auto-close distance", "Distancia de cierre")),
+                                            )
+                                            .changed()
+                                        {
+                                            self.tools.settings.pencil_close_distance = self.prefs.default_pencil_close_dist;
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut self.prefs.default_brush_smoothing, 0.0..=0.95)
+                                                    .text(lang.t("Brush smoothing", "Suavizado pincel")),
+                                            )
+                                            .changed()
+                                        {
+                                            self.tools.settings.brush_config.smoothing = self.prefs.default_brush_smoothing;
+                                            changed = true;
+                                        }
+                                    }
+                                    SettingsTab::Stage => {
+                                        settings_heading(ui, tokens, lang.t("Grid & Guides", "Rejilla y Guías"));
+                                        ui.horizontal(|ui| {
+                                            ui.label(lang.t("Default grid size:", "Tamaño rejilla:"));
+                                            for sz in [16.0_f64, 32.0, 64.0] {
+                                                if ui
+                                                    .selectable_value(&mut self.prefs.default_grid_size, sz, format!("{sz:.0}px"))
+                                                    .clicked()
+                                                {
+                                                    self.tools.snap.grid_size = sz;
+                                                    changed = true;
+                                                }
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut self.prefs.default_grid_size)
+                                                        .range(4.0..=256.0)
+                                                        .suffix(" px"),
+                                                )
+                                                .changed()
+                                            {
+                                                self.tools.snap.grid_size = self.prefs.default_grid_size;
+                                                changed = true;
+                                            }
+                                        });
+                                        changed |= ui
+                                            .checkbox(
+                                                &mut self.prefs.show_grid_on_start,
+                                                lang.t("Show grid on start", "Mostrar rejilla al iniciar"),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .checkbox(
+                                                &mut self.prefs.show_rulers_on_start,
+                                                lang.t("Show rulers on start", "Mostrar reglas al iniciar"),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .checkbox(
+                                                &mut self.prefs.clip_to_stage_on_start,
+                                                lang.t("Clip to stage bounds on start", "Recortar al escenario al iniciar"),
+                                            )
+                                            .changed();
+
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                        settings_heading(ui, tokens, lang.t("Snapping", "Ajuste (Snap)"));
+                                        changed |= ui
+                                            .checkbox(&mut self.prefs.snap_to_grid_on_start, lang.t("Snap to grid", "Ajustar a rejilla"))
+                                            .changed();
+                                        changed |= ui
+                                            .checkbox(&mut self.prefs.snap_to_guides_on_start, lang.t("Snap to guides", "Ajustar a guías"))
+                                            .changed();
+                                        changed |= ui
+                                            .checkbox(&mut self.prefs.snap_to_objects_on_start, lang.t("Snap to objects", "Ajustar a objetos"))
+                                            .changed();
+                                        changed |= ui
+                                            .checkbox(&mut self.prefs.snap_to_stage_on_start, lang.t("Snap to stage edges", "Ajustar al escenario"))
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(&mut self.prefs.snap_tolerance_px, 2.0..=24.0)
+                                                    .suffix(" px")
+                                                    .text(lang.t("Snap tolerance", "Tolerancia de ajuste")),
+                                            )
+                                            .changed();
+
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                        settings_heading(ui, tokens, lang.t("Navigation", "Navegación"));
+                                        changed |= ui
+                                            .checkbox(
+                                                &mut self.prefs.invert_zoom_wheel,
+                                                lang.t("Invert mouse wheel zoom direction", "Invertir dirección de zoom con la rueda"),
+                                            )
+                                            .changed();
+                                    }
+                                    SettingsTab::Animation => {
+                                        settings_heading(ui, tokens, lang.t("New Project Defaults", "Valores por defecto (Nuevo proyecto)"));
+                                        ui.horizontal(|ui| {
+                                            ui.label(lang.t("Resolution:", "Resolución:"));
+                                            changed |= ui
+                                                .add(
+                                                    egui::DragValue::new(&mut self.prefs.default_new_width)
+                                                        .range(16..=8192)
+                                                        .prefix("W "),
+                                                )
+                                                .changed();
+                                            changed |= ui
+                                                .add(
+                                                    egui::DragValue::new(&mut self.prefs.default_new_height)
+                                                        .range(16..=8192)
+                                                        .prefix("H "),
+                                                )
+                                                .changed();
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("FPS:");
+                                            for (num, den, lbl) in [(12, 1, "12"), (24, 1, "24"), (30, 1, "30"), (60, 1, "60")] {
+                                                let active = self.prefs.default_new_fps_num == num
+                                                    && self.prefs.default_new_fps_den == den;
+                                                if ui.selectable_label(active, lbl).clicked() {
+                                                    self.prefs.default_new_fps_num = num;
+                                                    self.prefs.default_new_fps_den = den;
+                                                    changed = true;
+                                                }
+                                            }
+                                            changed |= ui
+                                                .add(egui::DragValue::new(&mut self.prefs.default_new_fps_num).range(1..=240))
+                                                .changed();
+                                            ui.label("/");
+                                            changed |= ui
+                                                .add(egui::DragValue::new(&mut self.prefs.default_new_fps_den).range(1..=1001))
+                                                .changed();
+                                        });
+
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                        settings_heading(ui, tokens, lang.t("Onion Skin", "Papel Cebolla"));
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut self.prefs.onion_prev_frames, 0..=10)
+                                                    .text(lang.t("Previous frames", "Fotogramas anteriores")),
+                                            )
+                                            .changed()
+                                        {
+                                            self.onion_skin.prev_frames = self.prefs.onion_prev_frames;
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut self.prefs.onion_next_frames, 0..=10)
+                                                    .text(lang.t("Next frames", "Fotogramas siguientes")),
+                                            )
+                                            .changed()
+                                        {
+                                            self.onion_skin.next_frames = self.prefs.onion_next_frames;
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut self.prefs.onion_base_opacity, 0.05..=1.0)
+                                                    .text(lang.t("Base opacity", "Opacidad base")),
+                                            )
+                                            .changed()
+                                        {
+                                            self.onion_skin.base_opacity = self.prefs.onion_base_opacity;
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .checkbox(
+                                                &mut self.prefs.onion_outlines_only,
+                                                lang.t("Outlines only", "Solo contornos"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.onion_skin.outlines_only = self.prefs.onion_outlines_only;
+                                            changed = true;
+                                        }
+                                        ui.horizontal(|ui| {
+                                            ui.label(lang.t("Previous tint:", "Color anterior:"));
+                                            if ui.color_edit_button_srgb(&mut self.prefs.onion_prev_rgb).changed() {
+                                                self.onion_skin.prev_tint = ColorRgba8::new(
+                                                    self.prefs.onion_prev_rgb[0],
+                                                    self.prefs.onion_prev_rgb[1],
+                                                    self.prefs.onion_prev_rgb[2],
+                                                    0x42,
+                                                );
+                                                changed = true;
+                                            }
+                                            ui.add_space(12.0);
+                                            ui.label(lang.t("Next tint:", "Color siguiente:"));
+                                            if ui.color_edit_button_srgb(&mut self.prefs.onion_next_rgb).changed() {
+                                                self.onion_skin.next_tint = ColorRgba8::new(
+                                                    self.prefs.onion_next_rgb[0],
+                                                    self.prefs.onion_next_rgb[1],
+                                                    self.prefs.onion_next_rgb[2],
+                                                    0x3D,
+                                                );
+                                                changed = true;
+                                            }
+                                        });
+                                    }
+                                    SettingsTab::Performance => {
+                                        settings_heading(ui, tokens, lang.t("Render Engine", "Motor Gráfico"));
+                                        ui.horizontal(|ui| {
+                                            changed |= ui
+                                                .radio_value(&mut self.prefs.prefer_gpu, true, "GPU (wgpu)")
+                                                .changed();
+                                            changed |= ui
+                                                .radio_value(&mut self.prefs.prefer_gpu, false, "CPU (vello_cpu)")
+                                                .changed();
+                                        });
+                                        let active_gpu = self.stage.is_gpu_active();
+                                        ui.label(
+                                            RichText::new(match lang {
+                                                Language::English => format!(
+                                                    "Active engine: {}",
+                                                    if active_gpu { "GPU (wgpu)" } else { "CPU (vello_cpu)" }
+                                                ),
+                                                Language::Spanish => format!(
+                                                    "Motor activo: {}",
+                                                    if active_gpu { "GPU (wgpu)" } else { "CPU (vello_cpu)" }
+                                                ),
+                                            })
+                                            .size(11.5)
+                                            .color(tokens.text_secondary),
+                                        );
+                                        if self.prefs.prefer_gpu != active_gpu {
+                                            ui.label(
+                                                RichText::new(lang.t(
+                                                    "Restart Celari to apply render engine change.",
+                                                    "Reinicia Celari para aplicar el cambio de motor gráfico.",
+                                                ))
+                                                .size(11.0)
+                                                .color(tokens.accent),
+                                            );
+                                        }
+
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                        settings_heading(ui, tokens, lang.t("Export & FFmpeg", "Exportación y FFmpeg"));
+                                        ui.horizontal(|ui| {
+                                            ui.label("ffmpeg:");
+                                            let mut path_str = self
+                                                .prefs
+                                                .ffmpeg_path
+                                                .as_ref()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_default();
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut path_str)
+                                                        .hint_text(lang.t("System PATH (default)", "PATH del sistema (por defecto)"))
+                                                        .desired_width(185.0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.prefs.ffmpeg_path = if path_str.trim().is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(PathBuf::from(path_str.trim()))
+                                                };
+                                                self.ffmpeg_check_status = None;
+                                                changed = true;
+                                            }
+                                            if ui.small_button(lang.t("Browse...", "Examinar...")).clicked()
+                                                && let Some(file) = rfd::FileDialog::new().pick_file()
+                                            {
+                                                self.prefs.ffmpeg_path = Some(file);
+                                                self.ffmpeg_check_status = None;
+                                                changed = true;
+                                            }
+                                            if ui.small_button(lang.t("Check", "Comprobar")).clicked() {
+                                                let bin = self
+                                                    .prefs
+                                                    .ffmpeg_path
+                                                    .clone()
+                                                    .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+                                                self.ffmpeg_check_status = Some(
+                                                    match std::process::Command::new(&bin).arg("-version").output() {
+                                                        Ok(out) if out.status.success() => {
+                                                            let first_line = String::from_utf8_lossy(&out.stdout)
+                                                                .lines()
+                                                                .next()
+                                                                .unwrap_or("ffmpeg OK")
+                                                                .to_string();
+                                                            Ok(first_line)
+                                                        }
+                                                        Ok(out) => Err(format!("Exit status: {}", out.status)),
+                                                        Err(err) => Err(err.to_string()),
+                                                    },
+                                                );
+                                            }
+                                        });
+                                        if let Some(status) = &self.ffmpeg_check_status {
+                                            match status {
+                                                Ok(line) => {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!("OK: {line}"))
+                                                                .size(11.0)
+                                                                .color(tokens.onion_next),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "{}: {err}",
+                                                                lang.t("Unavailable", "No disponible")
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(tokens.onion_prev),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(lang.t("Default format:", "Formato por defecto:"));
+                                            for (code, lbl) in [
+                                                ("mp4", "MP4 (H.264)"),
+                                                ("webm", "WebM (VP9)"),
+                                                ("png-seq", lang.t("PNG Seq + WAV", "Sec. PNG + WAV")),
+                                            ] {
+                                                let active = self.prefs.default_export_format == code;
+                                                if ui.selectable_label(active, lbl).clicked() {
+                                                    self.prefs.default_export_format = code.to_string();
+                                                    self.export_dialog.apply_preference_defaults(
+                                                        &self.prefs.default_export_format,
+                                                        self.prefs.default_export_transparent_png,
+                                                        self.prefs.ffmpeg_path.clone(),
+                                                        self.prefs.prefer_gpu,
+                                                    );
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                        if ui
+                                            .checkbox(
+                                                &mut self.prefs.default_export_transparent_png,
+                                                lang.t("Transparent PNG background by default", "Fondo transparente en PNG por defecto"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.export_dialog.transparent_background = self.prefs.default_export_transparent_png;
+                                            changed = true;
+                                        }
+                                    }
+                                    SettingsTab::Shortcuts => {
+                                        settings_heading(ui, tokens, lang.t("Keyboard Shortcuts", "Atajos de teclado"));
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.shortcuts_search)
+                                                    .hint_text(lang.t("Search action or key...", "Buscar acción o tecla..."))
+                                                    .desired_width((RIGHT_W - 48.0).max(160.0)),
+                                            );
+                                            if !self.shortcuts_search.is_empty()
+                                                && ui.small_button("×").clicked()
+                                            {
+                                                self.shortcuts_search.clear();
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                        let filtered = filter_shortcuts(&self.shortcuts_search, lang);
+                                        if filtered.is_empty() {
+                                            ui.label(
+                                                RichText::new(lang.t("No matching shortcuts.", "No hay atajos coincidentes."))
+                                                    .color(tokens.text_muted),
+                                            );
+                                        } else {
+                                            for cat in ShortcutCategory::ALL {
+                                                let group: Vec<_> = filtered
+                                                    .iter()
+                                                    .copied()
+                                                    .filter(|e| e.category == cat)
+                                                    .collect();
+                                                if group.is_empty() {
+                                                    continue;
+                                                }
+                                                ui.label(
+                                                    RichText::new(cat.label_for(lang))
+                                                        .strong()
+                                                        .size(11.5)
+                                                        .color(tokens.accent),
+                                                );
+                                                egui::Grid::new(("shortcuts_grid", cat as u8))
+                                                    .num_columns(2)
+                                                    .min_col_width(240.0)
+                                                    .spacing([12.0, 3.0])
+                                                    .striped(true)
+                                                    .show(ui, |ui| {
+                                                        for entry in group {
+                                                            ui.label(
+                                                                RichText::new(entry.action_for(lang))
+                                                                    .size(11.5)
+                                                                    .color(tokens.text_primary),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(entry.keys)
+                                                                    .monospace()
+                                                                    .size(11.0)
+                                                                    .color(tokens.text_secondary),
+                                                            );
+                                                            ui.end_row();
+                                                        }
+                                                    });
+                                                ui.add_space(6.0);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                    });
                 });
 
-                ui.add_space(8.0);
-                ui.separator();
                 ui.add_space(6.0);
-
-                ui.label(
-                    RichText::new(lang.t("Visible Panels", "Paneles visibles"))
-                        .strong()
-                        .size(13.0)
-                        .color(tokens.text_primary),
-                );
-                ui.add_space(4.0);
-                ui.checkbox(&mut self.show_toolbar, lang.t("Toolbar", "Barra de herramientas"));
-                let mut timeline_vis = self.show_timeline;
-                if ui.checkbox(&mut timeline_vis, lang.t("Timeline", "Línea de tiempo")).clicked() {
-                    self.set_timeline_visible(timeline_vis);
-                }
-                ui.checkbox(&mut self.show_properties, lang.t("Properties", "Propiedades"));
-                ui.checkbox(&mut self.show_library, lang.t("Library", "Biblioteca"));
-
-                ui.add_space(8.0);
                 ui.separator();
-                ui.add_space(6.0);
-
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(lang.t("Render Engine:", "Motor de renderizado:"))
-                            .size(12.0)
-                            .color(tokens.text_secondary),
-                    );
-                    ui.label(
-                        RichText::new(if self.stage.is_gpu_active() {
-                            "GPU (wgpu)"
-                        } else {
-                            "CPU (vello_cpu)"
-                        })
-                        .monospace()
-                        .size(12.0)
-                        .color(tokens.accent),
-                    );
-                });
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button(lang.t("Reset Layout", "Restablecer diseño")).clicked() {
-                        self.reset_panel_layout();
+                    if ui
+                        .button(lang.t("Reset Defaults", "Restablecer valores por defecto"))
+                        .clicked()
+                    {
+                        reset_defaults = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(lang.t("Close", "Cerrar")).clicked() {
@@ -4438,12 +5224,24 @@ impl CelariApp {
                     });
                 });
             });
+
+        if reset_defaults {
+            let defaults = AppPreferences::default();
+            self.apply_preferences(defaults);
+            self.save_current_preferences();
+        } else if changed {
+            self.save_current_preferences();
+        }
+        if reset_layout {
+            self.reset_panel_layout();
+            self.save_current_preferences();
+        }
         self.settings_open &= open;
     }
 
     fn show_left_toolbar(&mut self, ui: &mut Ui, tokens: &ThemeTokens) {
         egui::Panel::left("celari_left_toolbar")
-            .exact_size(52.0)
+            .exact_size(78.0)
             .resizable(false)
             .frame(
                 egui::Frame::NONE
@@ -4452,73 +5250,78 @@ impl CelariApp {
                     .inner_margin(egui::Margin::symmetric(6, 6)),
             )
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("celari_left_toolbar_scroll")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            for tool in ToolKind::SELECTION_GROUP {
+                ui.vertical(|ui| {
+                    for chunk in ToolKind::SELECTION_GROUP.chunks(2) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for &tool in chunk {
                                 self.tool_icon_button(ui, tokens, tool);
-                                ui.add_space(3.0);
-                            }
-                            ui.add_space(3.0);
-                            ui.separator();
-                            ui.add_space(3.0);
-                            for tool in ToolKind::CREATION_GROUP {
-                                self.tool_icon_button(ui, tokens, tool);
-                                ui.add_space(3.0);
-                            }
-                            ui.add_space(3.0);
-                            ui.separator();
-                            ui.add_space(3.0);
-                            let obj_on = self.tools.settings.object_drawing;
-                            let mode_btn = egui::Button::new(
-                                RichText::new(if obj_on { "Obj" } else { "Mrg" })
-                                    .size(10.0)
-                                    .strong()
-                                    .color(if obj_on {
-                                        tokens.accent
-                                    } else {
-                                        tokens.text_secondary
-                                    }),
-                            )
-                            .fill(if obj_on {
-                                Color32::from_rgba_unmultiplied(
-                                    tokens.accent.r(),
-                                    tokens.accent.g(),
-                                    tokens.accent.b(),
-                                    32,
-                                )
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if obj_on {
-                                    tokens.accent
-                                } else {
-                                    tokens.divider_color()
-                                },
-                            ))
-                            .min_size(vec2(36.0, 24.0));
-                            if ui
-                                .add(mode_btn)
-                                .on_hover_text(self.language.t(
-                                    "Toggle Merge Drawing / Object Drawing (J)",
-                                    "Alternar Dibujo Combinado / Dibujo de Objetos (J)",
-                                ))
-                                .clicked()
-                            {
-                                self.handle_shortcut(ShortcutAction::ToggleObjectDrawing);
                             }
                         });
-                    });
+                        ui.add_space(3.0);
+                    }
+                    ui.add_space(2.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    for chunk in ToolKind::CREATION_GROUP.chunks(2) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for &tool in chunk {
+                                self.tool_icon_button(ui, tokens, tool);
+                            }
+                        });
+                        ui.add_space(3.0);
+                    }
+                    ui.add_space(2.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    let obj_on = self.tools.settings.object_drawing;
+                    let mode_btn = egui::Button::new(
+                        RichText::new(if obj_on { "Obj (J)" } else { "Mrg (J)" })
+                            .size(10.0)
+                            .strong()
+                            .color(if obj_on {
+                                tokens.accent
+                            } else {
+                                tokens.text_secondary
+                            }),
+                    )
+                    .fill(if obj_on {
+                        Color32::from_rgba_unmultiplied(
+                            tokens.accent.r(),
+                            tokens.accent.g(),
+                            tokens.accent.b(),
+                            32,
+                        )
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if obj_on {
+                            tokens.accent
+                        } else {
+                            tokens.divider_color()
+                        },
+                    ))
+                    .min_size(vec2(64.0, 24.0));
+                    if ui
+                        .add(mode_btn)
+                        .on_hover_text(self.language.t(
+                            "Toggle Merge Drawing / Object Drawing (J)",
+                            "Alternar Dibujo Combinado / Dibujo de Objetos (J)",
+                        ))
+                        .clicked()
+                    {
+                        self.handle_shortcut(ShortcutAction::ToggleObjectDrawing);
+                    }
+                });
             });
     }
 
     fn tool_icon_button(&mut self, ui: &mut Ui, tokens: &ThemeTokens, tool: ToolKind) {
         let active = self.tools.active_tool == tool;
-        let size = vec2(36.0, 29.0);
+        let size = vec2(30.0, 27.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
 
         let bg = if active {
@@ -4558,6 +5361,27 @@ impl CelariApp {
         if self.theme_applied != Some(self.theme_mode) {
             self.theme_mode.tokens().apply(&ctx);
             self.theme_applied = Some(self.theme_mode);
+        }
+        let target_zoom = self.prefs.ui_scale.clamp(0.9, 1.3);
+        if (self.applied_ui_scale - target_zoom).abs() > 1e-3 {
+            ctx.set_zoom_factor(target_zoom);
+            self.applied_ui_scale = target_zoom;
+        }
+        if self.persist_preferences
+            && self.has_active_project
+            && self.prefs.autosave_interval_secs > 0
+            && self.history.is_dirty()
+            && self.last_autosave.elapsed() >= Duration::from_secs(self.prefs.autosave_interval_secs)
+        {
+            let dir = std::env::temp_dir().join("celari_recovery");
+            let clean = self.clean_project_for_serialization();
+            let _ = celari_model::write_recovery_snapshot(
+                &dir,
+                &clean.metadata.title,
+                &clean,
+                &self.assets,
+            );
+            self.last_autosave = Instant::now();
         }
 
         // Intercept OS/window-manager close requests (Alt+F4, X button) if there are unsaved changes.
@@ -4617,7 +5441,14 @@ impl CelariApp {
             });
 
             if welcome_actions.new_project {
-                self.document_dialog.open_for_new_project(self.language);
+                self.document_dialog.open_for_new_project_with_defaults(
+                    self.language,
+                    self.prefs.default_new_width,
+                    self.prefs.default_new_height,
+                    self.prefs.default_new_fps_num,
+                    self.prefs.default_new_fps_den,
+                    self.prefs.clip_to_stage_on_start,
+                );
             }
             if welcome_actions.open_project {
                 self.open_project_dialog();
@@ -4718,10 +5549,12 @@ impl CelariApp {
             if self.is_right_panel_visible() {
                 let show_props = self.show_properties;
                 let show_lib = self.show_library;
-                egui::Panel::right("celari_right_inspector")
-                    .default_size(276.0)
-                    .min_size(240.0)
-                    .max_size(400.0)
+                let mut sections_changed = false;
+                let panel_resp = egui::Panel::right("celari_right_inspector")
+                    .default_size(self.prefs.inspector_width.clamp(276.0, 360.0))
+                    .min_size(276.0)
+                    .max_size(360.0)
+                    .resizable(true)
                     .frame(
                         egui::Frame::NONE
                             .fill(tokens.bg_panel)
@@ -4745,6 +5578,7 @@ impl CelariApp {
                             show_props,
                             show_lib,
                         );
+                        sections_changed = insp_actions.sections_changed;
                         if insp_actions.import_audio {
                             self.import_audio_dialog();
                         }
@@ -4856,6 +5690,14 @@ impl CelariApp {
                             self.active_library_drag = Some(drag_item);
                         }
                     });
+                let new_w = panel_resp.response.rect.width().clamp(276.0, 360.0);
+                let width_changed = (new_w - self.prefs.inspector_width).abs() > 1.0;
+                if width_changed && !ctx.input(|i| i.pointer.primary_down()) {
+                    self.prefs.inspector_width = new_w;
+                    self.save_current_preferences();
+                } else if sections_changed {
+                    self.save_current_preferences();
+                }
             }
         }
 
@@ -5420,6 +6262,21 @@ impl TabViewer for CelariTabViewer<'_> {
                                             exit_to_depth =
                                                 Some(self.app.symbol_edit_stack.len() - 1);
                                         }
+                                        ui.add_space(6.0);
+                                        let ctx_on = self.app.stage.show_symbol_context;
+                                        if ui
+                                            .selectable_label(
+                                                ctx_on,
+                                                lang.t("Context", "Contexto"),
+                                            )
+                                            .on_hover_text(lang.t(
+                                                "Show dimmed parent scene behind symbol",
+                                                "Mostrar escenario padre atenuado detrás del símbolo",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.app.stage.show_symbol_context = !ctx_on;
+                                        }
                                     },
                                 );
                             });
@@ -5437,9 +6294,28 @@ impl TabViewer for CelariTabViewer<'_> {
                 if let Some(depth) = exit_to_depth {
                     self.app.exit_symbol_edit_to_depth(depth);
                 }
+                let symbol_parent_ctx = self.app.symbol_edit_stack.last().map(|entry| {
+                    SymbolParentContext {
+                        parent_scene_idx: entry.return_scene_idx,
+                        parent_frame: entry.return_frame,
+                        instance_transform: entry.instance_transform,
+                    }
+                });
                 let library_drag_active = self.app.active_library_drag.is_some();
-                let res = self.app.stage.show(
-                    ui,
+
+                // Reserve 24 px compact status bar at the bottom of the Stage tab.
+                let status_h = 24.0_f32;
+                let total_rect = ui.available_rect_before_wrap();
+                let stage_h = (total_rect.height() - status_h).max(32.0);
+                let stage_rect = Rect::from_min_size(total_rect.min, vec2(total_rect.width(), stage_h));
+                let status_rect = Rect::from_min_max(
+                    egui::pos2(total_rect.left(), stage_rect.bottom()),
+                    total_rect.max,
+                );
+
+                let mut stage_ui = ui.new_child(egui::UiBuilder::new().max_rect(stage_rect));
+                let res = self.app.stage.show_with_context(
+                    &mut stage_ui,
                     self.tokens,
                     self.app.language,
                     &mut self.app.project,
@@ -5453,6 +6329,7 @@ impl TabViewer for CelariTabViewer<'_> {
                     self.space_pan_held,
                     self.app.is_playing,
                     library_drag_active,
+                    symbol_parent_ctx,
                 );
                 *self.stage_modified |= res.modified;
                 if res.context_action.is_some() {
@@ -5461,6 +6338,118 @@ impl TabViewer for CelariTabViewer<'_> {
                 if res.dropped_library_at.is_some() {
                     *self.dropped_library_at = res.dropped_library_at;
                 }
+
+                // Bottom 24 px Stage status bar.
+                let mut status_ui = ui.new_child(egui::UiBuilder::new().max_rect(status_rect));
+                let lang = self.app.language;
+                egui::Frame::NONE
+                    .fill(self.tokens.bg_panel)
+                    .stroke(Stroke::new(1.0, self.tokens.divider_color()))
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(&mut status_ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tool_status_hint(self.app.tools.active_tool, lang))
+                                    .size(10.5)
+                                    .color(self.tokens.text_secondary),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    // Zoom menu
+                                    let zoom_pct =
+                                        format!("{:.0}%", self.app.stage.coords.zoom * 100.0);
+                                    ui.menu_button(
+                                        RichText::new(zoom_pct).monospace().size(10.5),
+                                        |ui| {
+                                            if ui
+                                                .button(lang.t("Fit Stage", "Ajustar"))
+                                                .clicked()
+                                            {
+                                                self.app.stage.coords.fit_stage(28.0);
+                                                ui.close();
+                                            }
+                                            for (pct, z) in
+                                                [("50%", 0.5_f64), ("100%", 1.0), ("200%", 2.0)]
+                                            {
+                                                if ui.button(pct).clicked() {
+                                                    self.app.stage.coords.zoom = z;
+                                                    ui.close();
+                                                }
+                                            }
+                                        },
+                                    );
+                                    // Flip H quick toggle
+                                    let flip_on = self.app.stage.coords.flip_x;
+                                    if ui
+                                        .selectable_label(
+                                            flip_on,
+                                            RichText::new(lang.t("Flip H", "Espejo H")).size(10.5),
+                                        )
+                                        .on_hover_text(lang.t(
+                                            "Flip canvas view horizontally",
+                                            "Voltear vista del lienzo horizontalmente",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.app.stage.coords.flip_x = !flip_on;
+                                    }
+                                    // Rotation badge / reset
+                                    let deg = self.app.stage.coords.rotation_rad.to_degrees();
+                                    let rot_lbl = format!("{deg:.0}°");
+                                    if ui
+                                        .selectable_label(
+                                            deg.abs() > 0.5,
+                                            RichText::new(rot_lbl).monospace().size(10.5),
+                                        )
+                                        .on_hover_text(lang.t(
+                                            "Reset canvas rotation (Shift+Space+Drag to rotate)",
+                                            "Restablecer rotación (Shift+Espacio+Arrastrar para rotar)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.app.stage.coords.reset_rotation();
+                                    }
+                                    // Grid toggle
+                                    let grid_on = self.app.tools.snap.show_grid;
+                                    if ui
+                                        .selectable_label(
+                                            grid_on,
+                                            RichText::new(lang.t("Grid", "Rejilla")).size(10.5),
+                                        )
+                                        .on_hover_text(lang.t(
+                                            "Toggle grid (Ctrl+Alt+G)",
+                                            "Mostrar/ocultar rejilla (Ctrl+Alt+G)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.app.tools.snap.show_grid = !grid_on;
+                                    }
+                                    // Mrg / Obj (J) pill
+                                    let obj_on = self.app.tools.settings.object_drawing;
+                                    if ui
+                                        .selectable_label(
+                                            obj_on,
+                                            RichText::new(if obj_on {
+                                                "Obj (J)"
+                                            } else {
+                                                "Mrg (J)"
+                                            })
+                                            .size(10.5),
+                                        )
+                                        .on_hover_text(lang.t(
+                                            "Toggle Merge Drawing / Object Drawing (J)",
+                                            "Alternar Dibujo Combinado / Dibujo de Objetos (J)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.app.handle_shortcut(ShortcutAction::ToggleObjectDrawing);
+                                    }
+                                },
+                            );
+                        });
+                    });
             }
             DockTab::Timeline => {
                 let act = self.app.timeline_panel.show(
@@ -5551,6 +6540,93 @@ fn paint_library_drag_ghost(
 }
 
 /// Menu item helper with optional right-aligned shortcut text.
+fn tool_status_hint(tool: ToolKind, lang: Language) -> &'static str {
+    match tool {
+        ToolKind::Selection => lang.t(
+            "V: Click select · Drag edge to bend · Double-click Merge/Symbol/Text · Space pan",
+            "V: Clic selecciona · Arrastra borde para curvar · Doble clic en Combinado/Símbolo/Texto · Espacio desplaza",
+        ),
+        ToolKind::Subselection => lang.t(
+            "A: Drag nodes/handles · Alt breaks tangent · Double-click anchor toggles corner/smooth",
+            "A: Arrastra nodos/manejadores · Alt rompe tangente · Doble clic alterna esquina/suave",
+        ),
+        ToolKind::FreeTransform => lang.t(
+            "Q: Corners scale · Edges skew · Top handle rotates · Center moves pivot",
+            "Q: Esquinas escalan · Bordes sesgan · Tirador superior rota · Centro mueve pivote",
+        ),
+        ToolKind::Lasso => lang.t(
+            "L: Draw loop to select · Shift adds to selection · Esc cancels polygon",
+            "L: Traza lazo para seleccionar · Shift suma · Esc cancela polígono",
+        ),
+        ToolKind::Pen => lang.t(
+            "P: Click corner · Drag curve · Alt breaks tangent · Enter finishes · Esc cancels",
+            "P: Clic esquina · Arrastra curva · Alt rompe tangente · Enter termina · Esc cancela",
+        ),
+        ToolKind::Pencil => lang.t(
+            "Y: Freehand vector stroke · Auto-close near start · J toggles Merge/Object",
+            "Y: Trazo vectorial libre · Auto-cierre cerca del inicio · J alterna Mrg/Obj",
+        ),
+        ToolKind::Brush => lang.t(
+            "B: Pressure-sensitive brush · Shift+Space+Drag rotates canvas",
+            "B: Pincel sensible a presión · Shift+Espacio+Arrastrar rota lienzo",
+        ),
+        ToolKind::Line => lang.t(
+            "N: Drag straight line · Hold Shift for 45° snap",
+            "N: Arrastra línea recta · Mantén Shift para ángulos de 45°",
+        ),
+        ToolKind::Oval => lang.t(
+            "O: Drag oval · Hold Shift for perfect circle",
+            "O: Arrastra óvalo · Mantén Shift para círculo perfecto",
+        ),
+        ToolKind::Rectangle => lang.t(
+            "R: Drag rectangle · Hold Shift for square",
+            "R: Arrastra rectángulo · Mantén Shift para cuadrado",
+        ),
+        ToolKind::Polystar => lang.t(
+            "G: Drag polygon/star · Adjust sides in Tool tab",
+            "G: Arrastra polígono/estrella · Ajusta lados en Herramienta",
+        ),
+        ToolKind::Text => lang.t(
+            "T: Click to add text · Ctrl+Enter commits · Esc cancels",
+            "T: Clic para añadir texto · Ctrl+Enter confirma · Esc cancela",
+        ),
+        ToolKind::PaintBucket => lang.t(
+            "K: Click inside closed shape or strokes to fill",
+            "K: Clic dentro de forma cerrada o trazos para rellenar",
+        ),
+        ToolKind::InkBottle => lang.t(
+            "S: Click shape to apply active stroke style",
+            "S: Clic en forma para aplicar el estilo de trazo actual",
+        ),
+        ToolKind::Eyedropper => lang.t(
+            "I: Click any shape to sample fill and stroke style",
+            "I: Clic en cualquier forma para copiar relleno y trazo",
+        ),
+        ToolKind::GradientTransform => lang.t(
+            "F: Drag gradient Start/End or Center/Radius handles",
+            "F: Arrastra tiradores de Inicio/Fin o Centro/Radio del degradado",
+        ),
+        ToolKind::WidthTool => lang.t(
+            "U: Drag stroke edge to widen/pinch · Alt adjusts one side",
+            "U: Arrastra borde de trazo para ensanchar/estrechar · Alt un solo lado",
+        ),
+        ToolKind::Eraser => lang.t(
+            "E: Drag to erase · Change mode in Tool tab",
+            "E: Arrastra para borrar · Cambia modo en Herramienta",
+        ),
+    }
+}
+
+fn settings_heading(ui: &mut Ui, tokens: &ThemeTokens, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .strong()
+            .size(12.5)
+            .color(tokens.text_primary),
+    );
+    ui.add_space(4.0);
+}
+
 fn menu_row_button(ui: &mut Ui, label: &str, shortcut: &str) -> bool {
     let btn = if shortcut.is_empty() {
         egui::Button::new(label)

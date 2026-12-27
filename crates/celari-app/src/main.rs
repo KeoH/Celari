@@ -10,13 +10,14 @@ use celari_render::{CpuRenderer, StageRenderOptions};
 use celari_timeline::evaluate_scene;
 
 fn main() -> eframe::Result<()> {
-    init_logging();
+    let args: Vec<String> = std::env::args().collect();
+    let is_smoke_test = args.iter().any(|a| a == "--smoke-test");
+    init_logging(is_smoke_test);
 
     let recovery_slot: RecoverySlot = Arc::new(Mutex::new(None));
     install_panic_recovery_hook(Arc::clone(&recovery_slot));
 
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--smoke-test") {
+    if is_smoke_test {
         run_headless_smoke_test();
         return Ok(());
     }
@@ -63,10 +64,34 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-fn init_logging() {
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .with_target(false)
+fn init_logging(smoke_test: bool) {
+    use tracing_subscriber::filter::{LevelFilter, Targets};
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|s| s.parse::<Targets>().ok())
+        .unwrap_or_else(|| {
+            let app_level = if smoke_test {
+                LevelFilter::INFO
+            } else {
+                LevelFilter::WARN
+            };
+            Targets::new()
+                .with_default(LevelFilter::ERROR)
+                .with_target("celari_app", app_level)
+                .with_target("celari_model", LevelFilter::WARN)
+                .with_target("celari_vector", LevelFilter::WARN)
+                .with_target("celari_timeline", LevelFilter::WARN)
+                .with_target("celari_audio", LevelFilter::WARN)
+                .with_target("celari_render", LevelFilter::WARN)
+                .with_target("celari_export", LevelFilter::WARN)
+        });
+
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_target(false))
         .try_init();
 }
 

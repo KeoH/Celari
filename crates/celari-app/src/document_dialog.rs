@@ -252,16 +252,33 @@ impl DocumentSettingsDialog {
 
     /// Resets the dialog to fresh defaults and opens it in "New Project" mode.
     pub fn open_for_new_project(&mut self, lang: Language) {
+        self.open_for_new_project_with_defaults(lang, 1920, 1080, 24, 1, false);
+    }
+
+    /// Opens the "New Project" dialog pre-populated with user preference defaults.
+    pub fn open_for_new_project_with_defaults(
+        &mut self,
+        lang: Language,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        clip_to_stage: bool,
+    ) {
         self.open = true;
         self.mode = DocumentDialogMode::CreateNew;
         self.preset_category = DocumentPresetCategory::Animacion;
         self.last_opaque_bg = ColorRgba8::WHITE;
         self.apply_preset(&ANIMATION_PRESETS[0]);
+        self.width = width.max(16);
+        self.height = height.max(16);
         self.orig_width = self.width;
         self.orig_height = self.height;
+        self.locked_ratio = f64::from(self.width) / f64::from(self.height.max(1));
+        self.fps_value = f64::from(fps_num.max(1)) / f64::from(fps_den.max(1));
         self.lock_aspect = true;
         self.audio_sample_rate = 48_000;
-        self.clip_to_stage = false;
+        self.clip_to_stage = clip_to_stage;
         self.anchor = StageResizeAnchor::Center;
         self.scale_content = false;
         self.title = lang.t("Untitled Project", "Proyecto sin título").to_string();
