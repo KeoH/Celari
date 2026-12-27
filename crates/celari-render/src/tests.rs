@@ -1031,3 +1031,54 @@ fn cpu_renders_variable_width_profile_and_dashed_strokes() {
     // Bottom edge (60, 100) must be stroked with ink.
     assert_eq!(pixel_at(&closed_img, 120, 60, 100), [ink.r, ink.g, ink.b, 255]);
 }
+
+#[test]
+fn cpu_renders_evaluated_text_element() {
+    use celari_model::elements::{DisplayElement, TextAlignment, TextElement, Transform2D};
+    use celari_model::ids::ElementId;
+    use celari_model::project::{ColorRef, Project};
+
+    let bg = ColorRgba8::new(18, 20, 26, 255);
+    let ink = ColorRgba8::new(245, 220, 120, 255);
+
+    let mut project = Project::new_default();
+    project.settings.width = 240;
+    project.settings.height = 100;
+    project.settings.background_color = bg;
+
+    let mut tr = Transform2D::IDENTITY;
+    tr.x = 20.0;
+    tr.y = 20.0;
+    project.scenes[0].timeline.layers[0]
+        .keyframes
+        .get_mut(&0)
+        .unwrap()
+        .content
+        .ensure_vector_mut()
+        .unwrap()
+        .push(DisplayElement::Text(TextElement {
+            id: ElementId::new(),
+            text: "CELARI".to_string(),
+            font_family: "Sans".to_string(),
+            font_size: 48.0,
+            color: ColorRef::Literal(ink),
+            alignment: TextAlignment::Left,
+            max_width: None,
+            transform: tr,
+        }));
+
+    let eval = celari_timeline::evaluate_scene(&project, 0, 0).expect("evaluate_scene");
+    let mut cpu = CpuRenderer::new(240, 100).expect("CpuRenderer");
+    let img = cpu
+        .render_to_straight_rgba8(&eval, None, None, &StageRenderOptions::default())
+        .expect("render text");
+
+    let ink_pixels = img
+        .chunks_exact(4)
+        .filter(|px| px[0] > 180 && px[1] > 160 && px[2] < 160)
+        .count();
+    assert!(
+        ink_pixels > 50,
+        "expected visible rendered text pixels, found {ink_pixels}"
+    );
+}

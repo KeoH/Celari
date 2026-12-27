@@ -618,6 +618,21 @@ pub fn paint_tool_vector_icon(painter: &Painter, c: Pos2, tool: ToolKind, color:
                 StrokeKind::Middle,
             );
         }
+        ToolKind::Polystar => {
+            let mut pts = Vec::with_capacity(11);
+            for i in 0..=10 {
+                let r = if i % 2 == 0 { 6.5 } else { 3.0 };
+                let a = (i as f32 * std::f32::consts::PI / 5.0) - std::f32::consts::FRAC_PI_2;
+                pts.push(pos2(c.x + r * a.cos(), c.y + r * a.sin()));
+            }
+            painter.add(Shape::line(pts, s));
+        }
+        ToolKind::Text => {
+            let ts = Stroke::new(1.8, color);
+            painter.line_segment([pos2(c.x - 5.2, c.y - 5.2), pos2(c.x + 5.2, c.y - 5.2)], ts);
+            painter.line_segment([pos2(c.x, c.y - 5.2), pos2(c.x, c.y + 5.8)], ts);
+            painter.line_segment([pos2(c.x - 2.4, c.y + 5.8), pos2(c.x + 2.4, c.y + 5.8)], s);
+        }
         ToolKind::PaintBucket => {
             // Tilted bucket polygon + paint drop
             let pts = vec![

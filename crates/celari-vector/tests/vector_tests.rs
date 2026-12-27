@@ -1317,3 +1317,143 @@ fn node_edit_insert_delete_convert_and_handle_symmetry() {
     };
     assert!(c2_broken[1].abs() < 1e-6, "broken tangent must not move opposite handle: {c2_broken:?}");
 }
+
+#[test]
+fn polystar_and_oval_arc_and_envelope_quad_geometry() {
+    use celari_vector::{
+        OvalArcOptions, PolystarOptions, PolystarStyle, apply_envelope_quad, oval_arc_path,
+        polystar_path,
+    };
+
+    // 5-point star has 10 segments; hexagon has 6 segments.
+    let star = polystar_path(
+        Point::new(100.0, 100.0),
+        50.0,
+        PolystarOptions {
+            style: PolystarStyle::Star,
+            sides: 5,
+            star_point_size: 0.45,
+            rotation_rad: 0.0,
+        },
+    )
+    .expect("star");
+    assert_eq!(star.segments().count(), 10);
+
+    let hex = polystar_path(
+        Point::new(100.0, 100.0),
+        50.0,
+        PolystarOptions {
+            style: PolystarStyle::Polygon,
+            sides: 6,
+            star_point_size: 0.5,
+            rotation_rad: 0.0,
+        },
+    )
+    .expect("hex");
+    assert_eq!(hex.segments().count(), 6);
+
+    // Full donut emits 2 closed subpaths; partial pie slice emits non-empty closed wedge.
+    let donut = oval_arc_path(
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+        OvalArcOptions {
+            start_angle_deg: 0.0,
+            end_angle_deg: 360.0,
+            inner_radius_ratio: 0.5,
+            close_path: true,
+        },
+    )
+    .expect("donut");
+    let close_count = donut
+        .elements()
+        .iter()
+        .filter(|e| matches!(e, kurbo::PathEl::ClosePath))
+        .count();
+    assert_eq!(close_count, 2);
+
+    let pie = oval_arc_path(
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+        OvalArcOptions {
+            start_angle_deg: 0.0,
+            end_angle_deg: 120.0,
+            inner_radius_ratio: 0.0,
+            close_path: true,
+        },
+    )
+    .expect("pie");
+    assert!(pie.elements().len() >= 4);
+
+    // Envelope quad maps unit square corners onto trapezoid corners.
+    let sq = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).expect("rect");
+    let warped = apply_envelope_quad(
+        &sq,
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+        [
+            Point::new(20.0, 10.0),
+            Point::new(80.0, 10.0),
+            Point::new(110.0, 100.0),
+            Point::new(-10.0, 100.0),
+        ],
+    );
+    let bb = warped.bounding_box();
+    assert!((bb.x0 - (-10.0)).abs() < 1e-4);
+    assert!((bb.x1 - 110.0).abs() < 1e-4);
+    assert!((bb.y0 - 10.0).abs() < 1e-4);
+    assert!((bb.y1 - 100.0).abs() < 1e-4);
+}
+
+#[test]
+fn text_layout_outlines_glyphs_and_bbox() {
+    use celari_model::elements::{TextAlignment, TextElement};
+    use celari_vector::{layout_text_to_glyphs, layout_text_to_path, text_local_bbox};
+
+    let el = TextElement {
+        id: ElementId::new(),
+        text: "Hi\nCelari".to_string(),
+        font_family: "Sans".to_string(),
+        font_size: 40.0,
+        color: ColorRef::Literal(ColorRgba8::BLACK),
+        alignment: TextAlignment::Center,
+        max_width: None,
+        transform: Transform2D::IDENTITY,
+    };
+    let glyphs = layout_text_to_glyphs(&el);
+    assert_eq!(glyphs.len(), 8);
+    let path = layout_text_to_path(&el);
+    assert!(!path.elements().is_empty());
+    let bb = text_local_bbox(&el);
+    assert!(bb.width() > 20.0 && bb.height() > 40.0);
+    assert!(bb.x0.is_finite() && bb.y0.is_finite() && bb.x1.is_finite() && bb.y1.is_finite());
+}
+
+#[test]
+fn svg_import_parses_groups_transforms_shapes_and_gradients() {
+    use celari_vector::import_svg;
+
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="150" viewBox="0 0 200 150">
+        <defs>
+            <linearGradient id="g1" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#ff5500" />
+                <stop offset="100%" stop-color="#0055ff" />
+            </linearGradient>
+        </defs>
+        <g transform="translate(10, 20) scale(2)">
+            <rect x="0" y="0" width="30" height="20" rx="4" fill="url(#g1)" />
+            <circle cx="50" cy="10" r="8" style="fill:#22aa44;stroke:#111;stroke-width:2" />
+            <path d="M 0 30 Q 10 10 20 30 Z" fill="orange" />
+        </g>
+    </svg>"##;
+
+    let res = import_svg(svg).expect("import_svg");
+    assert!((res.width - 200.0).abs() < 1e-6);
+    assert!((res.height - 150.0).abs() < 1e-6);
+    assert_eq!(res.shapes.len(), 3);
+    assert!(matches!(res.shapes[0].fill, Some(FillStyle::LinearGradient { .. })));
+    assert!(res.shapes[1].fill.is_some() && res.shapes[1].stroke.is_some());
+    assert!(res.shapes[2].fill.is_some());
+    let rect_bb = res.shapes[0].path.to_kurbo().bounding_box();
+    // translate(10,20) scale(2) maps [0..30, 0..20] -> [10..70, 20..60]
+    assert!((rect_bb.x0 - 10.0).abs() < 1e-2);
+    assert!((rect_bb.y0 - 20.0).abs() < 1e-2);
+    assert!((rect_bb.x1 - 70.0).abs() < 1e-2);
+    assert!((rect_bb.y1 - 60.0).abs() < 1e-2);
+}

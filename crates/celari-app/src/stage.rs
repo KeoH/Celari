@@ -55,6 +55,11 @@ pub enum StageContextAction {
     ConvertLinesToFills,
     ExpandFill(f64),
     BreakApartSymbol,
+    EditSymbolInPlace {
+        symbol_id: SymbolId,
+        instance_transform: celari_model::Transform2D,
+    },
+    ImportSvg,
     JoinPaths,
     DeleteSelection,
     FillSelectionWithCurrentColor,
@@ -412,6 +417,27 @@ impl StageViewport {
             let now_secs = ui.input(|i| i.time);
             let tol = self.coords.screen_tolerance_to_stage(8.0);
 
+            if tools.active_tool == ToolKind::Selection
+                && response.double_clicked()
+                && let Some(pos) = response.interact_pointer_pos().or(hovered_pos)
+            {
+                let world_pt = self.coords.screen_to_stage(pos);
+                if let Some(id) =
+                    tools.hit_test_at(world_pt, tol, project, scene_idx, active_layer_idx, current_frame)
+                    && let Some(DisplayElement::SymbolInstance(inst)) = project
+                        .scenes
+                        .get(scene_idx)
+                        .and_then(|s| s.timeline.layers.get(active_layer_idx))
+                        .and_then(|l| l.keyframe_at(current_frame))
+                        .and_then(|(_, kf)| kf.content.as_vector())
+                        .and_then(|els| els.iter().find(|e| e.id() == id))
+                {
+                    context_action = Some(StageContextAction::EditSymbolInPlace {
+                        symbol_id: inst.symbol_id,
+                        instance_transform: inst.transform,
+                    });
+                }
+            }
             if tools.has_active_polyline() {
                 if let Some(pos) = hovered_pos
                     && rect.contains(pos)
@@ -514,7 +540,28 @@ impl StageViewport {
                 && let Some(pos) = hovered_pos
                 && rect.contains(pos)
             {
-                if tools.has_active_polyline() {
+                if tools.active_tool == ToolKind::Selection
+                && response.double_clicked()
+                && let Some(pos) = response.interact_pointer_pos().or(hovered_pos)
+            {
+                let world_pt = self.coords.screen_to_stage(pos);
+                if let Some(id) =
+                    tools.hit_test_at(world_pt, tol, project, scene_idx, active_layer_idx, current_frame)
+                    && let Some(DisplayElement::SymbolInstance(inst)) = project
+                        .scenes
+                        .get(scene_idx)
+                        .and_then(|s| s.timeline.layers.get(active_layer_idx))
+                        .and_then(|l| l.keyframe_at(current_frame))
+                        .and_then(|(_, kf)| kf.content.as_vector())
+                        .and_then(|els| els.iter().find(|e| e.id() == id))
+                {
+                    context_action = Some(StageContextAction::EditSymbolInPlace {
+                        symbol_id: inst.symbol_id,
+                        instance_transform: inst.transform,
+                    });
+                }
+            }
+            if tools.has_active_polyline() {
                     suppress_context_menu = true;
                     if tools.active_polyline_vertex_count() >= 2 {
                         match tools.finish_polyline(
@@ -677,6 +724,27 @@ impl StageViewport {
                     .clicked()
                 {
                     context_action = Some(StageContextAction::ConvertToSymbol);
+                    ui.close();
+                }
+                if has_symbol
+                    && let Some(inst) = active_els.and_then(|els| {
+                        els.iter().find_map(|e| match e {
+                            DisplayElement::SymbolInstance(s)
+                                if tools.selected_ids.contains(&s.id) =>
+                            {
+                                Some(s)
+                            }
+                            _ => None,
+                        })
+                    })
+                    && ui
+                        .button(lang.t("Edit Symbol in Place", "Editar símbolo in situ"))
+                        .clicked()
+                {
+                    context_action = Some(StageContextAction::EditSymbolInPlace {
+                        symbol_id: inst.symbol_id,
+                        instance_transform: inst.transform,
+                    });
                     ui.close();
                 }
                 if has_symbol
@@ -1018,6 +1086,13 @@ impl StageViewport {
                     lang.t("Show Guide Layers", "Mostrar capas guía"),
                 );
                 ui.separator();
+                if ui
+                    .button(lang.t("Import SVG...", "Importar SVG..."))
+                    .clicked()
+                {
+                    context_action = Some(StageContextAction::ImportSvg);
+                    ui.close();
+                }
                 if ui
                     .button(lang.t("Import Background Image...", "Importar imagen de fondo..."))
                     .clicked()
@@ -1391,28 +1466,42 @@ impl StageViewport {
                 .corners_world
                 .map(|p| self.coords.stage_to_screen(p));
             for i in 0..4 {
-                painter.line_segment([c[i], c[(i + 1) % 4]], Stroke::new(1.2, accent));
+                if ft.envelope_mode {
+                    paint_dashed_polyline(
+                        painter,
+                        &[c[i], c[(i + 1) % 4]],
+                        5.0,
+                        4.0,
+                        Stroke::new(1.3, tokens.audio_wave),
+                    );
+                } else {
+                    painter.line_segment([c[i], c[(i + 1) % 4]], Stroke::new(1.2, accent));
+                }
             }
-            let rot_pos = self.coords.stage_to_screen(ft.rotate_handle_world);
-            let top_mid = self.coords.stage_to_screen(ft.edge_mids_world[0]);
-            painter.line_segment([top_mid, rot_pos], Stroke::new(1.0, accent));
-            painter.circle_filled(rot_pos, 4.5, accent);
+            if !ft.envelope_mode {
+                let rot_pos = self.coords.stage_to_screen(ft.rotate_handle_world);
+                let top_mid = self.coords.stage_to_screen(ft.edge_mids_world[0]);
+                painter.line_segment([top_mid, rot_pos], Stroke::new(1.0, accent));
+                painter.circle_filled(rot_pos, 4.5, accent);
+            }
 
             for pt in c {
-                let hrect = Rect::from_center_size(pt, vec2(7.0, 7.0));
-                painter.rect_filled(hrect, CornerRadius::same(1), Color32::WHITE);
-                painter.rect_stroke(hrect, CornerRadius::same(1), Stroke::new(1.2, accent), StrokeKind::Outside);
+                let hrect = Rect::from_center_size(pt, vec2(if ft.envelope_mode { 8.5 } else { 7.0 }, if ft.envelope_mode { 8.5 } else { 7.0 }));
+                painter.rect_filled(hrect, CornerRadius::same(1), if ft.envelope_mode { tokens.audio_wave } else { Color32::WHITE });
+                painter.rect_stroke(hrect, CornerRadius::same(1), Stroke::new(1.2, if ft.envelope_mode { Color32::WHITE } else { accent }), StrokeKind::Outside);
             }
-            for mid in ft.edge_mids_world {
-                let mp = self.coords.stage_to_screen(mid);
-                let hrect = Rect::from_center_size(mp, vec2(6.0, 6.0));
-                painter.rect_filled(hrect, CornerRadius::same(1), Color32::WHITE);
-                painter.rect_stroke(hrect, CornerRadius::same(1), Stroke::new(1.2, accent), StrokeKind::Outside);
+            if !ft.envelope_mode {
+                for mid in ft.edge_mids_world {
+                    let mp = self.coords.stage_to_screen(mid);
+                    let hrect = Rect::from_center_size(mp, vec2(6.0, 6.0));
+                    painter.rect_filled(hrect, CornerRadius::same(1), Color32::WHITE);
+                    painter.rect_stroke(hrect, CornerRadius::same(1), Stroke::new(1.2, accent), StrokeKind::Outside);
+                }
+                // Pivot point handle.
+                let piv = self.coords.stage_to_screen(ft.pivot_world);
+                painter.circle_filled(piv, 5.0, Color32::WHITE);
+                painter.circle_stroke(piv, 5.0, Stroke::new(1.6, accent));
             }
-            // Pivot point handle.
-            let piv = self.coords.stage_to_screen(ft.pivot_world);
-            painter.circle_filled(piv, 5.0, Color32::WHITE);
-            painter.circle_stroke(piv, 5.0, Stroke::new(1.6, accent));
         }
 
         // Subselection Bezier anchor, control nodes, and bendable line midpoints (A).

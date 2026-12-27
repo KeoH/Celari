@@ -14,6 +14,8 @@ pub mod path_ops;
 pub mod pencil;
 pub mod primitives;
 pub mod spatial;
+pub mod svg_import;
+pub mod text;
 
 pub use boolean::{
     BooleanOp, boolean_op, boolean_op_shapes, offset_closed_path, simplify_closed_path,
@@ -45,11 +47,18 @@ pub use path_join::{
     close_open_path_welding_ends, join_open_vector_groups, open_subpath_endpoints,
     reverse_open_path, transform_serializable_path, weld_open_paths,
 };
-pub use path_ops::{OptimizeReport, optimize_path, smooth_path, straighten_path};
+pub use path_ops::{
+    OptimizeReport, apply_envelope_quad, optimize_path, smooth_path, straighten_path,
+};
 pub use pencil::{
     RawSample, StabilizerConfig, StrokeStabilizer, fit_polyline_to_bezpath, stabilize_and_fit,
 };
-pub use primitives::{ellipse_in_rect, line_path, oval_path, rect_path, rounded_rect_path};
+pub use primitives::{
+    OvalArcOptions, PolystarOptions, PolystarStyle, ellipse_in_rect, line_path, oval_arc_path,
+    oval_path, polystar_path, rect_path, rounded_rect_path,
+};
 pub use spatial::{
     EdgeHit, HitObject, IndexedObject, IndexedSegment, MarqueeMode, SpatialIndex, hit_test_group,
 };
+pub use svg_import::{SvgImportResult, import_svg};
+pub use text::{OutlinedGlyph, layout_text_to_glyphs, layout_text_to_path, text_local_bbox};

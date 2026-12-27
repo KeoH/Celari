@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::elements::{
-    DisplayElement, FillStyle, StrokeStyle, Symbol, SymbolInstance, SymbolKind, SymbolPlayback,
-    Transform2D, TweenConfig, ColorEffect,
+    ColorEffect, DisplayElement, FillStyle, StrokeStyle, Symbol, SymbolInstance, SymbolKind,
+    SymbolPlayback, TextElement, Transform2D, TweenConfig,
 };
 use crate::error::ModelError;
 use crate::ids::{ColorSwatchId, ElementId, LayerId, SceneId, SymbolId};
@@ -3066,6 +3066,134 @@ impl Command for UngroupElementsCommand {
             .get_mut(&kf_start)
             .ok_or(ModelError::KeyframeNotFound(kf_start))?;
         kf.content = KeyframeContent::Vector(prev);
+        Ok(())
+    }
+}
+
+/// Undoable update to a [`TextElement`] inside a vector keyframe.
+#[derive(Debug, Clone)]
+pub struct UpdateTextElementCommand {
+    pub scene_id: SceneId,
+    pub layer_id: LayerId,
+    pub frame: u32,
+    pub element_id: ElementId,
+    pub new_text: TextElement,
+    previous_text: Option<(u32, TextElement)>,
+}
+
+impl UpdateTextElementCommand {
+    pub fn new(
+        scene_id: SceneId,
+        layer_id: LayerId,
+        frame: u32,
+        element_id: ElementId,
+        new_text: TextElement,
+    ) -> Self {
+        Self {
+            scene_id,
+            layer_id,
+            frame,
+            element_id,
+            new_text,
+            previous_text: None,
+        }
+    }
+}
+
+impl Command for UpdateTextElementCommand {
+    fn description(&self) -> &str {
+        "Edit Text"
+    }
+
+    fn execute(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        let layer = find_layer_mut(project, self.scene_id, self.layer_id)?;
+        let (kf_start, kf) = layer
+            .keyframe_at_mut(self.frame)
+            .ok_or(ModelError::KeyframeNotFound(self.frame))?;
+        let elements = kf.content.as_vector_mut().ok_or_else(|| {
+            ModelError::CommandError("target keyframe is not a vector keyframe".to_string())
+        })?;
+        let target = elements
+            .iter_mut()
+            .find(|e| e.id() == self.element_id)
+            .ok_or_else(|| ModelError::ElementNotFound(self.element_id.to_string()))?;
+        let DisplayElement::Text(t) = target else {
+            return Err(ModelError::CommandError(
+                "target element is not a TextElement".to_string(),
+            ));
+        };
+        if self.previous_text.is_none() {
+            self.previous_text = Some((kf_start, t.clone()));
+        }
+        *t = self.new_text.clone();
+        Ok(())
+    }
+
+    fn undo(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        let (kf_start, prev) = self
+            .previous_text
+            .clone()
+            .ok_or_else(|| ModelError::CommandError("command not executed".to_string()))?;
+        let layer = find_layer_mut(project, self.scene_id, self.layer_id)?;
+        let kf = layer
+            .keyframes
+            .get_mut(&kf_start)
+            .ok_or(ModelError::KeyframeNotFound(kf_start))?;
+        let elements = kf.content.as_vector_mut().ok_or_else(|| {
+            ModelError::CommandError("target keyframe is not a vector keyframe".to_string())
+        })?;
+        let target = elements
+            .iter_mut()
+            .find(|e| e.id() == self.element_id)
+            .ok_or_else(|| ModelError::ElementNotFound(self.element_id.to_string()))?;
+        if let DisplayElement::Text(t) = target {
+            *t = prev;
+        }
+        Ok(())
+    }
+}
+
+/// Undoable replacement of a library symbol's internal [`Timeline`] (used when exiting
+/// in-place symbol editing).
+#[derive(Debug, Clone)]
+pub struct UpdateSymbolTimelineCommand {
+    pub symbol_id: SymbolId,
+    pub old_timeline: Timeline,
+    pub new_timeline: Timeline,
+}
+
+impl UpdateSymbolTimelineCommand {
+    pub fn new(symbol_id: SymbolId, old_timeline: Timeline, new_timeline: Timeline) -> Self {
+        Self {
+            symbol_id,
+            old_timeline,
+            new_timeline,
+        }
+    }
+}
+
+impl Command for UpdateSymbolTimelineCommand {
+    fn description(&self) -> &str {
+        "Edit Symbol"
+    }
+
+    fn execute(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        let sym = project
+            .library
+            .symbols
+            .get_mut(&self.symbol_id)
+            .ok_or_else(|| ModelError::SymbolNotFound(self.symbol_id.to_string()))?;
+        sym.timeline = self.new_timeline.clone();
+        Ok(())
+    }
+
+    fn undo(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        let sym = project
+            .library
+            .symbols
+            .get_mut(&self.symbol_id)
+            .ok_or_else(|| ModelError::SymbolNotFound(self.symbol_id.to_string()))?;
+        sym.timeline = self.old_timeline.clone();
         Ok(())
     }
 }

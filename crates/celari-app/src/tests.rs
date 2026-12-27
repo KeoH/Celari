@@ -4336,3 +4336,373 @@ fn phase5_gradient_transform_width_tool_and_symbol_color_effects() {
     assert_eq!(inst.color_effect, fx);
     assert_eq!(inst.blend_mode, celari_model::BlendMode::Screen);
 }
+
+#[test]
+fn phase6_polystar_text_break_apart_free_transform_skew_multi_symbol_edit_and_svg_import() {
+    use crate::tools::FreeTransformMode;
+    use celari_model::{
+        DisplayElement, ElementId, TextElement, UpdateTextElementCommand,
+    };
+
+    // 1. Shortcuts G & T select Polystar & Text.
+    assert_eq!(
+        resolve_key_shortcut(Key::G, Modifiers::NONE, false),
+        Some(ShortcutAction::SelectTool(ToolKind::Polystar))
+    );
+    assert_eq!(
+        resolve_key_shortcut(Key::T, Modifiers::NONE, false),
+        Some(ShortcutAction::SelectTool(ToolKind::Text))
+    );
+
+    let mut app = CelariApp::new_headless();
+
+    // 2. Draw a Polystar and an Oval donut arc.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Polystar));
+    app.tools.on_pointer_down(
+        Point::new(150.0, 150.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(210.0, 150.0), false, &mut app.project, 0, 0, 0, 0.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let star_id = app.tools.selected_ids[0];
+
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Oval));
+    app.tools.settings.oval_start_angle_deg = 0.0;
+    app.tools.settings.oval_end_angle_deg = 270.0;
+    app.tools.settings.oval_inner_radius = 0.4;
+    app.tools.on_pointer_down(
+        Point::new(300.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.2,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(400.0, 200.0), false, &mut app.project, 0, 0, 0, 0.3);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let oval_id = app.tools.selected_ids[0];
+
+    // 3. Create Text element, edit via UpdateTextElementCommand, Break Apart (Ctrl+B), then Undo.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Text));
+    app.tools.on_pointer_down(
+        Point::new(500.0, 200.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.4,
+    );
+    let text_id = app.tools.selected_ids[0];
+    let scene_id = app.project.scenes[0].id;
+    let layer_id = app.project.scenes[0].timeline.layers[0].id;
+    let orig_text = match app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == text_id)
+        .unwrap()
+    {
+        DisplayElement::Text(t) => t.clone(),
+        other => panic!("expected Text, got {other:?}"),
+    };
+    let mut edited_text = orig_text;
+    edited_text.text = "AB".to_string();
+    app.history
+        .execute(
+            Box::new(UpdateTextElementCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                text_id,
+                edited_text,
+            )),
+            &mut app.project,
+        )
+        .unwrap();
+    app.handle_shortcut(ShortcutAction::BreakApartSymbol);
+    let outlined_id = app.tools.selected_ids[0];
+    match app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == outlined_id)
+        .unwrap()
+    {
+        DisplayElement::VectorObject(g) => assert_eq!(g.shapes.len(), 2),
+        other => panic!("expected outlined VectorObject, got {other:?}"),
+    }
+    app.history.undo(&mut app.project).unwrap();
+    assert!(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, DisplayElement::Text(t) if t.text == "AB"))
+    );
+    let _: fn() -> ElementId = ElementId::new;
+    let _ = std::mem::size_of::<TextElement>();
+
+    // 4. FreeTransform (Q): edge skew, multi-select transform, and Envelope warp.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::FreeTransform));
+    app.tools.select_only(star_id);
+    // Drag along the top edge (not midpoint) to skew_x.
+    let star_ov = app.tools.build_overlay(&app.project, 0, 0, 0).free_transform.unwrap();
+    let skew_grab = star_ov.corners_world[0].lerp(star_ov.edge_mids_world[0], 0.45);
+    app.tools.on_pointer_down(
+        skew_grab,
+        false,
+        6.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.5,
+    );
+    app.tools.on_pointer_drag(
+        skew_grab + kurbo::Vec2::new(30.0, 0.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.6,
+    );
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let skewed_t = *app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == star_id)
+        .unwrap()
+        .transform()
+        .unwrap();
+    assert!(skewed_t.skew_x.abs() > 0.1, "expected skew_x change, got {}", skewed_t.skew_x);
+
+    // Multi-selection drag moves both star & oval together.
+    app.tools.selected_ids = vec![star_id, oval_id];
+    let multi_ov = app.tools.build_overlay(&app.project, 0, 0, 0).free_transform.unwrap();
+    let multi_center = multi_ov.pivot_world;
+    app.tools.on_pointer_down(
+        multi_center,
+        false,
+        6.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.7,
+    );
+    app.tools.on_pointer_drag(
+        multi_center + kurbo::Vec2::new(40.0, 20.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.8,
+    );
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let star_after = *app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == star_id)
+        .unwrap()
+        .transform()
+        .unwrap();
+    assert!((star_after.x - (skewed_t.x + 40.0)).abs() < 1.0);
+    app.history.undo(&mut app.project).unwrap();
+
+    // Envelope warp distorts corner of oval shape.
+    app.tools.select_only(oval_id);
+    app.tools.settings.free_transform_mode = FreeTransformMode::Envelope;
+    let env_ov = app.tools.build_overlay(&app.project, 0, 0, 0).free_transform.unwrap();
+    assert!(env_ov.envelope_mode);
+    app.tools.on_pointer_down(
+        env_ov.corners_world[0],
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.9,
+    );
+    app.tools.on_pointer_drag(
+        env_ov.corners_world[0] + kurbo::Vec2::new(-25.0, -15.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        1.0,
+    );
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    app.history.undo(&mut app.project).unwrap();
+
+    // 5. In-place Symbol editing with scratch scene cleanup + isolated Undo history.
+    let conv_cmd = celari_model::ConvertSelectionToSymbolCommand::new(
+        scene_id,
+        layer_id,
+        0,
+        vec![star_id],
+        "StarSym",
+        celari_model::elements::SymbolKind::Graphic,
+        [150.0, 150.0],
+    );
+    app.history
+        .execute(Box::new(conv_cmd), &mut app.project)
+        .expect("convert star to symbol");
+    let sym_inst = match app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            DisplayElement::SymbolInstance(s) => Some(s.clone()),
+            _ => None,
+        })
+    {
+        Some(s) => s,
+        None => panic!("expected SymbolInstance after F8"),
+    };
+    let orig_sym_len = app.project.library.symbols[&sym_inst.symbol_id].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .len();
+    app.enter_symbol_edit(sym_inst.symbol_id, sym_inst.transform);
+    assert!(app.is_editing_symbol());
+    assert_eq!(app.project.scenes.len(), 2);
+    // Draw a rectangle inside the symbol edit scratch scene.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+    app.tools.on_pointer_down(
+        Point::new(0.0, 0.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        app.scene_idx,
+        0,
+        0,
+        1.1,
+    );
+    app.tools.on_pointer_drag(
+        Point::new(40.0, 40.0),
+        false,
+        &mut app.project,
+        app.scene_idx,
+        0,
+        0,
+        1.2,
+    );
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, app.scene_idx, 0, 0)
+        .unwrap();
+    app.sync_active_symbol_edit();
+    let clean = app.clean_project_for_serialization();
+    assert_eq!(clean.scenes.len(), 1);
+    assert_eq!(
+        clean.library.symbols[&sym_inst.symbol_id].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        orig_sym_len + 1
+    );
+    app.exit_symbol_edit_to_depth(0);
+    assert!(!app.is_editing_symbol());
+    assert_eq!(app.project.scenes.len(), 1);
+    // Undo on parent history reverts symbol timeline cleanly without dangling scratch_scene_id!
+    app.history.undo(&mut app.project).unwrap();
+    assert_eq!(
+        app.project.library.symbols[&sym_inst.symbol_id].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        orig_sym_len
+    );
+
+    // 6. SVG import adds a VectorGroup and undoes cleanly.
+    let imported = app
+        .import_svg_str(
+            r##"<svg width="100" height="80"><rect x="0" y="0" width="50" height="40" fill="#ff0000"/></svg>"##,
+            "test.svg",
+        )
+        .expect("import_svg_str");
+    assert_eq!(imported, 1);
+    let svg_id = app.tools.selected_ids[0];
+    app.history.undo(&mut app.project).unwrap();
+    assert!(
+        !app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .iter()
+            .any(|e| e.id() == svg_id)
+    );
+}

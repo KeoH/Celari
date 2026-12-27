@@ -283,6 +283,35 @@ pub fn optimize_path(path: &BezPath, tolerance: f64) -> OptimizeReport {
     }
 }
 
+/// Warps `path` from axis-aligned `src_bbox` onto the arbitrary quad `dst_corners = [TL, TR, BR, BL]`
+/// using bilinear interpolation across all anchor and Bézier control points.
+pub fn apply_envelope_quad(path: &BezPath, src_bbox: kurbo::Rect, dst_corners: [Point; 4]) -> BezPath {
+    let w = src_bbox.width();
+    let h = src_bbox.height();
+    if w.abs() < 1e-6 || h.abs() < 1e-6 {
+        return path.clone();
+    }
+    let [tl, tr, br, bl] = dst_corners;
+    let warp = |p: Point| -> Point {
+        let u = (p.x - src_bbox.x0) / w;
+        let v = (p.y - src_bbox.y0) / h;
+        let top = tl.lerp(tr, u);
+        let bot = bl.lerp(br, u);
+        top.lerp(bot, v)
+    };
+    let mut out = BezPath::new();
+    for &el in path.elements() {
+        match el {
+            PathEl::MoveTo(p) => out.move_to(warp(p)),
+            PathEl::LineTo(p) => out.line_to(warp(p)),
+            PathEl::QuadTo(p1, p2) => out.quad_to(warp(p1), warp(p2)),
+            PathEl::CurveTo(p1, p2, p3) => out.curve_to(warp(p1), warp(p2), warp(p3)),
+            PathEl::ClosePath => out.close_path(),
+        }
+    }
+    out
+}
+
 fn rdp(points: &[Point], epsilon: f64) -> Vec<Point> {
     if points.len() <= 2 {
         return points.to_vec();

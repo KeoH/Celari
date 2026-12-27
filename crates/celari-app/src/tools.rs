@@ -6,20 +6,21 @@ use celari_model::{
     AddElementCommand, ColorRef, ColorRgba8, CommandHistory, DisplayElement, ElementId, FillRule,
     FillStyle, GradientExtend, GradientStop, LayerId, PathElement, Project,
     ReplaceKeyframeElementsCommand, SceneId, SerializableBezPath, StrokeCap, StrokeJoin,
-    StrokeStyle, StrokeWidthPoint, SymbolId, SymbolPlayback, Transform2D,
-    UpdateElementTransformCommand, UpdateShapeStyleCommand, VectorGroup, VectorShape,
+    StrokeStyle, StrokeWidthPoint, SymbolId, SymbolPlayback, TextAlignment, TextElement,
+    Transform2D, UpdateElementTransformCommand, UpdateShapeStyleCommand, VectorGroup, VectorShape,
 };
 use celari_vector::{
     BooleanOp, BrushConfig, BrushSample, BrushStabilizer, BrushTipShape, CurveDragOptions,
     EdgeHit, EndpointEnd, EraserMode, EraserStroke, GapCloseSize, MarqueeMode, NodeCornerMode,
-    PaintBucketAction, SpatialIndex, StabilizerConfig, StrokeStabilizer, boolean_op,
-    can_close_open_subpath, close_open_path_welding_ends, convert_anchor_mode, deform_path_segment,
-    delete_anchor_nodes, ellipse_in_rect, erase_stroke_from_groups_with_selection,
-    expand_brush_stroke, expand_brush_stroke_clean, insert_node_at_segment, line_path,
-    move_handle_with_symmetry, open_subpath_endpoints, rect_path, resolve_paint_bucket,
-    transform_serializable_path, weld_open_paths,
+    OvalArcOptions, PaintBucketAction, PolystarOptions, SpatialIndex, StabilizerConfig,
+    StrokeStabilizer, apply_envelope_quad, boolean_op, can_close_open_subpath,
+    close_open_path_welding_ends, convert_anchor_mode, deform_path_segment, delete_anchor_nodes,
+    erase_stroke_from_groups_with_selection, expand_brush_stroke, expand_brush_stroke_clean,
+    insert_node_at_segment, line_path, move_handle_with_symmetry, open_subpath_endpoints,
+    oval_arc_path, polystar_path, rect_path, resolve_paint_bucket, rounded_rect_path,
+    text_local_bbox, transform_serializable_path, weld_open_paths,
 };
-use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape, Vec2};
+use kurbo::{Affine, BezPath, PathEl, Point, Rect, RoundedRectRadii, Shape, Vec2};
 
 use crate::shortcuts::ToolKind;
 use crate::snap::{SmartGuideLine, SnapSettings, snap_point, snap_rect_delta};
@@ -61,6 +62,14 @@ pub enum FillKind {
     RadialGradient,
 }
 
+/// Sub-mode for the Free Transform (`Q`) tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FreeTransformMode {
+    #[default]
+    Standard,
+    Envelope,
+}
+
 /// Shared configurable tool parameters edited in the Inspector and applied when drawing.
 #[derive(Debug, Clone)]
 pub struct ToolSettings {
@@ -79,12 +88,22 @@ pub struct ToolSettings {
     pub stroke_width_profile: Vec<StrokeWidthPoint>,
     pub line_mode: LineMode,
     pub lasso_mode: LassoMode,
+    pub free_transform_mode: FreeTransformMode,
     pub eyedropper_auto_switch_bucket: bool,
     pub pencil_config: StabilizerConfig,
     pub brush_config: BrushConfig,
     pub brush_paint_mode: BrushPaintMode,
     pub tablet_settings: TabletSettings,
     pub rect_corner_radius: f64,
+    pub rect_corner_radii: [f64; 4],
+    pub rect_lock_corners: bool,
+    pub oval_start_angle_deg: f64,
+    pub oval_end_angle_deg: f64,
+    pub oval_inner_radius: f64,
+    pub polystar: PolystarOptions,
+    pub text_font_family: String,
+    pub text_font_size: f64,
+    pub text_alignment: TextAlignment,
     pub eraser_mode: EraserMode,
     pub eraser_radius: f64,
     pub gap_close: GapCloseSize,
@@ -119,12 +138,22 @@ impl Default for ToolSettings {
             stroke_width_profile: Vec::new(),
             line_mode: LineMode::Single,
             lasso_mode: LassoMode::Freehand,
+            free_transform_mode: FreeTransformMode::Standard,
             eyedropper_auto_switch_bucket: false,
             pencil_config: StabilizerConfig::default(),
             brush_config: BrushConfig::default(),
             brush_paint_mode: BrushPaintMode::Normal,
             tablet_settings: TabletSettings::default(),
             rect_corner_radius: 0.0,
+            rect_corner_radii: [0.0; 4],
+            rect_lock_corners: true,
+            oval_start_angle_deg: 0.0,
+            oval_end_angle_deg: 360.0,
+            oval_inner_radius: 0.0,
+            polystar: PolystarOptions::default(),
+            text_font_family: "Sans".to_string(),
+            text_font_size: 48.0,
+            text_alignment: TextAlignment::Left,
             eraser_mode: EraserMode::Normal,
             eraser_radius: 14.0,
             gap_close: GapCloseSize::Small,
@@ -257,6 +286,10 @@ pub enum TransformHandle {
     BottomLeft,
     BottomCenter,
     BottomRight,
+    SkewTop,
+    SkewBottom,
+    SkewLeft,
+    SkewRight,
     Rotate,
     Pivot,
     Body,
@@ -267,6 +300,7 @@ pub enum PrimitiveKind {
     Line,
     Oval,
     Rectangle,
+    Polystar,
 }
 
 /// Snap candidate when dragging an open path endpoint in Subselection (`A`).
@@ -346,6 +380,7 @@ pub struct FreeTransformOverlay {
     pub edge_mids_world: [Point; 4],
     pub pivot_world: Point,
     pub rotate_handle_world: Point,
+    pub envelope_mode: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -398,6 +433,21 @@ enum ActiveDrag {
         initial: Transform2D,
         local_bbox: Rect,
         start_world: Point,
+    },
+    FreeTransformMulti {
+        initials: Vec<(ElementId, Transform2D)>,
+        union_bbox: Rect,
+        pivot_world: Point,
+        handle: TransformHandle,
+        start_world: Point,
+    },
+    EnvelopeWarp {
+        group_id: ElementId,
+        initial_shapes: Vec<VectorShape>,
+        local_bbox: Rect,
+        initial_corners_local: [Point; 4],
+        corner_idx: usize,
+        inv_affine: Affine,
     },
     Pencil {
         stabilizer: StrokeStabilizer,
@@ -1618,7 +1668,33 @@ impl ToolController {
                 let elements = active_elements(project, scene_idx, layer_idx, frame)
                     .unwrap_or(&[])
                     .to_vec();
-                if let Some(primary_id) = self.selected_ids.first().copied()
+                if self.selected_ids.len() > 1 {
+                    let initials: Vec<(ElementId, Transform2D)> = elements
+                        .iter()
+                        .filter(|e| self.selected_ids.contains(&e.id()))
+                        .filter_map(|e| e.transform().copied().map(|t| (e.id(), t)))
+                        .collect();
+                    if let Some(union_bbox) =
+                        selection_world_bbox(project, scene_idx, layer_idx, frame, &self.selected_ids)
+                        && !initials.is_empty()
+                    {
+                        if let Some(handle) = hit_test_transform_handles(
+                            Transform2D::IDENTITY,
+                            union_bbox,
+                            world_pt,
+                            tolerance_world,
+                        ) {
+                            self.drag = Some(ActiveDrag::FreeTransformMulti {
+                                initials,
+                                union_bbox,
+                                pivot_world: union_bbox.center(),
+                                handle,
+                                start_world: world_pt,
+                            });
+                            return false;
+                        }
+                    }
+                } else if let Some(primary_id) = self.selected_ids.first().copied()
                     && let Some(el) = elements.iter().find(|e| e.id() == primary_id)
                     && let Some(transform) = el.transform().copied()
                 {
@@ -1626,6 +1702,33 @@ impl ToolController {
                     if let Some(handle) =
                         hit_test_transform_handles(transform, local_bbox, world_pt, tolerance_world)
                     {
+                        let corner_idx = match handle {
+                            TransformHandle::TopLeft => Some(0),
+                            TransformHandle::TopRight => Some(1),
+                            TransformHandle::BottomRight => Some(2),
+                            TransformHandle::BottomLeft => Some(3),
+                            _ => None,
+                        };
+                        if self.settings.free_transform_mode == FreeTransformMode::Envelope
+                            && let Some(ci) = corner_idx
+                            && let DisplayElement::VectorObject(group) = el
+                        {
+                            let corners_local = [
+                                Point::new(local_bbox.x0, local_bbox.y0),
+                                Point::new(local_bbox.x1, local_bbox.y0),
+                                Point::new(local_bbox.x1, local_bbox.y1),
+                                Point::new(local_bbox.x0, local_bbox.y1),
+                            ];
+                            self.drag = Some(ActiveDrag::EnvelopeWarp {
+                                group_id: group.id,
+                                initial_shapes: group.shapes.clone(),
+                                local_bbox,
+                                initial_corners_local: corners_local,
+                                corner_idx: ci,
+                                inv_affine: transform.to_affine().inverse(),
+                            });
+                            return false;
+                        }
                         self.drag = Some(ActiveDrag::FreeTransform {
                             element_id: primary_id,
                             handle,
@@ -1815,6 +1918,62 @@ impl ToolController {
                     current_world: snapped_pt,
                     shift,
                 });
+            }
+            ToolKind::Polystar => {
+                let stage_size = (
+                    f64::from(project.settings.width),
+                    f64::from(project.settings.height),
+                );
+                let snapped_pt = if self.snap.any_snap_enabled() {
+                    snap_point(world_pt, &self.snap, stage_size, &[], tolerance_world).point
+                } else {
+                    world_pt
+                };
+                self.drag = Some(ActiveDrag::Primitive {
+                    kind: PrimitiveKind::Polystar,
+                    start_world: snapped_pt,
+                    current_world: snapped_pt,
+                    shift,
+                });
+            }
+            ToolKind::Text => {
+                if let Some(elements) = active_elements(project, scene_idx, layer_idx, frame) {
+                    for el in elements.iter().rev() {
+                        if matches!(el, DisplayElement::Text(_))
+                            && element_world_bbox(el, project)
+                                .inflate(tolerance_world, tolerance_world)
+                                .contains(world_pt)
+                        {
+                            self.select_only(el.id());
+                            return false;
+                        }
+                    }
+                }
+                let text_id = ElementId::new();
+                let mut tr = Transform2D::IDENTITY;
+                tr.x = world_pt.x;
+                tr.y = world_pt.y;
+                let text_el = TextElement {
+                    id: text_id,
+                    text: "Text".to_string(),
+                    font_family: self.settings.text_font_family.clone(),
+                    font_size: self.settings.text_font_size,
+                    color: self.settings.fill_color,
+                    alignment: self.settings.text_alignment,
+                    max_width: None,
+                    transform: tr,
+                };
+                let cmd = AddElementCommand::new(
+                    scene_id,
+                    layer_id,
+                    frame,
+                    DisplayElement::Text(text_el),
+                );
+                if history.execute(Box::new(cmd), project).is_ok() {
+                    self.select_only(text_id);
+                    return true;
+                }
+                return false;
             }
             ToolKind::PaintBucket => {
                 let Some(elements) =
@@ -2400,6 +2559,59 @@ impl ToolController {
                     *t = updated;
                 }
             }
+            ActiveDrag::FreeTransformMulti {
+                initials,
+                union_bbox,
+                pivot_world,
+                handle,
+                start_world,
+            } => {
+                let base_init = Transform2D {
+                    x: pivot_world.x,
+                    y: pivot_world.y,
+                    pivot_x: pivot_world.x,
+                    pivot_y: pivot_world.y,
+                    ..Transform2D::IDENTITY
+                };
+                let delta_t = compute_free_transform(
+                    base_init,
+                    *union_bbox,
+                    *handle,
+                    *start_world,
+                    world_pt,
+                    shift,
+                );
+                let delta_affine = delta_t.to_affine() * base_init.to_affine().inverse();
+                if let Some(elements) = active_elements_mut(project, scene_idx, layer_idx, frame) {
+                    for (id, init_t) in initials.iter() {
+                        if let Some(el) = elements.iter_mut().find(|e| e.id() == *id)
+                            && let Some(t) = el.transform_mut()
+                        {
+                            *t = apply_affine_to_transform_2d(*init_t, delta_affine);
+                        }
+                    }
+                }
+            }
+            ActiveDrag::EnvelopeWarp {
+                group_id,
+                initial_shapes,
+                local_bbox,
+                initial_corners_local,
+                corner_idx,
+                inv_affine,
+            } => {
+                let mut corners = *initial_corners_local;
+                corners[*corner_idx] = *inv_affine * world_pt;
+                if let Some(elements) = active_elements_mut(project, scene_idx, layer_idx, frame)
+                    && let Some(DisplayElement::VectorObject(group)) =
+                        elements.iter_mut().find(|e| e.id() == *group_id)
+                {
+                    for (shape, orig) in group.shapes.iter_mut().zip(initial_shapes.iter()) {
+                        let warped = apply_envelope_quad(&orig.path.to_kurbo(), *local_bbox, corners);
+                        shape.path = SerializableBezPath::from(&warped);
+                    }
+                }
+            }
             ActiveDrag::Pencil {
                 stabilizer,
                 last_raw,
@@ -2906,6 +3118,60 @@ impl ToolController {
                     .map_err(|e| e.to_string())?;
                 Ok(true)
             }
+            ActiveDrag::FreeTransformMulti { initials, .. } => {
+                let Some(mut updated_els) =
+                    active_elements(project, scene_idx, layer_idx, frame).map(|s| s.to_vec())
+                else {
+                    return Ok(false);
+                };
+                if let Some(els) = active_elements_mut(project, scene_idx, layer_idx, frame) {
+                    for (id, init_t) in initials {
+                        if let Some(el) = els.iter_mut().find(|e| e.id() == id)
+                            && let Some(t) = el.transform_mut()
+                        {
+                            *t = init_t;
+                        }
+                    }
+                }
+                let _ = &mut updated_els;
+                let cmd = ReplaceKeyframeElementsCommand::new(
+                    scene_id,
+                    layer_id,
+                    frame,
+                    updated_els,
+                );
+                history
+                    .execute(Box::new(cmd), project)
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+            ActiveDrag::EnvelopeWarp {
+                group_id,
+                initial_shapes,
+                ..
+            } => {
+                let Some(updated_els) =
+                    active_elements(project, scene_idx, layer_idx, frame).map(|s| s.to_vec())
+                else {
+                    return Ok(false);
+                };
+                if let Some(els) = active_elements_mut(project, scene_idx, layer_idx, frame)
+                    && let Some(DisplayElement::VectorObject(g)) =
+                        els.iter_mut().find(|e| e.id() == group_id)
+                {
+                    g.shapes = initial_shapes;
+                }
+                let cmd = ReplaceKeyframeElementsCommand::new(
+                    scene_id,
+                    layer_id,
+                    frame,
+                    updated_els,
+                );
+                history
+                    .execute(Box::new(cmd), project)
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
+            }
             ActiveDrag::Pencil {
                 mut stabilizer,
                 start_world,
@@ -3124,7 +3390,7 @@ impl ToolController {
                     start_world,
                     current_world,
                     drag_shift,
-                    self.settings.rect_corner_radius,
+                    &self.settings,
                 )?;
                 let fill = if is_line {
                     None
@@ -3411,16 +3677,36 @@ impl ToolController {
             }
         }
 
-        if self.active_tool == ToolKind::FreeTransform
-            && let Some(primary_id) = self.selected_ids.first().copied()
-            && let Some(el) = elements.iter().find(|e| e.id() == primary_id)
-            && let Some(transform) = el.transform().copied()
-        {
-            overlay.free_transform = Some(build_free_transform_overlay(
-                primary_id,
-                transform,
-                element_local_bbox(el, project),
-            ));
+        if self.active_tool == ToolKind::FreeTransform {
+            if self.selected_ids.len() > 1 {
+                if let Some(union_bbox) =
+                    selection_world_bbox(project, scene_idx, layer_idx, frame, &self.selected_ids)
+                {
+                    let c = union_bbox.center();
+                    let tr = Transform2D {
+                        x: c.x,
+                        y: c.y,
+                        pivot_x: c.x,
+                        pivot_y: c.y,
+                        ..Transform2D::IDENTITY
+                    };
+                    let mut ov = build_free_transform_overlay(ElementId::new(), tr, union_bbox);
+                    ov.envelope_mode = false;
+                    overlay.free_transform = Some(ov);
+                }
+            } else if let Some(primary_id) = self.selected_ids.first().copied()
+                && let Some(el) = elements.iter().find(|e| e.id() == primary_id)
+                && let Some(transform) = el.transform().copied()
+            {
+                let mut ov = build_free_transform_overlay(
+                    primary_id,
+                    transform,
+                    element_local_bbox(el, project),
+                );
+                ov.envelope_mode = self.settings.free_transform_mode == FreeTransformMode::Envelope
+                    && matches!(el, DisplayElement::VectorObject(_));
+                overlay.free_transform = Some(ov);
+            }
         }
 
         if let Some(ref poly) = self.active_polyline {
@@ -3518,7 +3804,7 @@ impl ToolController {
                         *start_world,
                         *current_world,
                         *shift,
-                        self.settings.rect_corner_radius,
+                        &self.settings,
                     ) {
                         overlay.live_preview_path = Some(path);
                         overlay.live_preview_filled = !is_line && self.settings.use_fill;
@@ -3594,6 +3880,29 @@ fn restore_drag_initial(
                 && let Some(t) = el.transform_mut()
             {
                 *t = initial;
+            }
+        }
+        ActiveDrag::FreeTransformMulti { initials, .. } => {
+            if let Some(elements) = active_elements_mut(project, scene_idx, layer_idx, frame) {
+                for (id, init_t) in initials {
+                    if let Some(el) = elements.iter_mut().find(|e| e.id() == id)
+                        && let Some(t) = el.transform_mut()
+                    {
+                        *t = init_t;
+                    }
+                }
+            }
+        }
+        ActiveDrag::EnvelopeWarp {
+            group_id,
+            initial_shapes,
+            ..
+        } => {
+            if let Some(elements) = active_elements_mut(project, scene_idx, layer_idx, frame)
+                && let Some(DisplayElement::VectorObject(g)) =
+                    elements.iter_mut().find(|e| e.id() == group_id)
+            {
+                g.shapes = initial_shapes;
             }
         }
         ActiveDrag::GradientTransform {
@@ -4246,7 +4555,7 @@ fn element_local_bbox_inner(
             .get(&bmp.asset_id)
             .map(|m| Rect::new(0.0, 0.0, f64::from(m.width), f64::from(m.height)))
             .unwrap_or_else(|| Rect::new(-64.0, -64.0, 64.0, 64.0)),
-        DisplayElement::Text(_) => Rect::new(-64.0, -64.0, 64.0, 64.0),
+        DisplayElement::Text(t) => text_local_bbox(t),
         DisplayElement::PlanarCanvas(_) => Rect::new(0.0, 0.0, 100.0, 100.0),
     }
 }
@@ -4369,7 +4678,56 @@ fn build_free_transform_overlay(
         edge_mids_world: [tc, mr, bc, ml],
         pivot_world,
         rotate_handle_world,
+        envelope_mode: false,
     }
+}
+
+fn dist_to_segment(p: Point, a: Point, b: Point) -> f64 {
+    let ab = b - a;
+    let len2 = ab.hypot2();
+    if len2 <= 1e-9 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn apply_affine_to_transform_2d(init: Transform2D, delta_world: Affine) -> Transform2D {
+    let composed = delta_world * init.to_affine();
+    let coeffs = composed.as_coeffs();
+    let (a, b, c, d, tx, ty) = (coeffs[0], coeffs[1], coeffs[2], coeffs[3], coeffs[4], coeffs[5]);
+    let pivot = Point::new(init.pivot_x, init.pivot_y);
+    let rotation = b.atan2(a);
+    let (sin_r, cos_r) = (-rotation).sin_cos();
+    let ra = cos_r * a - sin_r * b;
+    let rb = sin_r * a + cos_r * b;
+    let rc = cos_r * c - sin_r * d;
+    let rd = sin_r * c + cos_r * d;
+    let _ = rb;
+    let scale_x = if ra.abs() > 1e-4 { ra } else { init.scale_x };
+    let scale_y = if rd.abs() > 1e-4 { rd } else { init.scale_y };
+    let skew_x = if scale_y.abs() > 1e-4 {
+        (rc / scale_y).clamp(-4.0, 4.0)
+    } else {
+        init.skew_x
+    };
+    let mut out = Transform2D {
+        x: 0.0,
+        y: 0.0,
+        pivot_x: pivot.x,
+        pivot_y: pivot.y,
+        scale_x,
+        scale_y,
+        skew_x,
+        skew_y: 0.0,
+        rotation,
+    };
+    let p_mapped = out.to_affine() * pivot;
+    let p_target = composed * pivot;
+    out.x = p_target.x - p_mapped.x;
+    out.y = p_target.y - p_mapped.y;
+    let _ = (tx, ty);
+    out
 }
 
 fn hit_test_transform_handles(
@@ -4405,6 +4763,20 @@ fn hit_test_transform_handles(
     ];
     for (pos, h) in mid_handles {
         if pos.distance(world_pt) <= tol {
+            return Some(h);
+        }
+    }
+
+    // Skew handles along the 4 edges (outside the exact midpoint scale handle).
+    let edge_tol = tol * 0.9;
+    let skew_edges = [
+        (ov.corners_world[0], ov.corners_world[1], TransformHandle::SkewTop),
+        (ov.corners_world[1], ov.corners_world[2], TransformHandle::SkewRight),
+        (ov.corners_world[2], ov.corners_world[3], TransformHandle::SkewBottom),
+        (ov.corners_world[3], ov.corners_world[0], TransformHandle::SkewLeft),
+    ];
+    for (a, b, h) in skew_edges {
+        if dist_to_segment(world_pt, a, b) <= edge_tol {
             return Some(h);
         }
     }
@@ -4446,6 +4818,32 @@ fn compute_free_transform(
             let drift = old_world_of_old_origin - new_world_of_old_origin;
             out.x += drift.x;
             out.y += drift.y;
+        }
+        TransformHandle::SkewTop | TransformHandle::SkewBottom => {
+            let inv = init_affine.inverse();
+            let local_start = inv * start_world;
+            let local_cur = inv * world_pt;
+            let h = local_bbox.height().abs().max(1.0);
+            let sign = if matches!(handle, TransformHandle::SkewTop) {
+                -1.0
+            } else {
+                1.0
+            };
+            out.skew_x = (initial.skew_x + sign * (local_cur.x - local_start.x) / h)
+                .clamp(-3.0, 3.0);
+        }
+        TransformHandle::SkewLeft | TransformHandle::SkewRight => {
+            let inv = init_affine.inverse();
+            let local_start = inv * start_world;
+            let local_cur = inv * world_pt;
+            let w = local_bbox.width().abs().max(1.0);
+            let sign = if matches!(handle, TransformHandle::SkewLeft) {
+                -1.0
+            } else {
+                1.0
+            };
+            out.skew_y = (initial.skew_y + sign * (local_cur.y - local_start.y) / w)
+                .clamp(-3.0, 3.0);
         }
         TransformHandle::Rotate => {
             let v0 = start_world - pivot_world;
@@ -4809,12 +5207,12 @@ fn build_primitive_path(
     start: Point,
     end: Point,
     shift: bool,
-    corner_radius: f64,
+    settings: &ToolSettings,
 ) -> Result<(BezPath, bool), String> {
     let constrained_end = if shift {
         match kind {
             PrimitiveKind::Line => constrain_line_endpoint(start, end, true),
-            PrimitiveKind::Oval | PrimitiveKind::Rectangle => {
+            PrimitiveKind::Oval | PrimitiveKind::Rectangle | PrimitiveKind::Polystar => {
                 let dx = end.x - start.x;
                 let dy = end.y - start.y;
                 let side = dx.abs().max(dy.abs());
@@ -4832,11 +5230,33 @@ fn build_primitive_path(
         PrimitiveKind::Line => line_path(start, constrained_end)
             .map(|p| (p, true))
             .map_err(|e| e.to_string()),
-        PrimitiveKind::Oval => ellipse_in_rect(Rect::from_points(start, constrained_end))
-            .map(|p| (p, false))
-            .map_err(|e| e.to_string()),
+        PrimitiveKind::Oval => oval_arc_path(
+            Rect::from_points(start, constrained_end),
+            OvalArcOptions {
+                start_angle_deg: settings.oval_start_angle_deg,
+                end_angle_deg: settings.oval_end_angle_deg,
+                inner_radius_ratio: settings.oval_inner_radius,
+                close_path: true,
+            },
+        )
+        .map(|p| (p, false))
+        .map_err(|e| e.to_string()),
         PrimitiveKind::Rectangle => {
-            rect_path(Rect::from_points(start, constrained_end), corner_radius)
+            let rect = Rect::from_points(start, constrained_end);
+            if settings.rect_lock_corners {
+                rect_path(rect, settings.rect_corner_radius)
+                    .map(|p| (p, false))
+                    .map_err(|e| e.to_string())
+            } else {
+                let [tl, tr, br, bl] = settings.rect_corner_radii;
+                rounded_rect_path(rect, RoundedRectRadii::new(tl, tr, br, bl))
+                    .map(|p| (p, false))
+                    .map_err(|e| e.to_string())
+            }
+        }
+        PrimitiveKind::Polystar => {
+            let radius = start.distance(constrained_end).max(1.0);
+            polystar_path(start, radius, settings.polystar)
                 .map(|p| (p, false))
                 .map_err(|e| e.to_string())
         }
