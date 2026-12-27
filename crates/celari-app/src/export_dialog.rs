@@ -57,6 +57,8 @@ pub struct ExportDialog {
     pub range_start: u32,
     pub range_end: u32,
     pub crf: u8,
+    pub ffmpeg_path: Option<PathBuf>,
+    pub prefer_gpu: bool,
     running: bool,
     cancel: Option<ExportCancel>,
     rx: Option<Receiver<ExportWorkerMessage>>,
@@ -86,6 +88,8 @@ impl ExportDialog {
             range_start: 0,
             range_end: 48,
             crf: 18,
+            ffmpeg_path: None,
+            prefer_gpu: true,
             running: false,
             cancel: None,
             rx: None,
@@ -93,6 +97,24 @@ impl ExportDialog {
             last_report: None,
             last_error: None,
         }
+    }
+
+    /// Applies persisted export preference defaults.
+    pub fn apply_preference_defaults(
+        &mut self,
+        default_format: &str,
+        transparent_png: bool,
+        ffmpeg_path: Option<PathBuf>,
+        prefer_gpu: bool,
+    ) {
+        self.mode = match default_format.trim().to_ascii_lowercase().as_str() {
+            "webm" => ExportModeChoice::VideoWebm,
+            "png-seq" | "png_seq" | "png" => ExportModeChoice::PngSequenceWav,
+            _ => ExportModeChoice::VideoMp4,
+        };
+        self.transparent_background = transparent_png;
+        self.ffmpeg_path = ffmpeg_path;
+        self.prefer_gpu = prefer_gpu;
     }
 
     pub fn open_for_project(&mut self, project: &Project, scene_idx: usize) {
@@ -520,8 +542,8 @@ impl ExportDialog {
             wav_bit_depth: self.wav_bit_depth,
             video_format,
             crf: Some(self.crf),
-            ffmpeg_path: None,
-            prefer_gpu: true,
+            ffmpeg_path: self.ffmpeg_path.clone(),
+            prefer_gpu: self.prefer_gpu,
         };
 
         let mode = self.mode;

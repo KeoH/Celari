@@ -4,8 +4,10 @@
 //! and accepts injected native stylus samples via [`TabletInputState::feed_external_stylus`].
 //! Falls back smoothly to mouse velocity pressure when configured.
 
+use serde::{Deserialize, Serialize};
+
 /// Pressure response curve applied to normalized stylus pressure in `0.0..=1.0`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PressureCurve {
     Soft,
     #[default]
@@ -38,12 +40,16 @@ pub struct StylusSample {
 }
 
 /// User-configurable pressure and stylus preferences.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TabletSettings {
     pub use_pressure: bool,
     pub pressure_curve: PressureCurve,
     pub mouse_velocity_pressure: bool,
     pub use_tilt: bool,
+    pub min_pressure: f32,
+    pub max_pressure: f32,
+    pub auto_eraser_tip: bool,
 }
 
 impl Default for TabletSettings {
@@ -53,6 +59,9 @@ impl Default for TabletSettings {
             pressure_curve: PressureCurve::Linear,
             mouse_velocity_pressure: true,
             use_tilt: false,
+            min_pressure: 0.05,
+            max_pressure: 1.0,
+            auto_eraser_tip: true,
         }
     }
 }
@@ -140,8 +149,11 @@ impl TabletInputState {
         if !settings.use_pressure {
             return 1.0;
         }
+        let lo = f64::from(settings.min_pressure).clamp(0.0, 0.95);
+        let hi = f64::from(settings.max_pressure).clamp(lo + 0.05, 1.0);
+        let remap = |p: f64| lo + p.clamp(0.0, 1.0) * (hi - lo);
         if let Some(raw) = self.latest_force {
-            return settings.pressure_curve.apply(raw);
+            return remap(settings.pressure_curve.apply(raw));
         }
         if settings.mouse_velocity_pressure {
             let speed = if speed_px_per_sec.is_finite() {
@@ -150,9 +162,9 @@ impl TabletInputState {
                 0.0
             };
             let raw = (1.0 - (speed / 2200.0)).clamp(0.25, 1.0);
-            return settings.pressure_curve.apply(raw);
+            return remap(settings.pressure_curve.apply(raw));
         }
-        0.85
+        remap(0.85)
     }
 
     pub fn current_tilt(&self) -> (f64, f64) {

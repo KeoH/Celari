@@ -21,12 +21,13 @@ pub trait Command: std::fmt::Debug + Send + Sync {
     fn undo(&mut self, project: &mut Project) -> Result<(), ModelError>;
 }
 
-/// Unlimited Undo/Redo command history with dirty-state tracking.
+/// Undo/Redo command history with dirty-state tracking and optional undo limit.
 #[derive(Debug, Default)]
 pub struct CommandHistory {
     undo_stack: Vec<Box<dyn Command>>,
     redo_stack: Vec<Box<dyn Command>>,
     saved_depth: Option<usize>,
+    max_undo: Option<usize>,
 }
 
 impl CommandHistory {
@@ -35,6 +36,27 @@ impl CommandHistory {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             saved_depth: Some(0),
+            max_undo: None,
+        }
+    }
+
+    /// Configures a maximum number of retained undo entries (`None` or `Some(0)` = unlimited).
+    pub fn set_max_undo(&mut self, limit: Option<usize>) {
+        self.max_undo = limit.filter(|&n| n > 0);
+        self.trim_undo_stack();
+    }
+
+    pub fn max_undo(&self) -> Option<usize> {
+        self.max_undo
+    }
+
+    fn trim_undo_stack(&mut self) {
+        if let Some(max) = self.max_undo
+            && self.undo_stack.len() > max
+        {
+            let drop_count = self.undo_stack.len() - max;
+            self.undo_stack.drain(0..drop_count);
+            self.saved_depth = self.saved_depth.and_then(|d| d.checked_sub(drop_count));
         }
     }
 
@@ -52,6 +74,7 @@ impl CommandHistory {
         }
         self.redo_stack.clear();
         self.undo_stack.push(cmd);
+        self.trim_undo_stack();
         Ok(())
     }
 

@@ -5,8 +5,10 @@ use celari_model::ColorRgba8;
 use egui::epaint::{CornerRadius, Shadow};
 use egui::{Color32, Context, Stroke, Visuals};
 
+use serde::{Deserialize, Serialize};
+
 /// Available UI theme modes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeMode {
     #[default]
     GrafitoSuave,

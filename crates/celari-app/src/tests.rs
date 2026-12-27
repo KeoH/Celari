@@ -1390,7 +1390,7 @@ fn external_master_library_import_sync_unlink_and_clr_roundtrip() {
 
 #[test]
 fn language_defaults_to_english_switches_to_spanish_and_persists_preferences() {
-    use crate::i18n::{AppPreferences, Language, load_preferences_from, save_preferences_to};
+    use crate::i18n::{Language, load_preferences_from, save_preferences_to};
     use crate::scene_panel::ScenePanelAction;
 
     let mut app = CelariApp::new_headless();
@@ -1434,8 +1434,9 @@ fn language_defaults_to_english_switches_to_spanish_and_persists_preferences() {
     let prefs_path = tmp_dir.join("preferences.json");
     assert_eq!(load_preferences_from(&prefs_path).language, Language::English);
 
-    let prefs = AppPreferences {
+    let prefs = crate::i18n::AppPreferences {
         language: Language::Spanish,
+        ..crate::i18n::AppPreferences::default()
     };
     save_preferences_to(&prefs_path, &prefs).expect("save preferences");
     assert_eq!(load_preferences_from(&prefs_path), prefs);
@@ -4808,4 +4809,117 @@ fn phase7_merge_drawing_default_object_toggle_j_and_close_unsaved_confirmation()
     app.request_quit(&ctx);
     assert!(app.allow_close);
     assert!(app.pending_transition.is_none());
+}
+
+#[test]
+fn preferences_legacy_json_loads_with_defaults_and_full_roundtrip() {
+    use crate::i18n::{Language, load_preferences_from, save_preferences_to};
+    use crate::tablet::PressureCurve;
+
+    let dir = temp_test_dir("legacy_prefs");
+    let path = dir.join("preferences.json");
+    std::fs::write(&path, r#"{"language":"Spanish"}"#).expect("write legacy prefs");
+
+    let loaded = load_preferences_from(&path);
+    assert_eq!(loaded.language, Language::Spanish);
+    assert_eq!(loaded.theme_mode, ThemeMode::GrafitoSuave);
+    assert!((loaded.ui_scale - 1.0).abs() < 1e-6);
+    assert!((loaded.inspector_width - 288.0).abs() < 1e-6);
+    assert_eq!(loaded.undo_limit, 200);
+    assert_eq!(loaded.tablet_curve, PressureCurve::Linear);
+    assert!(loaded.inspector_sections.style);
+    assert!(loaded.inspector_sections.transform);
+    assert!(!loaded.inspector_sections.align_order);
+
+    let mut modified = loaded.clone();
+    modified.theme_mode = ThemeMode::ModoClaroNeutro;
+    modified.ui_scale = 1.15;
+    modified.inspector_width = 320.0;
+    modified.default_object_drawing = true;
+    modified.tablet_curve = PressureCurve::Firm;
+    modified.invert_zoom_wheel = true;
+    modified.snap_tolerance_px = 12.0;
+    modified.onion_prev_frames = 4;
+    modified.onion_outlines_only = true;
+    modified.default_export_format = "webm".to_string();
+    modified.inspector_sections.align_order = true;
+
+    save_preferences_to(&path, &modified).expect("save full prefs");
+    let roundtrip = load_preferences_from(&path);
+    assert_eq!(roundtrip, modified);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preferences_persist_theme_ui_scale_and_drawing_defaults() {
+    use crate::i18n::{AppPreferences, Language};
+    use crate::tablet::PressureCurve;
+
+    let mut app = CelariApp::new_headless();
+    let mut prefs = AppPreferences::default();
+    prefs.language = Language::Spanish;
+    prefs.theme_mode = ThemeMode::ModoClaroNeutro;
+    prefs.ui_scale = 1.2;
+    prefs.undo_limit = 75;
+    prefs.default_object_drawing = true;
+    prefs.tablet_curve = PressureCurve::Soft;
+    prefs.default_pencil_smoothing = 0.72;
+    prefs.default_grid_size = 64.0;
+    prefs.snap_tolerance_px = 14.0;
+    prefs.invert_zoom_wheel = true;
+    prefs.onion_prev_frames = 5;
+    prefs.onion_outlines_only = true;
+    prefs.default_export_format = "png-seq".to_string();
+
+    app.apply_preferences(prefs.clone());
+    assert_eq!(app.language, Language::Spanish);
+    assert_eq!(app.theme_mode, ThemeMode::ModoClaroNeutro);
+    assert!((app.prefs.ui_scale - 1.2).abs() < 1e-6);
+    assert_eq!(app.history.max_undo(), Some(75));
+    assert!(app.tools.settings.object_drawing);
+    assert_eq!(app.tools.settings.tablet_settings.pressure_curve, PressureCurve::Soft);
+    assert!((app.tools.settings.pencil_config.smoothing - 0.72).abs() < 1e-6);
+    assert!((app.tools.snap.grid_size - 64.0).abs() < 1e-6);
+    assert!((app.stage.snap_tolerance_px - 14.0).abs() < 1e-6);
+    assert!(app.stage.invert_zoom_wheel);
+    assert_eq!(app.onion_skin.prev_frames, 5);
+    assert!(app.onion_skin.outlines_only);
+    assert_eq!(
+        app.export_dialog.mode,
+        crate::export_dialog::ExportModeChoice::PngSequenceWav
+    );
+
+    // CommandHistory limit trimming keeps dirty state intact.
+    use celari_model::AddLayerCommand;
+    use celari_model::timeline::Layer;
+    app.history.set_max_undo(Some(2));
+    app.history.mark_saved();
+    let scene_id = app.project.scenes[0].id;
+    for i in 0..4u8 {
+        let layer = Layer::new_default(format!("Layer {i}"));
+        let cmd = AddLayerCommand::new(scene_id, layer, None);
+        app.history.execute(Box::new(cmd), &mut app.project).unwrap();
+    }
+    assert_eq!(app.history.undo_len(), 2);
+    assert!(app.history.is_dirty());
+}
+
+#[test]
+fn shortcuts_catalog_search_filters_by_action_and_key() {
+    use crate::i18n::Language;
+    use crate::shortcuts::filter_shortcuts;
+
+    let by_key = filter_shortcuts("Ctrl+B", Language::Spanish);
+    assert!(by_key.iter().any(|e| e.keys == "Ctrl+B"));
+
+    let by_es = filter_shortcuts("degradado", Language::Spanish);
+    assert!(by_es.iter().any(|e| e.keys == "F"));
+
+    let by_j = filter_shortcuts("J", Language::English);
+    assert!(by_j.iter().any(|e| e.keys == "J"));
+    assert!(by_j.iter().any(|e| e.keys == "Ctrl+J"));
+
+    let empty = filter_shortcuts("no_such_shortcut_xyz", Language::English);
+    assert!(empty.is_empty());
 }

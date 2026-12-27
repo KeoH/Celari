@@ -119,6 +119,8 @@ pub struct StageViewport {
     pub has_fitted_initially: bool,
     pub clip_to_stage: bool,
     pub show_guides: bool,
+    pub invert_zoom_wheel: bool,
+    pub snap_tolerance_px: f64,
     context_menu_world_pt: Point,
     context_menu_segment: Option<SelectedSegmentRef>,
     last_rotate_angle: Option<f64>,
@@ -153,6 +155,8 @@ impl StageViewport {
                         has_fitted_initially: false,
                         clip_to_stage: false,
                         show_guides: true,
+                        invert_zoom_wheel: false,
+                        snap_tolerance_px: 8.0,
                         context_menu_world_pt: Point::new(
                             f64::from(stage_width) * 0.5,
                             f64::from(stage_height) * 0.5,
@@ -184,6 +188,8 @@ impl StageViewport {
             has_fitted_initially: false,
             clip_to_stage: false,
             show_guides: true,
+            invert_zoom_wheel: false,
+            snap_tolerance_px: 8.0,
             context_menu_world_pt: Point::new(
                 f64::from(stage_width) * 0.5,
                 f64::from(stage_height) * 0.5,
@@ -254,7 +260,8 @@ impl StageViewport {
             } else if scroll_y.abs() > 0.1
                 && let Some(cursor) = hovered_pos
             {
-                let factor = (1.0 + f64::from(scroll_y) * 0.0018).clamp(0.75, 1.35);
+                let dir = if self.invert_zoom_wheel { -1.0 } else { 1.0 };
+                let factor = (1.0 + f64::from(scroll_y) * dir * 0.0018).clamp(0.75, 1.35);
                 self.coords.zoom_at_screen_pos(factor, cursor);
             }
         }
@@ -415,7 +422,9 @@ impl StageViewport {
         } else if !is_playing && !panning {
             let shift = ui.input(|i| i.modifiers.shift);
             let now_secs = ui.input(|i| i.time);
-            let tol = self.coords.screen_tolerance_to_stage(8.0);
+            let tol = self
+                .coords
+                .screen_tolerance_to_stage(self.snap_tolerance_px.clamp(2.0, 24.0));
 
             if tools.active_tool == ToolKind::Selection
                 && response.double_clicked()
