@@ -5035,3 +5035,174 @@ fn inspector_transform_wh_aspect_lock_and_skew_update_with_undo() {
         .unwrap();
     assert!(undone_tr.skew_x.abs() < 1e-6);
 }
+
+#[test]
+fn merge_selection_double_click_selects_connected_edges() {
+    use celari_model::elements::{
+        FillRule, FillStyle, SerializableBezPath, StrokeStyle, Transform2D, VectorGroup,
+        VectorShape,
+    };
+    use celari_model::{AddElementCommand, ElementId};
+    use kurbo::BezPath;
+
+    let mut app = CelariApp::new_headless();
+    let scene_id = app.project.scenes[0].id;
+    let layer_id = app.project.scenes[0].timeline.layers[0].id;
+
+    let add_stroke = |app: &mut CelariApp, p0: Point, p1: Point| -> ElementId {
+        let mut bp = BezPath::new();
+        bp.move_to(p0);
+        bp.line_to(p1);
+        let id = ElementId::new();
+        let g = VectorGroup {
+            id,
+            shapes: vec![VectorShape {
+                id: ElementId::new(),
+                path: SerializableBezPath::from(&bp),
+                fill: None,
+                stroke: Some(StrokeStyle::new(
+                    ColorRef::Literal(ColorRgba8::BLACK),
+                    3.0,
+                )),
+                fill_rule: FillRule::NonZero,
+            }],
+            transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
+        };
+        app.history
+            .execute(
+                Box::new(AddElementCommand::new(
+                    scene_id,
+                    layer_id,
+                    0,
+                    DisplayElement::VectorObject(g),
+                )),
+                &mut app.project,
+            )
+            .unwrap();
+        id
+    };
+
+    // Connected chain of 3 strokes + 1 disconnected stroke far away.
+    let s1 = add_stroke(&mut app, Point::new(100.0, 100.0), Point::new(200.0, 100.0));
+    let s2 = add_stroke(&mut app, Point::new(200.0, 100.0), Point::new(200.0, 200.0));
+    let s3 = add_stroke(&mut app, Point::new(200.0, 200.0), Point::new(100.0, 200.0));
+    let s_far = add_stroke(&mut app, Point::new(500.0, 500.0), Point::new(600.0, 500.0));
+
+    let hit = app
+        .tools
+        .select_merge_connected_at(Point::new(150.0, 100.0), 8.0, &app.project, 0, 0, 0);
+    assert!(hit);
+    assert!(app.tools.selected_ids.contains(&s1));
+    assert!(app.tools.selected_ids.contains(&s2));
+    assert!(app.tools.selected_ids.contains(&s3));
+    assert!(!app.tools.selected_ids.contains(&s_far));
+    assert_eq!(app.tools.selected_ids.len(), 3);
+
+    // Add a filled Merge rect touching the 3 strokes; double-clicking fill selects fill + touching strokes.
+    let mut rect_bp = BezPath::new();
+    rect_bp.move_to(Point::new(100.0, 100.0));
+    rect_bp.line_to(Point::new(200.0, 100.0));
+    rect_bp.line_to(Point::new(200.0, 200.0));
+    rect_bp.line_to(Point::new(100.0, 200.0));
+    rect_bp.close_path();
+    let fill_id = ElementId::new();
+    let fill_g = VectorGroup {
+        id: fill_id,
+        shapes: vec![VectorShape {
+            id: ElementId::new(),
+            path: SerializableBezPath::from(&rect_bp),
+            fill: Some(FillStyle::Solid(ColorRef::Literal(ColorRgba8::new(
+                220, 120, 60, 255,
+            )))),
+            stroke: None,
+            fill_rule: FillRule::NonZero,
+        }],
+        transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
+    };
+    app.history
+        .execute(
+            Box::new(AddElementCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                DisplayElement::VectorObject(fill_g),
+            )),
+            &mut app.project,
+        )
+        .unwrap();
+
+    let hit_fill = app
+        .tools
+        .select_merge_connected_at(Point::new(150.0, 150.0), 8.0, &app.project, 0, 0, 0);
+    assert!(hit_fill);
+    assert!(app.tools.selected_ids.contains(&fill_id));
+    assert!(app.tools.selected_ids.contains(&s1));
+    assert!(app.tools.selected_ids.contains(&s2));
+    assert!(app.tools.selected_ids.contains(&s3));
+    assert!(!app.tools.selected_ids.contains(&s_far));
+}
+
+#[test]
+fn stage_cursor_hint_reflects_active_tool_and_handles() {
+    use crate::tools::StageCursorHint;
+
+    let mut app = CelariApp::new_headless();
+    let tol = 8.0;
+
+    // Text tool -> TextBeam cursor.
+    app.tools.active_tool = ToolKind::Text;
+    assert_eq!(
+        app.tools
+            .hover_cursor_hint(Point::new(50.0, 50.0), tol, &app.project, 0, 0, 0),
+        StageCursorHint::TextBeam
+    );
+
+    // Draw a rectangle (100,100)-(200,150) and keep it selected.
+    app.tools.active_tool = ToolKind::Rectangle;
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        tol,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(200.0, 150.0), false, &mut app.project, 0, 0, 0, 0.05);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+
+    // Selection over selected shape interior -> Move cursor.
+    app.tools.active_tool = ToolKind::Selection;
+    assert_eq!(
+        app.tools
+            .hover_cursor_hint(Point::new(150.0, 125.0), tol, &app.project, 0, 0, 0),
+        StageCursorHint::Move
+    );
+
+    // FreeTransform over rotate / corner handles.
+    app.tools.active_tool = ToolKind::FreeTransform;
+    let ov = app.tools.build_overlay(&app.project, 0, 0, 0);
+    let ft = ov.free_transform.expect("free transform overlay");
+    assert_eq!(
+        app.tools
+            .hover_cursor_hint(ft.rotate_handle_world, tol, &app.project, 0, 0, 0),
+        StageCursorHint::Rotate
+    );
+    assert_eq!(
+        app.tools
+            .hover_cursor_hint(ft.corners_world[0], tol, &app.project, 0, 0, 0),
+        StageCursorHint::ResizeNwSe
+    );
+    assert_eq!(
+        app.tools
+            .hover_cursor_hint(ft.corners_world[1], tol, &app.project, 0, 0, 0),
+        StageCursorHint::ResizeNeSw
+    );
+}

@@ -65,7 +65,7 @@ use crate::scene_panel::{ScenePanel, ScenePanelAction};
 use crate::shortcuts::{
     ShortcutAction, ShortcutCategory, ToolKind, collect_frame_shortcuts, filter_shortcuts,
 };
-use crate::stage::{StageContextAction, StageViewport};
+use crate::stage::{StageContextAction, StageViewport, SymbolParentContext};
 use crate::tablet::PressureCurve;
 use crate::theme::{ThemeMode, ThemeTokens};
 use crate::timeline_ui::TimelinePanel;
@@ -5286,7 +5286,7 @@ impl CelariApp {
 
     fn show_left_toolbar(&mut self, ui: &mut Ui, tokens: &ThemeTokens) {
         egui::Panel::left("celari_left_toolbar")
-            .exact_size(52.0)
+            .exact_size(78.0)
             .resizable(false)
             .frame(
                 egui::Frame::NONE
@@ -5295,73 +5295,78 @@ impl CelariApp {
                     .inner_margin(egui::Margin::symmetric(6, 6)),
             )
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("celari_left_toolbar_scroll")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            for tool in ToolKind::SELECTION_GROUP {
+                ui.vertical(|ui| {
+                    for chunk in ToolKind::SELECTION_GROUP.chunks(2) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for &tool in chunk {
                                 self.tool_icon_button(ui, tokens, tool);
-                                ui.add_space(3.0);
-                            }
-                            ui.add_space(3.0);
-                            ui.separator();
-                            ui.add_space(3.0);
-                            for tool in ToolKind::CREATION_GROUP {
-                                self.tool_icon_button(ui, tokens, tool);
-                                ui.add_space(3.0);
-                            }
-                            ui.add_space(3.0);
-                            ui.separator();
-                            ui.add_space(3.0);
-                            let obj_on = self.tools.settings.object_drawing;
-                            let mode_btn = egui::Button::new(
-                                RichText::new(if obj_on { "Obj" } else { "Mrg" })
-                                    .size(10.0)
-                                    .strong()
-                                    .color(if obj_on {
-                                        tokens.accent
-                                    } else {
-                                        tokens.text_secondary
-                                    }),
-                            )
-                            .fill(if obj_on {
-                                Color32::from_rgba_unmultiplied(
-                                    tokens.accent.r(),
-                                    tokens.accent.g(),
-                                    tokens.accent.b(),
-                                    32,
-                                )
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if obj_on {
-                                    tokens.accent
-                                } else {
-                                    tokens.divider_color()
-                                },
-                            ))
-                            .min_size(vec2(36.0, 24.0));
-                            if ui
-                                .add(mode_btn)
-                                .on_hover_text(self.language.t(
-                                    "Toggle Merge Drawing / Object Drawing (J)",
-                                    "Alternar Dibujo Combinado / Dibujo de Objetos (J)",
-                                ))
-                                .clicked()
-                            {
-                                self.handle_shortcut(ShortcutAction::ToggleObjectDrawing);
                             }
                         });
-                    });
+                        ui.add_space(3.0);
+                    }
+                    ui.add_space(2.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    for chunk in ToolKind::CREATION_GROUP.chunks(2) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for &tool in chunk {
+                                self.tool_icon_button(ui, tokens, tool);
+                            }
+                        });
+                        ui.add_space(3.0);
+                    }
+                    ui.add_space(2.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    let obj_on = self.tools.settings.object_drawing;
+                    let mode_btn = egui::Button::new(
+                        RichText::new(if obj_on { "Obj (J)" } else { "Mrg (J)" })
+                            .size(10.0)
+                            .strong()
+                            .color(if obj_on {
+                                tokens.accent
+                            } else {
+                                tokens.text_secondary
+                            }),
+                    )
+                    .fill(if obj_on {
+                        Color32::from_rgba_unmultiplied(
+                            tokens.accent.r(),
+                            tokens.accent.g(),
+                            tokens.accent.b(),
+                            32,
+                        )
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if obj_on {
+                            tokens.accent
+                        } else {
+                            tokens.divider_color()
+                        },
+                    ))
+                    .min_size(vec2(64.0, 24.0));
+                    if ui
+                        .add(mode_btn)
+                        .on_hover_text(self.language.t(
+                            "Toggle Merge Drawing / Object Drawing (J)",
+                            "Alternar Dibujo Combinado / Dibujo de Objetos (J)",
+                        ))
+                        .clicked()
+                    {
+                        self.handle_shortcut(ShortcutAction::ToggleObjectDrawing);
+                    }
+                });
             });
     }
 
     fn tool_icon_button(&mut self, ui: &mut Ui, tokens: &ThemeTokens, tool: ToolKind) {
         let active = self.tools.active_tool == tool;
-        let size = vec2(36.0, 29.0);
+        let size = vec2(30.0, 27.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
 
         let bg = if active {
@@ -6302,6 +6307,21 @@ impl TabViewer for CelariTabViewer<'_> {
                                             exit_to_depth =
                                                 Some(self.app.symbol_edit_stack.len() - 1);
                                         }
+                                        ui.add_space(6.0);
+                                        let ctx_on = self.app.stage.show_symbol_context;
+                                        if ui
+                                            .selectable_label(
+                                                ctx_on,
+                                                lang.t("Context", "Contexto"),
+                                            )
+                                            .on_hover_text(lang.t(
+                                                "Show dimmed parent scene behind symbol",
+                                                "Mostrar escenario padre atenuado detrás del símbolo",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.app.stage.show_symbol_context = !ctx_on;
+                                        }
                                     },
                                 );
                             });
@@ -6319,9 +6339,28 @@ impl TabViewer for CelariTabViewer<'_> {
                 if let Some(depth) = exit_to_depth {
                     self.app.exit_symbol_edit_to_depth(depth);
                 }
+                let symbol_parent_ctx = self.app.symbol_edit_stack.last().map(|entry| {
+                    SymbolParentContext {
+                        parent_scene_idx: entry.return_scene_idx,
+                        parent_frame: entry.return_frame,
+                        instance_transform: entry.instance_transform,
+                    }
+                });
                 let library_drag_active = self.app.active_library_drag.is_some();
-                let res = self.app.stage.show(
-                    ui,
+
+                // Reserve 24 px compact status bar at the bottom of the Stage tab.
+                let status_h = 24.0_f32;
+                let total_rect = ui.available_rect_before_wrap();
+                let stage_h = (total_rect.height() - status_h).max(32.0);
+                let stage_rect = Rect::from_min_size(total_rect.min, vec2(total_rect.width(), stage_h));
+                let status_rect = Rect::from_min_max(
+                    egui::pos2(total_rect.left(), stage_rect.bottom()),
+                    total_rect.max,
+                );
+
+                let mut stage_ui = ui.new_child(egui::UiBuilder::new().max_rect(stage_rect));
+                let res = self.app.stage.show_with_context(
+                    &mut stage_ui,
                     self.tokens,
                     self.app.language,
                     &mut self.app.project,
@@ -6335,6 +6374,7 @@ impl TabViewer for CelariTabViewer<'_> {
                     self.space_pan_held,
                     self.app.is_playing,
                     library_drag_active,
+                    symbol_parent_ctx,
                 );
                 *self.stage_modified |= res.modified;
                 if res.context_action.is_some() {
@@ -6343,6 +6383,118 @@ impl TabViewer for CelariTabViewer<'_> {
                 if res.dropped_library_at.is_some() {
                     *self.dropped_library_at = res.dropped_library_at;
                 }
+
+                // Bottom 24 px Stage status bar.
+                let mut status_ui = ui.new_child(egui::UiBuilder::new().max_rect(status_rect));
+                let lang = self.app.language;
+                egui::Frame::NONE
+                    .fill(self.tokens.bg_panel)
+                    .stroke(Stroke::new(1.0, self.tokens.divider_color()))
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(&mut status_ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tool_status_hint(self.app.tools.active_tool, lang))
+                                    .size(10.5)
+                                    .color(self.tokens.text_secondary),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    // Zoom menu
+                                    let zoom_pct =
+                                        format!("{:.0}%", self.app.stage.coords.zoom * 100.0);
+                                    ui.menu_button(
+                                        RichText::new(zoom_pct).monospace().size(10.5),
+                                        |ui| {
+                                            if ui
+                                                .button(lang.t("Fit Stage", "Ajustar"))
+                                                .clicked()
+                                            {
+                                                self.app.stage.coords.fit_stage(28.0);
+                                                ui.close();
+                                            }
+                                            for (pct, z) in
+                                                [("50%", 0.5_f64), ("100%", 1.0), ("200%", 2.0)]
+                                            {
+                                                if ui.button(pct).clicked() {
+                                                    self.app.stage.coords.zoom = z;
+                                                    ui.close();
+                                                }
+                                            }
+                                        },
+                                    );
+                                    // Flip H quick toggle
+                                    let flip_on = self.app.stage.coords.flip_x;
+                                    if ui
+                                        .selectable_label(
+                                            flip_on,
+                                            RichText::new(lang.t("Flip H", "Espejo H")).size(10.5),
+                                        )
+                                        .on_hover_text(lang.t(
+                                            "Flip canvas view horizontally",
+                                            "Voltear vista del lienzo horizontalmente",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.app.stage.coords.flip_x = !flip_on;
+                                    }
+                                    // Rotation badge / reset
+                                    let deg = self.app.stage.coords.rotation_rad.to_degrees();
+                                    let rot_lbl = format!("{deg:.0}°");
+                                    if ui
+                                        .selectable_label(
+                                            deg.abs() > 0.5,
+                                            RichText::new(rot_lbl).monospace().size(10.5),
+                                        )
+                                        .on_hover_text(lang.t(
+                                            "Reset canvas rotation (Shift+Space+Drag to rotate)",
+                                            "Restablecer rotación (Shift+Espacio+Arrastrar para rotar)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.app.stage.coords.reset_rotation();
+                                    }
+                                    // Grid toggle
+                                    let grid_on = self.app.tools.snap.show_grid;
+                                    if ui
+                                        .selectable_label(
+                                            grid_on,
+                                            RichText::new(lang.t("Grid", "Rejilla")).size(10.5),
+                                        )
+                                        .on_hover_text(lang.t(
+                                            "Toggle grid (Ctrl+Alt+G)",
+                                            "Mostrar/ocultar rejilla (Ctrl+Alt+G)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.app.tools.snap.show_grid = !grid_on;
+                                    }
+                                    // Mrg / Obj (J) pill
+                                    let obj_on = self.app.tools.settings.object_drawing;
+                                    if ui
+                                        .selectable_label(
+                                            obj_on,
+                                            RichText::new(if obj_on {
+                                                "Obj (J)"
+                                            } else {
+                                                "Mrg (J)"
+                                            })
+                                            .size(10.5),
+                                        )
+                                        .on_hover_text(lang.t(
+                                            "Toggle Merge Drawing / Object Drawing (J)",
+                                            "Alternar Dibujo Combinado / Dibujo de Objetos (J)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.app.handle_shortcut(ShortcutAction::ToggleObjectDrawing);
+                                    }
+                                },
+                            );
+                        });
+                    });
             }
             DockTab::Timeline => {
                 let act = self.app.timeline_panel.show(
@@ -6433,6 +6585,83 @@ fn paint_library_drag_ghost(
 }
 
 /// Menu item helper with optional right-aligned shortcut text.
+fn tool_status_hint(tool: ToolKind, lang: Language) -> &'static str {
+    match tool {
+        ToolKind::Selection => lang.t(
+            "V: Click select · Drag edge to bend · Double-click Merge/Symbol/Text · Space pan",
+            "V: Clic selecciona · Arrastra borde para curvar · Doble clic en Combinado/Símbolo/Texto · Espacio desplaza",
+        ),
+        ToolKind::Subselection => lang.t(
+            "A: Drag nodes/handles · Alt breaks tangent · Double-click anchor toggles corner/smooth",
+            "A: Arrastra nodos/manejadores · Alt rompe tangente · Doble clic alterna esquina/suave",
+        ),
+        ToolKind::FreeTransform => lang.t(
+            "Q: Corners scale · Edges skew · Top handle rotates · Center moves pivot",
+            "Q: Esquinas escalan · Bordes sesgan · Tirador superior rota · Centro mueve pivote",
+        ),
+        ToolKind::Lasso => lang.t(
+            "L: Draw loop to select · Shift adds to selection · Esc cancels polygon",
+            "L: Traza lazo para seleccionar · Shift suma · Esc cancela polígono",
+        ),
+        ToolKind::Pen => lang.t(
+            "P: Click corner · Drag curve · Alt breaks tangent · Enter finishes · Esc cancels",
+            "P: Clic esquina · Arrastra curva · Alt rompe tangente · Enter termina · Esc cancela",
+        ),
+        ToolKind::Pencil => lang.t(
+            "Y: Freehand vector stroke · Auto-close near start · J toggles Merge/Object",
+            "Y: Trazo vectorial libre · Auto-cierre cerca del inicio · J alterna Mrg/Obj",
+        ),
+        ToolKind::Brush => lang.t(
+            "B: Pressure-sensitive brush · Shift+Space+Drag rotates canvas",
+            "B: Pincel sensible a presión · Shift+Espacio+Arrastrar rota lienzo",
+        ),
+        ToolKind::Line => lang.t(
+            "N: Drag straight line · Hold Shift for 45° snap",
+            "N: Arrastra línea recta · Mantén Shift para ángulos de 45°",
+        ),
+        ToolKind::Oval => lang.t(
+            "O: Drag oval · Hold Shift for perfect circle",
+            "O: Arrastra óvalo · Mantén Shift para círculo perfecto",
+        ),
+        ToolKind::Rectangle => lang.t(
+            "R: Drag rectangle · Hold Shift for square",
+            "R: Arrastra rectángulo · Mantén Shift para cuadrado",
+        ),
+        ToolKind::Polystar => lang.t(
+            "G: Drag polygon/star · Adjust sides in Tool tab",
+            "G: Arrastra polígono/estrella · Ajusta lados en Herramienta",
+        ),
+        ToolKind::Text => lang.t(
+            "T: Click to add text · Ctrl+Enter commits · Esc cancels",
+            "T: Clic para añadir texto · Ctrl+Enter confirma · Esc cancela",
+        ),
+        ToolKind::PaintBucket => lang.t(
+            "K: Click inside closed shape or strokes to fill",
+            "K: Clic dentro de forma cerrada o trazos para rellenar",
+        ),
+        ToolKind::InkBottle => lang.t(
+            "S: Click shape to apply active stroke style",
+            "S: Clic en forma para aplicar el estilo de trazo actual",
+        ),
+        ToolKind::Eyedropper => lang.t(
+            "I: Click any shape to sample fill and stroke style",
+            "I: Clic en cualquier forma para copiar relleno y trazo",
+        ),
+        ToolKind::GradientTransform => lang.t(
+            "F: Drag gradient Start/End or Center/Radius handles",
+            "F: Arrastra tiradores de Inicio/Fin o Centro/Radio del degradado",
+        ),
+        ToolKind::WidthTool => lang.t(
+            "U: Drag stroke edge to widen/pinch · Alt adjusts one side",
+            "U: Arrastra borde de trazo para ensanchar/estrechar · Alt un solo lado",
+        ),
+        ToolKind::Eraser => lang.t(
+            "E: Drag to erase · Change mode in Tool tab",
+            "E: Arrastra para borrar · Cambia modo en Herramienta",
+        ),
+    }
+}
+
 fn settings_heading(ui: &mut Ui, tokens: &ThemeTokens, text: &str) {
     ui.label(
         RichText::new(text)
