@@ -868,3 +868,194 @@ fn layer_kind_extend_and_element_appearance_commands_roundtrip() {
     history.redo(&mut project).unwrap();
     assert_eq!(check(&project), (new_effect, BlendMode::Multiply));
 }
+
+#[test]
+fn stroke_segment_colors_serde_legacy_and_command_undo() {
+    // Empty segment_colors should be omitted when serialized.
+    let plain = StrokeStyle::new(ColorRef::Literal(ColorRgba8::BLACK), 2.0);
+    let plain_json = serde_json::to_string(&plain).unwrap();
+    assert!(!plain_json.contains("segment_colors"));
+
+    // Legacy JSON without `segment_colors` deserializes cleanly.
+    let legacy = r#"{"color":{"Literal":{"r":0,"g":0,"b":0,"a":255}},"width":3.0,"cap":"Round","join":"Round","miter_limit":4.0}"#;
+    let parsed: StrokeStyle = serde_json::from_str(legacy).unwrap();
+    assert!(parsed.segment_colors.is_empty());
+    assert_eq!(
+        parsed.color_for_segment(0),
+        ColorRef::Literal(ColorRgba8::BLACK)
+    );
+
+    // Populated segment_colors roundtrips accurately, including transparent & swatch refs.
+    let sw_id = ColorSwatchId::new();
+    let mut styled = StrokeStyle::new(ColorRef::Literal(ColorRgba8::BLACK), 4.0);
+    styled.set_segment_color(1, ColorRef::Literal(ColorRgba8::TRANSPARENT));
+    styled.set_segment_color(2, ColorRef::Swatch(sw_id));
+    let rt: StrokeStyle = serde_json::from_str(&serde_json::to_string(&styled).unwrap()).unwrap();
+    assert_eq!(rt.segment_colors.len(), 2);
+    assert_eq!(rt.color_for_segment(0), ColorRef::Literal(ColorRgba8::BLACK));
+    assert_eq!(
+        rt.color_for_segment(1),
+        ColorRef::Literal(ColorRgba8::TRANSPARENT)
+    );
+    assert_eq!(rt.color_for_segment(2), ColorRef::Swatch(sw_id));
+
+    // UpdateShapeStyleCommand undoes and redoes segment color edits.
+    let mut project = Project::new_default();
+    let scene_id = project.scenes[0].id;
+    let layer_id = project.scenes[0].timeline.layers[0].id;
+    let group_id = ElementId::new();
+    let shape_id = ElementId::new();
+    let shape = VectorShape {
+        id: shape_id,
+        path: SerializableBezPath::new(vec![
+            PathElement::MoveTo([0.0, 0.0]),
+            PathElement::LineTo([100.0, 0.0]),
+            PathElement::LineTo([100.0, 100.0]),
+            PathElement::ClosePath,
+        ]),
+        fill: None,
+        stroke: Some(plain.clone()),
+        fill_rule: FillRule::NonZero,
+    };
+    let mut history = CommandHistory::new();
+    history
+        .execute(
+            Box::new(AddElementCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                DisplayElement::VectorObject(VectorGroup {
+                    id: group_id,
+                    shapes: vec![shape],
+                    transform: Transform2D::IDENTITY,
+                }),
+            )),
+            &mut project,
+        )
+        .unwrap();
+
+    history
+        .execute(
+            Box::new(UpdateShapeStyleCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                group_id,
+                shape_id,
+                None,
+                Some(styled.clone()),
+            )),
+            &mut project,
+        )
+        .unwrap();
+
+    let get_stroke = |p: &Project| match &p.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+    {
+        DisplayElement::VectorObject(g) => g.shapes[0].stroke.clone().unwrap(),
+        _ => panic!("expected VectorObject"),
+    };
+    assert_eq!(get_stroke(&project).segment_colors.len(), 2);
+
+    history.undo(&mut project).unwrap();
+    assert!(get_stroke(&project).segment_colors.is_empty());
+
+    history.redo(&mut project).unwrap();
+    assert_eq!(get_stroke(&project).segment_colors.len(), 2);
+}
+
+#[test]
+fn external_library_import_remaps_segment_stroke_swatches() {
+    let mut master = Project::new_default();
+    let sw_id = ColorSwatchId::new();
+    master.library.swatches.insert(
+        sw_id,
+        ColorSwatch {
+            id: sw_id,
+            name: "SegAccent".to_string(),
+            color: ColorRgba8::new(0x22, 0xAA, 0xEE, 255),
+            source_link: None,
+        },
+    );
+    let mut st = StrokeStyle::new(ColorRef::Literal(ColorRgba8::BLACK), 3.0);
+    st.set_segment_color(0, ColorRef::Swatch(sw_id));
+    let sym_id = SymbolId::new();
+    let mut sym_layer = Layer::new_default("Layer 1");
+    sym_layer.keyframes.get_mut(&0).unwrap().content =
+        KeyframeContent::Vector(vec![DisplayElement::VectorObject(VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![VectorShape {
+                id: ElementId::new(),
+                path: SerializableBezPath::new(vec![
+                    PathElement::MoveTo([0.0, 0.0]),
+                    PathElement::LineTo([50.0, 0.0]),
+                ]),
+                fill: None,
+                stroke: Some(st),
+                fill_rule: FillRule::NonZero,
+            }],
+            transform: Transform2D::IDENTITY,
+        })]);
+    master.library.symbols.insert(
+        sym_id,
+        Symbol {
+            id: sym_id,
+            name: "SegSym".to_string(),
+            kind: SymbolKind::Graphic,
+            timeline: Timeline {
+                layers: vec![sym_layer],
+            },
+            pivot: [0.0, 0.0],
+            folder_id: None,
+            source_link: None,
+        },
+    );
+
+    let mut target = Project::new_default();
+    let lib_ref = ExternalLibraryRef {
+        id: ExternalLibraryId::new(),
+        name: "Master".to_string(),
+        path: "master.clrlib".to_string(),
+    };
+    let mut history = CommandHistory::new();
+    history
+        .execute(
+            Box::new(ImportExternalSymbolCommand::new(
+                lib_ref,
+                master.library.clone(),
+                sym_id,
+                true,
+            )),
+            &mut target,
+        )
+        .unwrap();
+
+    let imported_sym = target.library.symbols.values().next().unwrap();
+    let DisplayElement::VectorObject(g) = &imported_sym.timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+    else {
+        panic!("expected VectorObject");
+    };
+    let ColorRef::Swatch(remapped_sw) = g.shapes[0].stroke.as_ref().unwrap().color_for_segment(0)
+    else {
+        panic!("expected remapped swatch ColorRef");
+    };
+    assert!(
+        target.library.swatches.contains_key(&remapped_sw),
+        "remapped segment swatch must exist in target library"
+    );
+    assert_eq!(
+        target.library.swatches[&remapped_sw].color,
+        ColorRgba8::new(0x22, 0xAA, 0xEE, 255)
+    );
+}

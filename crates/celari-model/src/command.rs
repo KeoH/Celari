@@ -2746,6 +2746,9 @@ fn remap_element_dependencies(
                 }
                 if let Some(stroke) = &mut s.stroke {
                     remap_color_ref(&mut stroke.color, target_lib, master_lib, library_id, report);
+                    for seg_color in stroke.segment_colors.values_mut() {
+                        remap_color_ref(seg_color, target_lib, master_lib, library_id, report);
+                    }
                 }
             }
         }

@@ -992,7 +992,7 @@ fn compute_scene_content_size(
                     let mut world_path = path.clone();
                     world_path.apply_affine(*transform);
                     let bbox = world_path.bounding_box();
-                    let pad = stroke.map(|s| s.width * 0.5).unwrap_or(0.0);
+                    let pad = stroke.as_ref().map(|s| s.width * 0.5).unwrap_or(0.0);
                     include_pt(Point::new(bbox.x0 - pad, bbox.y0 - pad));
                     include_pt(Point::new(bbox.x1 + pad, bbox.y1 + pad));
                 }

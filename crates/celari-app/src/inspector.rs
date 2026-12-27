@@ -41,8 +41,12 @@ use crate::app::{
 };
 use crate::i18n::Language;
 use crate::shortcuts::ToolKind;
-use crate::theme::{ThemeTokens, color32_to_rgba8, format_hex_rgb, rgba8_to_color32};
-use crate::tools::{LineMode, ToolController, element_local_bbox, selection_world_bbox};
+use crate::theme::{
+    ThemeTokens, color32_to_rgba8, format_hex_rgb, format_hex_rgba_label, rgba8_to_color32,
+};
+use crate::tools::{
+    LineMode, SelectedSegmentRef, ToolController, element_local_bbox, selection_world_bbox,
+};
 
 /// Segmented tab inside the right Inspector dock panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -461,6 +465,18 @@ impl InspectorPanel {
         actions: &mut InspectorActions,
     ) {
         let used_colors = collect_project_custom_colors(project);
+        let has_selected_vector = project
+            .scenes
+            .get(scene_idx)
+            .and_then(|s| s.timeline.layers.get(layer_idx))
+            .and_then(|l| l.keyframe_at(current_frame))
+            .and_then(|(_, kf)| kf.content.as_vector())
+            .is_some_and(|els| {
+                els.iter().any(|e| {
+                    tools.selected_ids.contains(&e.id())
+                        && matches!(e, DisplayElement::VectorObject(_))
+                })
+            });
 
         // 1. Selected Element Properties (Progressive Disclosure)
         if let Some(primary_id) = tools.selected_ids.first().copied() {
@@ -682,6 +698,643 @@ impl InspectorPanel {
                     .cloned();
 
                 if let Some(el) = selected_el {
+                    if let DisplayElement::VectorObject(group) = &el
+                        && let Some(shape) = group.shapes.first()
+                    {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(lang.t("Shape Style", "Estilo de forma"))
+                                .size(11.0)
+                                .color(tokens.text_secondary),
+                        );
+                        let mut new_fill = shape.fill.clone();
+                        let mut new_stroke = shape.stroke.clone();
+                        let mut fill_changed = false;
+                        let mut stroke_toggled = false;
+                        let mut stroke_color_changed = false;
+                        let mut stroke_width_changed = false;
+                        let mut stroke_cap_changed = false;
+                        let mut stroke_join_changed = false;
+                        let mut reset_all_segments = false;
+                        let mut swapped_fill_stroke = false;
+                        let mut segment_edit_target: Option<(usize, Option<ColorRef>)> = None;
+
+                        // Fill toggle + straight-alpha color picker + Swap button
+                        let mut has_fill = new_fill.is_some();
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut has_fill, lang.t("Fill", "Relleno")).changed() {
+                                new_fill = has_fill
+                                    .then_some(FillStyle::Solid(tools.settings.fill_color));
+                                tools.settings.use_fill = has_fill;
+                                fill_changed = true;
+                            }
+                            if let Some(FillStyle::Solid(ref mut fill_ref)) = new_fill {
+                                let changed = color_ref_picker(
+                                    ui,
+                                    lang,
+                                    ("sel_fill", group.id, shape.id),
+                                    "",
+                                    fill_ref,
+                                    &project.library.swatches,
+                                    &used_colors,
+                                    true,
+                                );
+                                if changed {
+                                    tools.settings.fill_color = *fill_ref;
+                                    tools.settings.use_fill = true;
+                                    fill_changed = true;
+                                }
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .small_button("⇄")
+                                    .on_hover_text(lang.t(
+                                        "Swap fill and stroke colors",
+                                        "Intercambiar color de relleno y trazo",
+                                    ))
+                                    .clicked()
+                                {
+                                    let f_col = match &new_fill {
+                                        Some(FillStyle::Solid(c)) => *c,
+                                        _ => tools.settings.fill_color,
+                                    };
+                                    let s_col = new_stroke
+                                        .as_ref()
+                                        .map(|s| s.color)
+                                        .unwrap_or(tools.settings.stroke_color);
+                                    if let Some(FillStyle::Solid(ref mut f)) = new_fill {
+                                        *f = s_col;
+                                    } else {
+                                        new_fill = Some(FillStyle::Solid(s_col));
+                                    }
+                                    if let Some(ref mut st) = new_stroke {
+                                        st.color = f_col;
+                                    } else {
+                                        let mut st = tools.settings.build_stroke().unwrap_or_else(|| {
+                                            StrokeStyle::new(f_col, 3.0)
+                                        });
+                                        st.color = f_col;
+                                        new_stroke = Some(st);
+                                    }
+                                    tools.settings.fill_color = s_col;
+                                    tools.settings.stroke_color = f_col;
+                                    tools.settings.use_fill = true;
+                                    tools.settings.use_stroke = true;
+                                    swapped_fill_stroke = true;
+                                }
+                            });
+                        });
+
+                        // Stroke toggle + straight-alpha color picker + width presets/slider + cap/join
+                        let mut has_stroke = new_stroke.is_some();
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut has_stroke, lang.t("Stroke", "Trazo")).changed() {
+                                new_stroke = has_stroke.then(|| {
+                                    tools.settings.build_stroke().unwrap_or_else(|| {
+                                        StrokeStyle::new(tools.settings.stroke_color, 3.0)
+                                    })
+                                });
+                                tools.settings.use_stroke = has_stroke;
+                                stroke_toggled = true;
+                            }
+                            if let Some(ref mut st) = new_stroke {
+                                let changed = color_ref_picker(
+                                    ui,
+                                    lang,
+                                    ("sel_stroke", group.id, shape.id),
+                                    "",
+                                    &mut st.color,
+                                    &project.library.swatches,
+                                    &used_colors,
+                                    true,
+                                );
+                                if changed {
+                                    tools.settings.stroke_color = st.color;
+                                    tools.settings.use_stroke = true;
+                                    stroke_color_changed = true;
+                                }
+                            }
+                        });
+
+                        // Quick swatch strip targeting the selected shape/segment
+                        let active_seg_for_shape = tools.selected_segment.filter(|seg| {
+                            seg.group_id == group.id && seg.shape_id == shape.id
+                        });
+                        if let Some((quick_color, to_fill)) = paint_selection_quick_swatch_strip(
+                            ui,
+                            tokens,
+                            lang,
+                            new_fill.as_ref(),
+                            new_stroke.as_ref(),
+                            active_seg_for_shape,
+                            &project.library.swatches,
+                            &used_colors,
+                        ) {
+                            if to_fill {
+                                new_fill = Some(FillStyle::Solid(quick_color));
+                                tools.settings.fill_color = quick_color;
+                                tools.settings.use_fill = true;
+                                fill_changed = true;
+                            } else if let Some(seg_ref) = active_seg_for_shape {
+                                segment_edit_target = Some((seg_ref.segment_index, Some(quick_color)));
+                                tools.settings.stroke_color = quick_color;
+                            } else {
+                                if let Some(ref mut st) = new_stroke {
+                                    st.color = quick_color;
+                                    stroke_color_changed = true;
+                                } else {
+                                    let mut st = tools.settings.build_stroke().unwrap_or_else(|| {
+                                        StrokeStyle::new(quick_color, 3.0)
+                                    });
+                                    st.color = quick_color;
+                                    new_stroke = Some(st);
+                                    stroke_toggled = true;
+                                }
+                                tools.settings.stroke_color = quick_color;
+                                tools.settings.use_stroke = true;
+                            }
+                        }
+
+                        if let Some(ref mut st) = new_stroke {
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for preset in [1.0_f64, 2.0, 4.0, 8.0, 14.0, 24.0] {
+                                    let selected = (st.width - preset).abs() < 0.35;
+                                    let (chip_rect, chip_resp) =
+                                        ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
+                                    let p = ui.painter_at(chip_rect);
+                                    p.rect_filled(
+                                        chip_rect,
+                                        CornerRadius::same(4),
+                                        if selected {
+                                            tokens.bg_hover
+                                        } else {
+                                            tokens.bg_panel
+                                        },
+                                    );
+                                    p.rect_stroke(
+                                        chip_rect,
+                                        CornerRadius::same(4),
+                                        Stroke::new(
+                                            if selected { 1.4 } else { 1.0 },
+                                            if selected {
+                                                tokens.accent
+                                            } else {
+                                                tokens.divider_color()
+                                            },
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+                                    let line_w = (preset as f32 * 0.45).clamp(1.0, 10.0);
+                                    let y = chip_rect.center().y;
+                                    p.line_segment(
+                                        [
+                                            pos2(chip_rect.left() + 6.0, y),
+                                            pos2(chip_rect.right() - 6.0, y),
+                                        ],
+                                        Stroke::new(line_w, tokens.text_primary),
+                                    );
+                                    if chip_resp
+                                        .on_hover_text(format!("{preset:.0} px"))
+                                        .clicked()
+                                    {
+                                        st.width = preset;
+                                        tools.settings.stroke_width = preset;
+                                        stroke_width_changed = true;
+                                    }
+                                }
+                            });
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut st.width, 0.5..=48.0)
+                                        .text(lang.t("Width", "Grosor")),
+                                )
+                                .changed()
+                            {
+                                tools.settings.stroke_width = st.width;
+                                stroke_width_changed = true;
+                            }
+                            if paint_cap_selector(ui, tokens, lang, &mut st.cap) {
+                                tools.settings.stroke_cap = st.cap;
+                                stroke_cap_changed = true;
+                            }
+                            if paint_join_selector(ui, tokens, lang, &mut st.join) {
+                                tools.settings.stroke_join = st.join;
+                                stroke_join_changed = true;
+                            }
+
+                            // Per-Segment Stroke Color Editor
+                            let seg_count = shape.path.to_kurbo().segments().count();
+                            if let Some(seg) = tools.selected_segment
+                                && seg.group_id == group.id
+                                && seg.shape_id == shape.id
+                                && seg.segment_index >= seg_count
+                            {
+                                tools.selected_segment = None;
+                            }
+                            if seg_count > 0 {
+                                ui.add_space(4.0);
+                                let active_seg_idx = tools
+                                    .selected_segment
+                                    .filter(|seg| {
+                                        seg.group_id == group.id
+                                            && seg.shape_id == shape.id
+                                            && seg.segment_index < seg_count
+                                    })
+                                    .map(|seg| seg.segment_index);
+
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(match lang {
+                                            Language::English => format!("Stroke Segments ({seg_count})"),
+                                            Language::Spanish => format!("Segmentos del trazo ({seg_count})"),
+                                        })
+                                        .size(11.0)
+                                        .color(tokens.text_secondary),
+                                    );
+                                    if !st.segment_colors.is_empty() {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(lang.t("Reset", "Restablecer"))
+                                                    .on_hover_text(lang.t(
+                                                        "Clear all per-segment colors and restore base stroke color",
+                                                        "Elimina los colores por segmento y restaura el color base",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    reset_all_segments = true;
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+
+                                if let Some(seg_idx) = active_seg_idx {
+                                    egui::Frame::NONE
+                                        .fill(tokens.bg_panel)
+                                        .stroke(Stroke::new(1.2, tokens.accent))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::same(6))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(match lang {
+                                                        Language::English => {
+                                                            format!("Segment #{}", seg_idx + 1)
+                                                        }
+                                                        Language::Spanish => {
+                                                            format!("Segmento #{}", seg_idx + 1)
+                                                        }
+                                                    })
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(tokens.accent),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .small_button("×")
+                                                            .on_hover_text(lang.t(
+                                                                "Deselect segment",
+                                                                "Deseleccionar segmento",
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            tools.selected_segment = None;
+                                                        }
+                                                        if st.segment_colors.contains_key(&seg_idx)
+                                                            && ui
+                                                                .small_button("↺")
+                                                                .on_hover_text(lang.t(
+                                                                    "Reset segment to base stroke color",
+                                                                    "Restablecer segmento al color base",
+                                                                ))
+                                                                .clicked()
+                                                        {
+                                                            segment_edit_target =
+                                                                Some((seg_idx, None));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            let mut seg_col = st.color_for_segment(seg_idx);
+                                            if color_ref_picker(
+                                                ui,
+                                                lang,
+                                                ("active_seg", group.id, shape.id, seg_idx),
+                                                "",
+                                                &mut seg_col,
+                                                &project.library.swatches,
+                                                &used_colors,
+                                                true,
+                                            ) {
+                                                segment_edit_target =
+                                                    Some((seg_idx, Some(seg_col)));
+                                            }
+                                        });
+                                }
+
+                                let default_open = seg_count <= 8
+                                    || active_seg_idx.is_some()
+                                    || !st.segment_colors.is_empty();
+                                egui::CollapsingHeader::new(
+                                    RichText::new(lang.t(
+                                        "Edit each segment",
+                                        "Editar cada segmento",
+                                    ))
+                                    .size(10.5)
+                                    .color(tokens.text_secondary),
+                                )
+                                .id_salt(("seg_list", group.id, shape.id))
+                                .default_open(default_open)
+                                .show(ui, |ui| {
+                                    let mut show_rows = |ui: &mut Ui| {
+                                        for seg_idx in 0..seg_count {
+                                            let is_sel = active_seg_idx == Some(seg_idx);
+                                            let is_overridden =
+                                                st.segment_colors.contains_key(&seg_idx);
+                                            let effective_ref = st.color_for_segment(seg_idx);
+                                            let resolved =
+                                                effective_ref.resolve(&project.library.swatches);
+                                            ui.push_id(
+                                                ("seg_row", group.id, shape.id, seg_idx),
+                                                |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        if ui
+                                                            .selectable_label(
+                                                                is_sel,
+                                                                RichText::new(format!(
+                                                                    "#{}",
+                                                                    seg_idx + 1
+                                                                ))
+                                                                .monospace()
+                                                                .size(11.0),
+                                                            )
+                                                            .on_hover_text(lang.t(
+                                                                "Highlight segment on stage",
+                                                                "Resaltar segmento en el escenario",
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            tools.selected_segment =
+                                                                Some(SelectedSegmentRef {
+                                                                    group_id: group.id,
+                                                                    shape_id: shape.id,
+                                                                    segment_index: seg_idx,
+                                                                });
+                                                        }
+
+                                                        let mut srgba = resolved.to_u8_array();
+                                                        if ui
+                                                            .color_edit_button_srgba_unmultiplied(
+                                                                &mut srgba,
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            segment_edit_target = Some((
+                                                                seg_idx,
+                                                                Some(ColorRef::Literal(
+                                                                    ColorRgba8::new(
+                                                                        srgba[0],
+                                                                        srgba[1],
+                                                                        srgba[2],
+                                                                        srgba[3],
+                                                                    ),
+                                                                )),
+                                                            ));
+                                                        }
+
+                                                        let is_transp = resolved.a == 0;
+                                                        if transparent_toggle_button(
+                                                            ui,
+                                                            tokens,
+                                                            lang,
+                                                            is_transp,
+                                                        ) {
+                                                            if is_transp {
+                                                                segment_edit_target =
+                                                                    Some((seg_idx, None));
+                                                            } else {
+                                                                segment_edit_target = Some((
+                                                                    seg_idx,
+                                                                    Some(ColorRef::Literal(
+                                                                        ColorRgba8::TRANSPARENT,
+                                                                    )),
+                                                                ));
+                                                            }
+                                                        }
+
+                                                        ui.label(
+                                                            RichText::new(format_hex_rgba_label(
+                                                                resolved,
+                                                            ))
+                                                            .monospace()
+                                                            .size(10.0)
+                                                            .color(if is_overridden {
+                                                                tokens.text_primary
+                                                            } else {
+                                                                tokens.text_muted
+                                                            }),
+                                                        );
+
+                                                        if is_overridden
+                                                            && ui
+                                                                .small_button("↺")
+                                                                .on_hover_text(lang.t(
+                                                                    "Reset to base color",
+                                                                    "Restablecer al color base",
+                                                                ))
+                                                                .clicked()
+                                                        {
+                                                            segment_edit_target =
+                                                                Some((seg_idx, None));
+                                                        }
+                                                    });
+                                                },
+                                            );
+                                        }
+                                    };
+
+                                    if seg_count > 8 {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(("seg_scroll", group.id, shape.id))
+                                            .max_height(180.0)
+                                            .show(ui, show_rows);
+                                    } else {
+                                        show_rows(ui);
+                                    }
+                                });
+                            }
+                        }
+
+                        // Close open path helper button
+                        let is_closed = shape
+                            .path
+                            .elements
+                            .iter()
+                            .any(|e| matches!(e, PathElement::ClosePath));
+                        if !is_closed
+                            && shape.path.elements.len() >= 3
+                            && ui
+                                .small_button(lang.t("Close shape", "Cerrar forma"))
+                                .on_hover_text(lang.t(
+                                    "Closes the open path so it can be filled cleanly",
+                                    "Cierra el trazado abierto para rellenarlo limpiamente",
+                                ))
+                                .clicked()
+                            && let Some((scene_id, layer_id)) =
+                                scene_layer_ids(project, scene_idx, layer_idx)
+                            && let Some(mut updated_els) = project
+                                .scenes
+                                .get(scene_idx)
+                                .and_then(|s| s.timeline.layers.get(layer_idx))
+                                .and_then(|l| l.keyframe_at(current_frame))
+                                .and_then(|(_, kf)| kf.content.as_vector())
+                                .map(|els| els.to_vec())
+                        {
+                            for uel in &mut updated_els {
+                                if let DisplayElement::VectorObject(ug) = uel
+                                    && ug.id == group.id
+                                    && let Some(us) = ug.shapes.iter_mut().find(|s| s.id == shape.id)
+                                {
+                                    us.path.elements.push(PathElement::ClosePath);
+                                    if us.fill.is_none() && tools.settings.use_fill {
+                                        us.fill = Some(FillStyle::Solid(tools.settings.fill_color));
+                                    }
+                                }
+                            }
+                            let cmd = ReplaceKeyframeElementsCommand::new(
+                                scene_id,
+                                layer_id,
+                                current_frame,
+                                updated_els,
+                            );
+                            let _ = history.execute(Box::new(cmd), project);
+                        }
+
+                        // Apply granular style edits to ALL shapes in ALL selected VectorObjects
+                        // without clobbering unrelated fill/stroke channels across multi-selection.
+                        let any_bulk_stroke_edit = stroke_toggled
+                            || stroke_color_changed
+                            || stroke_width_changed
+                            || stroke_cap_changed
+                            || stroke_join_changed
+                            || reset_all_segments;
+
+                        if (fill_changed || any_bulk_stroke_edit || swapped_fill_stroke)
+                            && let Some((scene_id, layer_id)) =
+                                scene_layer_ids(project, scene_idx, layer_idx)
+                        {
+                            let targets: Vec<(
+                                celari_model::ElementId,
+                                celari_model::ElementId,
+                                Option<FillStyle>,
+                                Option<StrokeStyle>,
+                            )> = project
+                                .scenes
+                                .get(scene_idx)
+                                .and_then(|s| s.timeline.layers.get(layer_idx))
+                                .and_then(|l| l.keyframe_at(current_frame))
+                                .and_then(|(_, kf)| kf.content.as_vector())
+                                .map(|els| {
+                                    els.iter()
+                                        .filter(|e| tools.selected_ids.contains(&e.id()))
+                                        .filter_map(|e| match e {
+                                            DisplayElement::VectorObject(g) => Some(g),
+                                            _ => None,
+                                        })
+                                        .flat_map(|g| {
+                                            g.shapes.iter().map(move |s| {
+                                                (g.id, s.id, s.fill.clone(), s.stroke.clone())
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+
+                            for (gid, sid, cur_fill, cur_stroke) in targets {
+                                let next_fill = if fill_changed || swapped_fill_stroke {
+                                    new_fill.clone()
+                                } else {
+                                    cur_fill
+                                };
+                                let next_stroke = if swapped_fill_stroke {
+                                    new_stroke.clone()
+                                } else if stroke_toggled {
+                                    if let Some(ref proto) = new_stroke {
+                                        Some(cur_stroke.unwrap_or_else(|| proto.clone()))
+                                    } else {
+                                        None
+                                    }
+                                } else if any_bulk_stroke_edit {
+                                    match (cur_stroke, new_stroke.as_ref()) {
+                                        (Some(mut st), Some(proto)) => {
+                                            if stroke_color_changed {
+                                                st.color = proto.color;
+                                            }
+                                            if stroke_width_changed {
+                                                st.width = proto.width;
+                                            }
+                                            if stroke_cap_changed {
+                                                st.cap = proto.cap;
+                                            }
+                                            if stroke_join_changed {
+                                                st.join = proto.join;
+                                            }
+                                            if reset_all_segments {
+                                                st.clear_all_segment_colors();
+                                            }
+                                            Some(st)
+                                        }
+                                        (None, Some(proto)) => Some(proto.clone()),
+                                        (cur, None) => cur,
+                                    }
+                                } else {
+                                    cur_stroke
+                                };
+                                let cmd = UpdateShapeStyleCommand::new(
+                                    scene_id,
+                                    layer_id,
+                                    current_frame,
+                                    gid,
+                                    sid,
+                                    next_fill,
+                                    next_stroke,
+                                );
+                                let _ = history.execute(Box::new(cmd), project);
+                            }
+                        }
+
+                        if let Some((seg_idx, maybe_color)) = segment_edit_target
+                            && let Some((scene_id, layer_id)) =
+                                scene_layer_ids(project, scene_idx, layer_idx)
+                        {
+                            let mut st = shape.stroke.clone().unwrap_or_else(|| {
+                                tools.settings.build_stroke().unwrap_or_else(|| {
+                                    StrokeStyle::new(tools.settings.stroke_color, 3.0)
+                                })
+                            });
+                            match maybe_color {
+                                Some(color) => st.set_segment_color(seg_idx, color),
+                                None => st.clear_segment_color(seg_idx),
+                            }
+                            let cmd = UpdateShapeStyleCommand::new(
+                                scene_id,
+                                layer_id,
+                                current_frame,
+                                group.id,
+                                shape.id,
+                                shape.fill.clone(),
+                                Some(st),
+                            );
+                            let _ = history.execute(Box::new(cmd), project);
+                        }
+                    }
+
                     if let Some(mut tr) = el.transform().copied() {
                         let orig = tr;
                         ui.add_space(4.0);
@@ -754,156 +1407,6 @@ impl InspectorPanel {
                                 tr,
                             );
                             let _ = history.execute(Box::new(cmd), project);
-                        }
-                    }
-
-                    if let DisplayElement::VectorObject(group) = &el
-                        && let Some(shape) = group.shapes.first()
-                    {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(lang.t("Shape Style", "Estilo de forma"))
-                                .size(11.0)
-                                .color(tokens.text_secondary),
-                        );
-                        let mut new_fill = shape.fill.clone();
-                        let mut new_stroke = shape.stroke.clone();
-                        let mut style_changed = false;
-
-                        // Fill toggle + color picker (works even if shape currently has no fill)
-                        let mut has_fill = new_fill.is_some();
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut has_fill, lang.t("Fill", "Relleno")).changed() {
-                                new_fill = has_fill
-                                    .then_some(FillStyle::Solid(tools.settings.fill_color));
-                                style_changed = true;
-                            }
-                            if let Some(FillStyle::Solid(ref mut fill_ref)) = new_fill {
-                                style_changed |= color_ref_picker(
-                                    ui,
-                                    lang,
-                                    "",
-                                    fill_ref,
-                                    &project.library.swatches,
-                                    &used_colors,
-                                );
-                            }
-                        });
-
-                        // Stroke toggle + color picker + width slider
-                        let mut has_stroke = new_stroke.is_some();
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut has_stroke, lang.t("Stroke", "Trazo")).changed() {
-                                new_stroke = has_stroke.then(|| {
-                                    tools.settings.build_stroke().unwrap_or_else(|| {
-                                        StrokeStyle::new(tools.settings.stroke_color, 3.0)
-                                    })
-                                });
-                                style_changed = true;
-                            }
-                            if let Some(ref mut st) = new_stroke {
-                                style_changed |= color_ref_picker(
-                                    ui,
-                                    lang,
-                                    "",
-                                    &mut st.color,
-                                    &project.library.swatches,
-                                    &used_colors,
-                                );
-                            }
-                        });
-                        if let Some(ref mut st) = new_stroke {
-                            style_changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut st.width, 0.5..=48.0)
-                                        .text(lang.t("Width", "Grosor")),
-                                )
-                                .changed();
-                            style_changed |= paint_cap_selector(ui, tokens, lang, &mut st.cap);
-                            style_changed |= paint_join_selector(ui, tokens, lang, &mut st.join);
-                        }
-
-                        // Close open path helper button
-                        let is_closed = shape
-                            .path
-                            .elements
-                            .iter()
-                            .any(|e| matches!(e, PathElement::ClosePath));
-                        if !is_closed
-                            && shape.path.elements.len() >= 3
-                            && ui
-                                .small_button(lang.t("Close shape", "Cerrar forma"))
-                                .on_hover_text(lang.t(
-                                    "Closes the open path so it can be filled cleanly",
-                                    "Cierra el trazado abierto para rellenarlo limpiamente",
-                                ))
-                                .clicked()
-                            && let Some((scene_id, layer_id)) =
-                                scene_layer_ids(project, scene_idx, layer_idx)
-                            && let Some(mut updated_els) = project
-                                .scenes
-                                .get(scene_idx)
-                                .and_then(|s| s.timeline.layers.get(layer_idx))
-                                .and_then(|l| l.keyframe_at(current_frame))
-                                .and_then(|(_, kf)| kf.content.as_vector())
-                                .map(|els| els.to_vec())
-                        {
-                            for uel in &mut updated_els {
-                                if let DisplayElement::VectorObject(ug) = uel
-                                    && ug.id == group.id
-                                    && let Some(us) = ug.shapes.iter_mut().find(|s| s.id == shape.id)
-                                {
-                                    us.path.elements.push(PathElement::ClosePath);
-                                    if us.fill.is_none() && tools.settings.use_fill {
-                                        us.fill = Some(FillStyle::Solid(tools.settings.fill_color));
-                                    }
-                                }
-                            }
-                            let cmd = ReplaceKeyframeElementsCommand::new(
-                                scene_id,
-                                layer_id,
-                                current_frame,
-                                updated_els,
-                            );
-                            let _ = history.execute(Box::new(cmd), project);
-                        }
-
-                        if style_changed
-                            && let Some((scene_id, layer_id)) =
-                                scene_layer_ids(project, scene_idx, layer_idx)
-                        {
-                            // Apply to all selected vector objects.
-                            let targets: Vec<(celari_model::ElementId, celari_model::ElementId)> =
-                                project
-                                    .scenes
-                                    .get(scene_idx)
-                                    .and_then(|s| s.timeline.layers.get(layer_idx))
-                                    .and_then(|l| l.keyframe_at(current_frame))
-                                    .and_then(|(_, kf)| kf.content.as_vector())
-                                    .map(|els| {
-                                        els.iter()
-                                            .filter(|e| tools.selected_ids.contains(&e.id()))
-                                            .filter_map(|e| match e {
-                                                DisplayElement::VectorObject(g) => {
-                                                    Some((g.id, g.shapes.first()?.id))
-                                                }
-                                                _ => None,
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                            for (gid, sid) in targets {
-                                let cmd = UpdateShapeStyleCommand::new(
-                                    scene_id,
-                                    layer_id,
-                                    current_frame,
-                                    gid,
-                                    sid,
-                                    new_fill.clone(),
-                                    new_stroke.clone(),
-                                );
-                                let _ = history.execute(Box::new(cmd), project);
-                            }
                         }
                     }
 
@@ -1131,9 +1634,18 @@ impl InspectorPanel {
                         | ToolKind::Line
                         | ToolKind::Oval
                         | ToolKind::Rectangle
-                        | ToolKind::Selection
-                );
+                ) || (tools.active_tool == ToolKind::Selection && !has_selected_vector);
                 if shows_colors {
+                    if has_selected_vector {
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Default for new shapes",
+                                "Estilo para nuevas formas",
+                            ))
+                            .size(10.5)
+                            .color(tokens.text_muted),
+                        );
+                    }
                     // A. Interactive Live Visual Stroke Preview Box
                     paint_visual_stroke_preview(
                         ui,
@@ -1152,10 +1664,12 @@ impl InspectorPanel {
                             color_ref_picker(
                                 ui,
                                 lang,
+                                "tool_stroke",
                                 "",
                                 &mut tools.settings.stroke_color,
                                 &project.library.swatches,
                                 &used_colors,
+                                true,
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1180,10 +1694,12 @@ impl InspectorPanel {
                             color_ref_picker(
                                 ui,
                                 lang,
+                                "tool_fill",
                                 "",
                                 &mut tools.settings.fill_color,
                                 &project.library.swatches,
                                 &used_colors,
+                                true,
                             );
                         }
                     });
@@ -1311,10 +1827,12 @@ impl InspectorPanel {
                         color_ref_picker(
                             ui,
                             lang,
+                            "tool_bucket_fill",
                             lang.t("Fill", "Relleno"),
                             &mut tools.settings.fill_color,
                             &project.library.swatches,
                             &used_colors,
+                            true,
                         );
                         paint_quick_swatch_strip(
                             ui,
@@ -2138,6 +2656,65 @@ impl InspectorPanel {
             let cols = ((ui.available_width() + spacing) / (tile_size + spacing))
                 .floor()
                 .max(4.0) as usize;
+
+            // Dedicated Transparent swatch tile in Library palette
+            ui.horizontal(|ui| {
+                let transp_ref = ColorRef::Literal(ColorRgba8::TRANSPARENT);
+                let is_active = match self.swatch_apply_target {
+                    SwatchApplyTarget::Fill => tools.settings.fill_color == transp_ref,
+                    SwatchApplyTarget::Stroke => tools.settings.stroke_color == transp_ref,
+                };
+                let (rect, resp) =
+                    ui.allocate_exact_size(vec2(tile_size, tile_size), Sense::click());
+                paint_transparent_swatch_rect(ui.painter_at(rect), rect, CornerRadius::same(6));
+                let border = if is_active {
+                    Stroke::new(2.0, tokens.accent)
+                } else if resp.hovered() {
+                    Stroke::new(1.5, tokens.text_primary)
+                } else {
+                    Stroke::new(1.0, tokens.divider_color())
+                };
+                ui.painter_at(rect).rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    border,
+                    StrokeKind::Inside,
+                );
+                let target_name = match self.swatch_apply_target {
+                    SwatchApplyTarget::Fill => lang.t("Fill", "Relleno"),
+                    SwatchApplyTarget::Stroke => lang.t("Stroke", "Trazo"),
+                };
+                let tip = match lang {
+                    Language::English => format!("Transparent — Click: apply to {target_name}"),
+                    Language::Spanish => format!("Transparente — Clic: aplicar a {target_name}"),
+                };
+                if resp.on_hover_text(tip).clicked() {
+                    let is_fill = self.swatch_apply_target == SwatchApplyTarget::Fill;
+                    if is_fill {
+                        tools.settings.fill_color = transp_ref;
+                        tools.settings.use_fill = true;
+                    } else {
+                        tools.settings.stroke_color = transp_ref;
+                        tools.settings.use_stroke = true;
+                    }
+                    apply_swatch_to_selection(
+                        project,
+                        history,
+                        tools,
+                        scene_idx,
+                        layer_idx,
+                        current_frame,
+                        transp_ref,
+                        is_fill,
+                    );
+                }
+                ui.label(
+                    RichText::new(lang.t("Transparent", "Transparente"))
+                        .size(11.0)
+                        .color(tokens.text_secondary),
+                );
+            });
+            ui.add_space(4.0);
 
             if swatches.is_empty() && used_colors.is_empty() {
                 ui.label(
@@ -3502,6 +4079,9 @@ pub fn collect_project_custom_colors(project: &Project) -> Vec<ColorRgba8> {
         }
         if let Some(stroke) = &shape.stroke {
             push_ref(stroke.color);
+            for &seg_color in stroke.segment_colors.values() {
+                push_ref(seg_color);
+            }
         }
     };
 
@@ -3819,92 +4399,328 @@ fn section_card(ui: &mut Ui, tokens: &ThemeTokens, title: &str, body: impl FnOnc
     ui.add_space(6.0);
 }
 
+fn paint_transparent_swatch_rect(painter: egui::Painter, rect: Rect, radius: CornerRadius) {
+    let cell = (rect.width().min(rect.height()) * 0.25).max(3.5);
+    let c1 = Color32::from_rgb(0xE2, 0xE5, 0xEC);
+    let c2 = Color32::from_rgb(0x9E, 0xA6, 0xB5);
+    painter.rect_filled(rect, radius, c1);
+    let cols = (rect.width() / cell).ceil() as usize;
+    let rows = (rect.height() / cell).ceil() as usize;
+    for r in 0..rows {
+        for c in 0..cols {
+            if (r + c) % 2 == 0 {
+                continue;
+            }
+            let x0 = rect.left() + c as f32 * cell;
+            let y0 = rect.top() + r as f32 * cell;
+            let tile = Rect::from_min_max(
+                pos2(x0, y0),
+                pos2((x0 + cell).min(rect.right()), (y0 + cell).min(rect.bottom())),
+            );
+            painter.rect_filled(tile, CornerRadius::ZERO, c2);
+        }
+    }
+    let inset = 2.0_f32;
+    painter.line_segment(
+        [
+            pos2(rect.left() + inset, rect.bottom() - inset),
+            pos2(rect.right() - inset, rect.top() + inset),
+        ],
+        Stroke::new(1.8, Color32::from_rgb(0xE0, 0x5A, 0x6D)),
+    );
+}
+
+fn transparent_toggle_button(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    lang: Language,
+    is_transparent: bool,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+    let painter = ui.painter_at(rect);
+    paint_transparent_swatch_rect(painter.clone(), rect, CornerRadius::same(3));
+    let border = if is_transparent {
+        Stroke::new(1.8, tokens.accent)
+    } else if resp.hovered() {
+        Stroke::new(1.3, tokens.text_primary)
+    } else {
+        Stroke::new(1.0, tokens.divider_color())
+    };
+    painter.rect_stroke(rect, CornerRadius::same(3), border, StrokeKind::Inside);
+    resp.on_hover_text(lang.t("Transparent", "Transparente"))
+        .clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_selection_quick_swatch_strip(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    lang: Language,
+    cur_fill: Option<&FillStyle>,
+    cur_stroke: Option<&StrokeStyle>,
+    active_seg: Option<SelectedSegmentRef>,
+    swatches: &HashMap<ColorSwatchId, ColorSwatch>,
+    used_colors: &[ColorRgba8],
+) -> Option<(ColorRef, bool)> {
+    let mut picked: Option<(ColorRef, bool)> = None;
+    let mut sorted: Vec<&ColorSwatch> = swatches.values().collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let active_stroke_ref = if let Some(seg) = active_seg {
+        cur_stroke.map(|st| st.color_for_segment(seg.segment_index))
+    } else {
+        cur_stroke.map(|st| st.color)
+    };
+    let active_fill_ref = match cur_fill {
+        Some(FillStyle::Solid(c)) => Some(*c),
+        _ => None,
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+
+        // Transparent tile first
+        let transp_ref = ColorRef::Literal(ColorRgba8::TRANSPARENT);
+        let (trect, tresp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+        paint_transparent_swatch_rect(ui.painter_at(trect), trect, CornerRadius::same(4));
+        let t_active = active_stroke_ref == Some(transp_ref) || active_fill_ref == Some(transp_ref);
+        let t_border = if t_active {
+            Stroke::new(1.8, tokens.accent)
+        } else if tresp.hovered() {
+            Stroke::new(1.2, tokens.text_primary)
+        } else {
+            Stroke::new(1.0, tokens.divider_color())
+        };
+        ui.painter_at(trect)
+            .rect_stroke(trect, CornerRadius::same(4), t_border, StrokeKind::Inside);
+        let t_tip = if let Some(seg) = active_seg {
+            match lang {
+                Language::English => format!(
+                    "Transparent — Click: Segment #{} · Right-click/Shift: Fill",
+                    seg.segment_index + 1
+                ),
+                Language::Spanish => format!(
+                    "Transparente — Clic: Segmento #{} · Clic der./Shift: Relleno",
+                    seg.segment_index + 1
+                ),
+            }
+        } else {
+            lang.t(
+                "Transparent — Click: Stroke · Right-click/Shift: Fill",
+                "Transparente — Clic: Trazo · Clic der./Shift: Relleno",
+            )
+            .to_string()
+        };
+        let tresp = tresp.on_hover_text(t_tip);
+        let shift = ui.input(|i| i.modifiers.shift);
+        if tresp.clicked() {
+            picked = Some((transp_ref, shift));
+        } else if tresp.secondary_clicked() {
+            picked = Some((transp_ref, true));
+        }
+
+        let entries = sorted
+            .into_iter()
+            .map(|sw| (ColorRef::Swatch(sw.id), sw.color, sw.name.clone()))
+            .chain(used_colors.iter().map(|&c| {
+                let hex = format_hex_rgba_label(c);
+                let label = match lang {
+                    Language::English => format!("{hex} (In use)"),
+                    Language::Spanish => format!("{hex} (En uso)"),
+                };
+                (ColorRef::Literal(c), c, label)
+            }));
+        for (color_ref, color, label) in entries {
+            let is_active =
+                active_stroke_ref == Some(color_ref) || active_fill_ref == Some(color_ref);
+            let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, CornerRadius::same(4), rgba8_to_color32(color));
+            let border = if is_active {
+                Stroke::new(1.8, tokens.accent)
+            } else if resp.hovered() {
+                Stroke::new(1.2, tokens.text_primary)
+            } else {
+                Stroke::new(1.0, tokens.divider_color())
+            };
+            painter.rect_stroke(rect, CornerRadius::same(4), border, StrokeKind::Inside);
+
+            let tip = if let Some(seg) = active_seg {
+                match lang {
+                    Language::English => format!(
+                        "{label} — Click: Segment #{} · Right-click/Shift: Fill",
+                        seg.segment_index + 1
+                    ),
+                    Language::Spanish => format!(
+                        "{label} — Clic: Segmento #{} · Clic der./Shift: Relleno",
+                        seg.segment_index + 1
+                    ),
+                }
+            } else {
+                match lang {
+                    Language::English => format!("{label} — Click: Stroke · Right-click/Shift: Fill"),
+                    Language::Spanish => format!("{label} — Clic: Trazo · Clic der./Shift: Relleno"),
+                }
+            };
+            let resp = resp.on_hover_text(tip);
+            let shift = ui.input(|i| i.modifiers.shift);
+            if resp.clicked() {
+                picked = Some((color_ref, shift));
+            } else if resp.secondary_clicked() {
+                picked = Some((color_ref, true));
+            }
+        }
+    });
+    picked
+}
+
+#[allow(clippy::too_many_arguments)]
 fn color_ref_picker(
     ui: &mut Ui,
     lang: Language,
+    id_salt: impl egui::AsIdSalt,
     label: &str,
     color_ref: &mut ColorRef,
     swatches: &HashMap<ColorSwatchId, ColorSwatch>,
     used_colors: &[ColorRgba8],
+    allow_transparent: bool,
 ) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        if !label.is_empty() {
-            ui.label(label);
-        }
-        let resolved = color_ref.resolve(swatches);
-        let mut c32 = rgba8_to_color32(resolved);
-        if ui.color_edit_button_srgba(&mut c32).changed() {
-            *color_ref = ColorRef::Literal(color32_to_rgba8(c32));
-            changed = true;
-        }
-        let tag = match color_ref {
-            ColorRef::Literal(_) => format_hex_rgb(c32),
-            ColorRef::Swatch(id) => swatches
-                .get(id)
-                .map(|s| format!("🔗 {}", s.name))
-                .unwrap_or_else(|| "🔗 Swatch".to_string()),
-        };
-        egui::ComboBox::from_id_salt(("color_ref_swatch", label, ui.next_auto_id()))
-            .width(88.0)
-            .selected_text(RichText::new(tag).size(11.0))
-            .show_ui(ui, |ui| {
-                let mut sorted: Vec<&ColorSwatch> = swatches.values().collect();
-                sorted.sort_by(|a, b| a.name.cmp(&b.name));
-                for sw in sorted {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                        ui.painter_at(r).rect_filled(
-                            r,
-                            CornerRadius::same(2),
-                            rgba8_to_color32(sw.color),
-                        );
-                        if ui
-                            .selectable_label(*color_ref == ColorRef::Swatch(sw.id), &sw.name)
-                            .clicked()
-                        {
-                            *color_ref = ColorRef::Swatch(sw.id);
-                            changed = true;
-                        }
-                    });
+    ui.push_id(id_salt, |ui| {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            if !label.is_empty() {
+                ui.label(label);
+            }
+            let resolved = color_ref.resolve(swatches);
+            let mut srgba = resolved.to_u8_array();
+            if ui.color_edit_button_srgba_unmultiplied(&mut srgba).changed() {
+                *color_ref = ColorRef::Literal(ColorRgba8::new(
+                    srgba[0], srgba[1], srgba[2], srgba[3],
+                ));
+                changed = true;
+            }
+            if allow_transparent {
+                let is_transp = resolved.a == 0;
+                let (trect, tresp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                paint_transparent_swatch_rect(ui.painter_at(trect), trect, CornerRadius::same(3));
+                let border = if is_transp {
+                    Stroke::new(1.8, ui.visuals().selection.stroke.color)
+                } else if tresp.hovered() {
+                    Stroke::new(1.3, ui.visuals().widgets.hovered.fg_stroke.color)
+                } else {
+                    Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
+                };
+                ui.painter_at(trect).rect_stroke(
+                    trect,
+                    CornerRadius::same(3),
+                    border,
+                    StrokeKind::Inside,
+                );
+                if tresp
+                    .on_hover_text(lang.t("Set transparent", "Hacer transparente"))
+                    .clicked()
+                    && !is_transp
+                {
+                    *color_ref = ColorRef::Literal(ColorRgba8::TRANSPARENT);
+                    changed = true;
                 }
-                if !used_colors.is_empty() {
-                    if !swatches.is_empty() {
-                        ui.separator();
+            }
+            let updated_resolved = color_ref.resolve(swatches);
+            let tag = match color_ref {
+                ColorRef::Literal(_) => format_hex_rgba_label(updated_resolved),
+                ColorRef::Swatch(id) => swatches
+                    .get(id)
+                    .map(|s| format!("🔗 {}", s.name))
+                    .unwrap_or_else(|| "🔗 Swatch".to_string()),
+            };
+            egui::ComboBox::from_id_salt("swatch_combo")
+                .width(86.0)
+                .selected_text(RichText::new(tag).size(11.0))
+                .show_ui(ui, |ui| {
+                    if allow_transparent {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                            paint_transparent_swatch_rect(
+                                ui.painter_at(r),
+                                r,
+                                CornerRadius::same(2),
+                            );
+                            if ui
+                                .selectable_label(
+                                    updated_resolved.a == 0,
+                                    lang.t("Transparent", "Transparente"),
+                                )
+                                .clicked()
+                            {
+                                *color_ref = ColorRef::Literal(ColorRgba8::TRANSPARENT);
+                                changed = true;
+                            }
+                        });
+                        if !swatches.is_empty() || !used_colors.is_empty() {
+                            ui.separator();
+                        }
                     }
-                    ui.label(
-                        RichText::new(lang.t("In use", "En uso"))
-                            .size(10.5)
-                            .weak(),
-                    );
-                    for &c in used_colors {
+                    let mut sorted: Vec<&ColorSwatch> = swatches.values().collect();
+                    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+                    for sw in sorted {
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
                             ui.painter_at(r).rect_filled(
                                 r,
                                 CornerRadius::same(2),
-                                rgba8_to_color32(c),
+                                rgba8_to_color32(sw.color),
                             );
                             if ui
-                                .selectable_label(*color_ref == ColorRef::Literal(c), c.to_hex_rgb())
+                                .selectable_label(*color_ref == ColorRef::Swatch(sw.id), &sw.name)
                                 .clicked()
                             {
-                                *color_ref = ColorRef::Literal(c);
+                                *color_ref = ColorRef::Swatch(sw.id);
                                 changed = true;
                             }
                         });
                     }
-                }
-                if swatches.is_empty() && used_colors.is_empty() {
-                    ui.label(
-                        RichText::new(lang.t("No palette colors yet", "Sin colores en paleta"))
-                            .size(11.0)
-                            .weak(),
-                    );
-                }
-            });
-    });
-    changed
+                    if !used_colors.is_empty() {
+                        if !swatches.is_empty() {
+                            ui.separator();
+                        }
+                        ui.label(
+                            RichText::new(lang.t("In use", "En uso"))
+                                .size(10.5)
+                                .weak(),
+                        );
+                        for &c in used_colors {
+                            ui.horizontal(|ui| {
+                                let (r, _) =
+                                    ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                                ui.painter_at(r).rect_filled(
+                                    r,
+                                    CornerRadius::same(2),
+                                    rgba8_to_color32(c),
+                                );
+                                if ui
+                                    .selectable_label(
+                                        *color_ref == ColorRef::Literal(c),
+                                        format_hex_rgba_label(c),
+                                    )
+                                    .clicked()
+                                {
+                                    *color_ref = ColorRef::Literal(c);
+                                    changed = true;
+                                }
+                            });
+                        }
+                    }
+                    if !allow_transparent && swatches.is_empty() && used_colors.is_empty() {
+                        ui.label(
+                            RichText::new(lang.t("No palette colors yet", "Sin colores en paleta"))
+                                .size(11.0)
+                                .weak(),
+                        );
+                    }
+                });
+        });
+        changed
+    })
+    .inner
 }
 
 fn draw_bezier_ease_editor(ui: &mut Ui, tokens: &ThemeTokens, tween: &mut TweenConfig) {
@@ -3989,7 +4805,7 @@ fn scene_layer_ids(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_swatch_to_selection(
+pub(crate) fn apply_swatch_to_selection(
     project: &mut Project,
     history: &mut CommandHistory,
     tools: &ToolController,
@@ -4005,6 +4821,50 @@ fn apply_swatch_to_selection(
     let Some((scene_id, layer_id)) = scene_layer_ids(project, scene_idx, layer_idx) else {
         return;
     };
+
+    // If applying a stroke color while a specific segment is selected, update only that segment.
+    if !is_fill
+        && let Some(seg) = tools.selected_segment
+        && tools.selected_ids.contains(&seg.group_id)
+    {
+        let found = project
+            .scenes
+            .get(scene_idx)
+            .and_then(|s| s.timeline.layers.get(layer_idx))
+            .and_then(|l| l.keyframe_at(current_frame))
+            .and_then(|(_, kf)| kf.content.as_vector())
+            .and_then(|els| {
+                els.iter().find_map(|e| match e {
+                    DisplayElement::VectorObject(g) if g.id == seg.group_id => g
+                        .shapes
+                        .iter()
+                        .find(|s| s.id == seg.shape_id)
+                        .map(|s| (s.fill.clone(), s.stroke.clone())),
+                    _ => None,
+                })
+            });
+        if let Some((cur_fill, cur_stroke)) = found {
+            let mut st = cur_stroke.unwrap_or_else(|| {
+                tools
+                    .settings
+                    .build_stroke()
+                    .unwrap_or_else(|| StrokeStyle::new(color_ref, 3.0))
+            });
+            st.set_segment_color(seg.segment_index, color_ref);
+            let cmd = UpdateShapeStyleCommand::new(
+                scene_id,
+                layer_id,
+                current_frame,
+                seg.group_id,
+                seg.shape_id,
+                cur_fill,
+                Some(st),
+            );
+            let _ = history.execute(Box::new(cmd), project);
+            return;
+        }
+    }
+
     let targets: Vec<(
         celari_model::ElementId,
         celari_model::ElementId,
@@ -4020,11 +4880,13 @@ fn apply_swatch_to_selection(
             els.iter()
                 .filter(|e| tools.selected_ids.contains(&e.id()))
                 .filter_map(|e| match e {
-                    DisplayElement::VectorObject(g) => {
-                        let s = g.shapes.first()?;
-                        Some((g.id, s.id, s.fill.clone(), s.stroke.clone()))
-                    }
+                    DisplayElement::VectorObject(g) => Some(g),
                     _ => None,
+                })
+                .flat_map(|g| {
+                    g.shapes
+                        .iter()
+                        .map(move |s| (g.id, s.id, s.fill.clone(), s.stroke.clone()))
                 })
                 .collect()
         })

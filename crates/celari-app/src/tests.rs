@@ -2919,3 +2919,212 @@ fn timeline_and_inspector_layer_rename_with_undo_redo() {
     out.textures_delta.clear();
     assert!(!out.shapes.is_empty());
 }
+
+#[test]
+fn stroke_color_multi_shape_segments_transparent_and_inspector_ui() {
+    use crate::inspector::{InspectorTab, apply_swatch_to_selection, collect_project_custom_colors};
+    use crate::stage::StageContextAction;
+    use crate::tools::SelectedSegmentRef;
+    use celari_model::{
+        AddElementCommand, ElementId, FillRule, FillStyle, PathElement, SerializableBezPath,
+        StrokeStyle, Transform2D, VectorGroup, VectorShape,
+    };
+
+    let mut app = CelariApp::new_headless();
+    let scene_id = app.project.scenes[0].id;
+    let layer_id = app.project.scenes[0].timeline.layers[0].id;
+
+    let fill_a = ColorRef::Literal(ColorRgba8::new(0xFF, 0xAA, 0x00, 255));
+    let fill_b = ColorRef::Literal(ColorRgba8::new(0x00, 0xAA, 0xFF, 255));
+    let seg_custom = ColorRgba8::new(0x11, 0xEE, 0x77, 255);
+    let new_stroke_col = ColorRef::Literal(ColorRgba8::new(0xDD, 0x22, 0x44, 255));
+
+    // Group 1 with TWO shapes to verify stroke updates hit ALL shapes in a group.
+    let g1_id = ElementId::new();
+    let s1a_id = ElementId::new();
+    let s1b_id = ElementId::new();
+    let g1 = VectorGroup {
+        id: g1_id,
+        shapes: vec![
+            VectorShape {
+                id: s1a_id,
+                path: SerializableBezPath::new(vec![
+                    PathElement::MoveTo([50.0, 50.0]),
+                    PathElement::LineTo([150.0, 50.0]),
+                    PathElement::LineTo([150.0, 150.0]),
+                    PathElement::LineTo([50.0, 150.0]),
+                    PathElement::ClosePath,
+                ]),
+                fill: Some(FillStyle::Solid(fill_a)),
+                stroke: Some(StrokeStyle::new(ColorRef::Literal(ColorRgba8::BLACK), 4.0)),
+                fill_rule: FillRule::NonZero,
+            },
+            VectorShape {
+                id: s1b_id,
+                path: SerializableBezPath::new(vec![
+                    PathElement::MoveTo([180.0, 50.0]),
+                    PathElement::LineTo([260.0, 50.0]),
+                ]),
+                fill: None,
+                stroke: Some(StrokeStyle::new(ColorRef::Literal(ColorRgba8::BLACK), 3.0)),
+                fill_rule: FillRule::NonZero,
+            },
+        ],
+        transform: Transform2D::IDENTITY,
+    };
+
+    // Group 2 with a distinct fill to verify stroke updates do not clobber fills.
+    let g2_id = ElementId::new();
+    let s2_id = ElementId::new();
+    let g2 = VectorGroup {
+        id: g2_id,
+        shapes: vec![VectorShape {
+            id: s2_id,
+            path: SerializableBezPath::new(vec![
+                PathElement::MoveTo([300.0, 50.0]),
+                PathElement::LineTo([400.0, 50.0]),
+                PathElement::LineTo([400.0, 150.0]),
+                PathElement::ClosePath,
+            ]),
+            fill: Some(FillStyle::Solid(fill_b)),
+            stroke: Some(StrokeStyle::new(ColorRef::Literal(ColorRgba8::BLACK), 2.0)),
+            fill_rule: FillRule::NonZero,
+        }],
+        transform: Transform2D::IDENTITY,
+    };
+
+    app.history
+        .execute(
+            Box::new(AddElementCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                DisplayElement::VectorObject(g1),
+            )),
+            &mut app.project,
+        )
+        .unwrap();
+    app.history
+        .execute(
+            Box::new(AddElementCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                DisplayElement::VectorObject(g2),
+            )),
+            &mut app.project,
+        )
+        .unwrap();
+
+    // Select both groups and apply a new stroke color via apply_swatch_to_selection.
+    app.tools.selected_ids = vec![g1_id, g2_id];
+    apply_swatch_to_selection(
+        &mut app.project,
+        &mut app.history,
+        &app.tools,
+        0,
+        0,
+        0,
+        new_stroke_col,
+        false,
+    );
+
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    let DisplayElement::VectorObject(out_g1) = &els[0] else {
+        panic!("expected g1");
+    };
+    let DisplayElement::VectorObject(out_g2) = &els[1] else {
+        panic!("expected g2");
+    };
+    assert_eq!(out_g1.shapes[0].stroke.as_ref().unwrap().color, new_stroke_col);
+    assert_eq!(out_g1.shapes[1].stroke.as_ref().unwrap().color, new_stroke_col);
+    assert_eq!(out_g2.shapes[0].stroke.as_ref().unwrap().color, new_stroke_col);
+    // Distinct fills must be preserved!
+    assert_eq!(out_g1.shapes[0].fill, Some(FillStyle::Solid(fill_a)));
+    assert_eq!(out_g1.shapes[1].fill, None);
+    assert_eq!(out_g2.shapes[0].fill, Some(FillStyle::Solid(fill_b)));
+
+    // Select a single segment on g1.shapes[0] and apply a swatch -> only that segment changes.
+    let seg_ref = SelectedSegmentRef {
+        group_id: g1_id,
+        shape_id: s1a_id,
+        segment_index: 1,
+    };
+    app.tools.select_only(g1_id);
+    app.tools.selected_segment = Some(seg_ref);
+    apply_swatch_to_selection(
+        &mut app.project,
+        &mut app.history,
+        &app.tools,
+        0,
+        0,
+        0,
+        ColorRef::Literal(seg_custom),
+        false,
+    );
+    assert!(collect_project_custom_colors(&app.project).contains(&seg_custom));
+
+    // Use StageContextAction to make segment 2 transparent and then reset segment 1.
+    app.handle_stage_context_action(StageContextAction::SetSegmentStrokeColor {
+        target: SelectedSegmentRef {
+            group_id: g1_id,
+            shape_id: s1a_id,
+            segment_index: 2,
+        },
+        color: ColorRef::Literal(ColorRgba8::TRANSPARENT),
+    });
+    app.handle_stage_context_action(StageContextAction::ResetSegmentStrokeColor {
+        target: seg_ref,
+    });
+
+    let check_g1 = |p: &celari_model::Project| match &p.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+    {
+        DisplayElement::VectorObject(g) => g.shapes[0].stroke.clone().unwrap(),
+        _ => panic!("expected g1"),
+    };
+    let st = check_g1(&app.project);
+    assert_eq!(st.color_for_segment(1), new_stroke_col);
+    assert_eq!(
+        st.color_for_segment(2),
+        ColorRef::Literal(ColorRgba8::TRANSPARENT)
+    );
+    // Base stroke color remains intact.
+    assert_eq!(st.color, new_stroke_col);
+
+    // Undo restores segment 1 custom color.
+    app.handle_shortcut(ShortcutAction::Undo);
+    assert_eq!(
+        check_g1(&app.project).color_for_segment(1),
+        ColorRef::Literal(seg_custom)
+    );
+
+    // Headless UI render of Propiedades (with selected shape + segment) and Biblioteca passes cleanly.
+    app.tools.selected_segment = Some(SelectedSegmentRef {
+        group_id: g1_id,
+        shape_id: s1a_id,
+        segment_index: 2,
+    });
+    for tab in [InspectorTab::Propiedades, InspectorTab::Biblioteca] {
+        app.inspector_panel.active_tab = tab;
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.show_ui(ui);
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+    }
+}

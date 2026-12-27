@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::elements::{ColorEffect, FillRule, GradientExtend, StrokeCap, StrokeJoin};
@@ -32,13 +34,24 @@ pub enum ResolvedFill {
 }
 
 /// Resolved vector stroke ready for rendering.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedStroke {
     pub color: ColorRgba8,
     pub width: f64,
     pub cap: StrokeCap,
     pub join: StrokeJoin,
     pub miter_limit: f64,
+    pub segment_colors: BTreeMap<usize, ColorRgba8>,
+}
+
+impl ResolvedStroke {
+    /// Returns the resolved color for `segment_index`, falling back to `self.color`.
+    pub fn color_for_segment(&self, segment_index: usize) -> ColorRgba8 {
+        self.segment_colors
+            .get(&segment_index)
+            .copied()
+            .unwrap_or(self.color)
+    }
 }
 
 /// A flattened, world-ready drawable primitive produced by `celari-timeline`.

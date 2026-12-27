@@ -12,7 +12,7 @@ use celari_model::eval_types::{
 use celari_model::ids::{BitmapAssetId, ColorSwatchId, LayerId};
 use celari_model::project::{BlendMode, ColorRef, ColorRgba8, ColorSwatch};
 use celari_model::timeline::LayerKind;
-use kurbo::{Affine, BezPath, Cap, Join, Point, Rect, Shape, Stroke};
+use kurbo::{Affine, BezPath, Cap, Join, Line, PathEl, PathSeg, Point, QuadBez, CubicBez, Rect, Shape, Stroke};
 use peniko::{
     BlendMode as PenikoBlendMode, Blob, Brush, Color, ColorStop, ColorStops, Compose, Extend, Fill,
     Gradient, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler, Mix,
@@ -629,6 +629,204 @@ fn collect_mask_clip_path(
     combined
 }
 
+struct SubpathSegments {
+    segments: Vec<(usize, PathSeg)>,
+    closed: bool,
+}
+
+fn split_path_subpaths(path: &BezPath) -> Vec<SubpathSegments> {
+    let mut subpaths: Vec<SubpathSegments> = Vec::new();
+    let mut current: Vec<(usize, PathSeg)> = Vec::new();
+    let mut start_last: Option<(Point, Point)> = None;
+    let mut seg_idx = 0usize;
+
+    for &el in path.elements() {
+        if let PathEl::MoveTo(p) = el {
+            if !current.is_empty() {
+                subpaths.push(SubpathSegments {
+                    segments: std::mem::take(&mut current),
+                    closed: false,
+                });
+            }
+            start_last = Some((p, p));
+            continue;
+        }
+
+        let (start, last) = start_last.get_or_insert_with(|| {
+            let point = match el {
+                PathEl::MoveTo(p) => p,
+                PathEl::LineTo(p) => p,
+                PathEl::QuadTo(_, p2) => p2,
+                PathEl::CurveTo(_, _, p3) => p3,
+                PathEl::ClosePath => Point::ZERO,
+            };
+            (point, point)
+        });
+
+        match el {
+            PathEl::MoveTo(_) => unreachable!(),
+            PathEl::LineTo(p) => {
+                let prev = std::mem::replace(last, p);
+                current.push((seg_idx, PathSeg::Line(Line::new(prev, p))));
+                seg_idx += 1;
+            }
+            PathEl::QuadTo(p1, p2) => {
+                let prev = std::mem::replace(last, p2);
+                current.push((seg_idx, PathSeg::Quad(QuadBez::new(prev, p1, p2))));
+                seg_idx += 1;
+            }
+            PathEl::CurveTo(p1, p2, p3) => {
+                let prev = std::mem::replace(last, p3);
+                current.push((seg_idx, PathSeg::Cubic(CubicBez::new(prev, p1, p2, p3))));
+                seg_idx += 1;
+            }
+            PathEl::ClosePath => {
+                if *last != *start {
+                    let prev = std::mem::replace(last, *start);
+                    current.push((seg_idx, PathSeg::Line(Line::new(prev, *start))));
+                    seg_idx += 1;
+                }
+                if !current.is_empty() {
+                    subpaths.push(SubpathSegments {
+                        segments: std::mem::take(&mut current),
+                        closed: true,
+                    });
+                }
+            }
+        }
+    }
+
+    if !current.is_empty() {
+        subpaths.push(SubpathSegments {
+            segments: current,
+            closed: false,
+        });
+    }
+
+    subpaths
+}
+
+fn push_seg_to_path(out: &mut BezPath, seg: PathSeg, last_end: &mut Option<Point>) {
+    let seg_start = match seg {
+        PathSeg::Line(l) => l.p0,
+        PathSeg::Quad(q) => q.p0,
+        PathSeg::Cubic(c) => c.p0,
+    };
+    let needs_move = last_end.is_none_or(|prev| prev != seg_start);
+    if needs_move {
+        out.move_to(seg_start);
+    }
+    match seg {
+        PathSeg::Line(l) => {
+            out.line_to(l.p1);
+            *last_end = Some(l.p1);
+        }
+        PathSeg::Quad(q) => {
+            out.quad_to(q.p1, q.p2);
+            *last_end = Some(q.p2);
+        }
+        PathSeg::Cubic(c) => {
+            out.curve_to(c.p1, c.p2, c.p3);
+            *last_end = Some(c.p3);
+        }
+    }
+}
+
+fn build_run_path(segs: &[PathSeg], closed: bool) -> BezPath {
+    let mut out = BezPath::new();
+    let mut last_end = None;
+    for &seg in segs {
+        push_seg_to_path(&mut out, seg, &mut last_end);
+    }
+    if closed {
+        out.close_path();
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_path_per_segment<T: RenderTargetBackend>(
+    target: &mut T,
+    path: &BezPath,
+    resolved_stroke: &ResolvedStroke,
+    world_transform: Affine,
+    color_effect: &ColorEffect,
+    swatches: Option<&HashMap<ColorSwatchId, ColorSwatch>>,
+    onion_tint: Option<ColorRgba8>,
+    peniko_blend: PenikoBlendMode,
+    viewport: Rect,
+) {
+    let stroke_style = map_stroke(resolved_stroke);
+    for subpath in split_path_subpaths(path) {
+        if subpath.segments.is_empty() {
+            continue;
+        }
+        let mut runs: Vec<(ColorRgba8, Vec<PathSeg>)> = Vec::new();
+        for (seg_idx, seg) in subpath.segments {
+            let mut color = apply_color_effect(
+                resolved_stroke.color_for_segment(seg_idx),
+                color_effect,
+                swatches,
+            );
+            if let Some(tint) = onion_tint {
+                color = tint_color_for_onion_skin(color, tint);
+            }
+            if let Some((last_color, last_segs)) = runs.last_mut()
+                && *last_color == color
+            {
+                last_segs.push(seg);
+            } else {
+                runs.push((color, vec![seg]));
+            }
+        }
+
+        // Single uniform color run for the whole subpath.
+        if runs.len() == 1 {
+            let (color, segs) = &runs[0];
+            if color.a == 0 {
+                continue;
+            }
+            let run_path = build_run_path(segs, subpath.closed);
+            let brush = Brush::Solid(to_peniko_color(*color));
+            target.stroke_path(
+                &run_path,
+                &stroke_style,
+                world_transform,
+                &brush,
+                peniko_blend,
+                viewport,
+            );
+            continue;
+        }
+
+        // Preserve seamless corner join across the start/end seam of a closed subpath.
+        if subpath.closed
+            && runs.len() >= 2
+            && runs.first().map(|r| r.0) == runs.last().map(|r| r.0)
+            && let Some((_, mut tail_segs)) = runs.pop()
+        {
+            tail_segs.append(&mut runs[0].1);
+            runs[0].1 = tail_segs;
+        }
+
+        for (color, segs) in runs {
+            if color.a == 0 || segs.is_empty() {
+                continue;
+            }
+            let run_path = build_run_path(&segs, false);
+            let brush = Brush::Solid(to_peniko_color(color));
+            target.stroke_path(
+                &run_path,
+                &stroke_style,
+                world_transform,
+                &brush,
+                peniko_blend,
+                viewport,
+            );
+        }
+    }
+}
+
 fn draw_drawable<T: RenderTargetBackend>(
     target: &mut T,
     drawable: &EvaluatedDrawable,
@@ -690,19 +888,36 @@ fn draw_drawable<T: RenderTargetBackend>(
             if let Some(resolved_stroke) = stroke
                 && resolved_stroke.width > 0.0
             {
-                let mut color = apply_color_effect(resolved_stroke.color, color_effect, swatches);
-                if let Some(tint) = onion_tint {
-                    color = tint_color_for_onion_skin(color, tint);
+                if resolved_stroke.segment_colors.is_empty() {
+                    let mut color =
+                        apply_color_effect(resolved_stroke.color, color_effect, swatches);
+                    if let Some(tint) = onion_tint {
+                        color = tint_color_for_onion_skin(color, tint);
+                    }
+                    if color.a > 0 {
+                        let brush = Brush::Solid(to_peniko_color(color));
+                        target.stroke_path(
+                            path,
+                            &map_stroke(resolved_stroke),
+                            world_transform,
+                            &brush,
+                            peniko_blend,
+                            viewport,
+                        );
+                    }
+                } else {
+                    stroke_path_per_segment(
+                        target,
+                        path,
+                        resolved_stroke,
+                        world_transform,
+                        color_effect,
+                        swatches,
+                        onion_tint,
+                        peniko_blend,
+                        viewport,
+                    );
                 }
-                let brush = Brush::Solid(to_peniko_color(color));
-                target.stroke_path(
-                    path,
-                    &map_stroke(resolved_stroke),
-                    world_transform,
-                    &brush,
-                    peniko_blend,
-                    viewport,
-                );
             }
         }
         EvaluatedDrawable::Bitmap {

@@ -973,6 +973,14 @@ fn validate_stroke(
         });
     }
     validate_color_ref(project, stroke.color, &format!("{spath}.color"), errors);
+    for (&idx, &seg_color) in &stroke.segment_colors {
+        validate_color_ref(
+            project,
+            seg_color,
+            &format!("{spath}.segment_colors[{idx}]"),
+            errors,
+        );
+    }
 }
 
 fn validate_color_effect(

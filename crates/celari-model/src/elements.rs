@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
@@ -96,6 +98,10 @@ pub struct StrokeStyle {
     pub cap: StrokeCap,
     pub join: StrokeJoin,
     pub miter_limit: f64,
+    /// Optional per-segment color overrides keyed by 0-based `kurbo::BezPath::segments()` index.
+    /// A color resolving to alpha `0` (such as `ColorRgba8::TRANSPARENT`) hides that segment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub segment_colors: BTreeMap<usize, ColorRef>,
 }
 
 impl StrokeStyle {
@@ -106,7 +112,31 @@ impl StrokeStyle {
             cap: StrokeCap::Round,
             join: StrokeJoin::Round,
             miter_limit: 4.0,
+            segment_colors: BTreeMap::new(),
         }
+    }
+
+    /// Returns the effective color reference for `segment_index`, falling back to `self.color`.
+    pub fn color_for_segment(&self, segment_index: usize) -> ColorRef {
+        self.segment_colors
+            .get(&segment_index)
+            .copied()
+            .unwrap_or(self.color)
+    }
+
+    /// Sets an explicit color override for `segment_index`.
+    pub fn set_segment_color(&mut self, segment_index: usize, color: ColorRef) {
+        self.segment_colors.insert(segment_index, color);
+    }
+
+    /// Removes any color override for `segment_index`, restoring the base stroke color.
+    pub fn clear_segment_color(&mut self, segment_index: usize) {
+        self.segment_colors.remove(&segment_index);
+    }
+
+    /// Removes all per-segment color overrides.
+    pub fn clear_all_segment_colors(&mut self) {
+        self.segment_colors.clear();
     }
 }
 

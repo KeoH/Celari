@@ -503,6 +503,7 @@ fn cpu_renders_5000_bezier_curves_benchmark_correctness() {
                 cap: StrokeCap::Round,
                 join: StrokeJoin::Round,
                 miter_limit: 4.0,
+                segment_colors: Default::default(),
             }),
             color_effect: ColorEffect::default(),
             blend_mode: BlendMode::Normal,
@@ -776,4 +777,103 @@ fn gpu_renderer_restores_bitmap_after_outline_and_visibility_toggles() {
         .render_to_rgba8(&make_scene(true, false), None, Some(&bitmaps), &opts)
         .unwrap();
     assert_eq!(pixel_at(&f5, 64, 32, 32), [255, 0, 0, 255], "frame 5 should restore red bitmap after visibility restored");
+}
+
+#[test]
+fn cpu_renders_per_segment_and_transparent_stroke_edges() {
+    use std::collections::BTreeMap;
+
+    let width = 120u32;
+    let height = 120u32;
+    let bg = ColorRgba8::new(255, 255, 255, 255);
+    let fill = ColorRgba8::new(240, 240, 120, 255);
+    let red = ColorRgba8::new(255, 0, 0, 255);
+    let green = ColorRgba8::new(0, 200, 0, 255);
+    let blue = ColorRgba8::new(0, 0, 255, 255);
+    let orange = ColorRgba8::new(255, 128, 0, 255);
+
+    // 4-edge rectangle: top (0)=red, right (1)=green, bottom (2)=blue, left (3)=transparent.
+    let mut seg_colors = BTreeMap::new();
+    seg_colors.insert(0, red);
+    seg_colors.insert(1, green);
+    seg_colors.insert(2, blue);
+    seg_colors.insert(3, ColorRgba8::TRANSPARENT);
+
+    let mut scene = empty_scene(width, height, bg);
+    scene.layers = vec![EvaluatedLayer {
+        layer_id: LayerId::new(),
+        name: "Layer 1".to_string(),
+        kind: LayerKind::Normal,
+        visible: true,
+        outline_mode: false,
+        outline_color: ColorRgba8::BLACK,
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+        drawables: vec![rect_drawable(
+            Rect::new(20.0, 20.0, 100.0, 100.0),
+            Some(ResolvedFill::Solid(fill)),
+            Some(ResolvedStroke {
+                color: ColorRgba8::BLACK,
+                width: 6.0,
+                cap: StrokeCap::Butt,
+                join: StrokeJoin::Miter,
+                miter_limit: 4.0,
+                segment_colors: seg_colors,
+            }),
+            BlendMode::Normal,
+        )],
+    }];
+
+    let mut cpu = CpuRenderer::new(width, height).unwrap();
+    let img = cpu
+        .render_to_straight_rgba8(&scene, None, None, &StageRenderOptions::default())
+        .unwrap();
+
+    // Top edge midpoint (60, 20) -> red
+    assert_eq!(pixel_at(&img, width, 60, 20), [red.r, red.g, red.b, 255]);
+    // Right edge midpoint (100, 60) -> green
+    assert_eq!(
+        pixel_at(&img, width, 100, 60),
+        [green.r, green.g, green.b, 255]
+    );
+    // Bottom edge midpoint (60, 100) -> blue
+    assert_eq!(pixel_at(&img, width, 60, 100), [blue.r, blue.g, blue.b, 255]);
+    // Left edge midpoint (20, 60): transparent stroke -> background outside (18, 60), fill inside (22, 60)
+    assert_eq!(pixel_at(&img, width, 18, 60), [bg.r, bg.g, bg.b, 255]);
+    assert_eq!(
+        pixel_at(&img, width, 22, 60),
+        [fill.r, fill.g, fill.b, 255]
+    );
+    // Interior center (60, 60) -> fill unchanged
+    assert_eq!(
+        pixel_at(&img, width, 60, 60),
+        [fill.r, fill.g, fill.b, 255]
+    );
+
+    // Closed-loop wrap-around join test: segment 2 transparent, segments 3 & 0 both orange.
+    let mut wrap_colors = BTreeMap::new();
+    wrap_colors.insert(2, ColorRgba8::TRANSPARENT);
+    scene.layers[0].drawables = vec![rect_drawable(
+        Rect::new(20.0, 20.0, 100.0, 100.0),
+        Some(ResolvedFill::Solid(fill)),
+        Some(ResolvedStroke {
+            color: orange,
+            width: 8.0,
+            cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            miter_limit: 4.0,
+            segment_colors: wrap_colors,
+        }),
+        BlendMode::Normal,
+    )];
+    let wrap_img = cpu
+        .render_to_straight_rgba8(&scene, None, None, &StageRenderOptions::default())
+        .unwrap();
+    // Outer corner of miter join at (17, 17) must be filled with orange (seamless wrap join).
+    assert_eq!(
+        pixel_at(&wrap_img, width, 17, 17),
+        [orange.r, orange.g, orange.b, 255]
+    );
+    // Bottom edge (60, 102) must show background (transparent stroke).
+    assert_eq!(pixel_at(&wrap_img, width, 60, 102), [bg.r, bg.g, bg.b, 255]);
 }

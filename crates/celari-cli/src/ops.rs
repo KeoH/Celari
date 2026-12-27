@@ -110,6 +110,8 @@ pub struct StrokeSpec {
     pub join: Option<String>,
     #[serde(default)]
     pub miter_limit: Option<f64>,
+    #[serde(default)]
+    pub segment_colors: BTreeMap<String, ColorSpec>,
 }
 
 /// Partial or full 2D transform specification. Omitted fields default to identity on creation
@@ -1115,6 +1117,9 @@ fn resolve_color_spec(
     aliases: &HashMap<String, Uuid>,
 ) -> CliResult<ColorRef> {
     let raw = spec.0.trim();
+    if raw.eq_ignore_ascii_case("transparent") {
+        return Ok(ColorRef::Literal(ColorRgba8::TRANSPARENT));
+    }
     if let Some(sw_ref) = raw.strip_prefix("swatch:") {
         let id = resolve_swatch_id(project, sw_ref.trim(), aliases)?;
         return Ok(ColorRef::Swatch(id));
@@ -1229,12 +1234,22 @@ fn resolve_stroke_spec(
     }
     let miter_limit = spec.miter_limit.unwrap_or(4.0);
     check_finite("stroke.miter_limit", miter_limit)?;
+    let mut segment_colors = BTreeMap::new();
+    for (idx_key, color_spec) in &spec.segment_colors {
+        let idx = idx_key.parse::<usize>().map_err(|_| {
+            CliError::InvalidArgs(format!(
+                "stroke.segment_colors key '{idx_key}' must be a non-negative integer segment index"
+            ))
+        })?;
+        segment_colors.insert(idx, resolve_color_spec(project, color_spec, aliases)?);
+    }
     Ok(StrokeStyle {
         color: resolve_color_spec(project, &spec.color, aliases)?,
         width: spec.width,
         cap: parse_stroke_cap(spec.cap.as_deref())?,
         join: parse_stroke_join(spec.join.as_deref())?,
         miter_limit,
+        segment_colors,
     })
 }
 
