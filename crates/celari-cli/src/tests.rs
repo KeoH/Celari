@@ -208,6 +208,7 @@ fn validate_catches_dangling_refs_and_non_finite_floats() {
                     x: f64::NAN,
                     ..Transform2D::IDENTITY
                 },
+                is_drawing_object: false,
             }),
             DisplayElement::SymbolInstance(SymbolInstance {
                 id: ElementId::new(),

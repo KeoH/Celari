@@ -511,6 +511,7 @@ pub fn join_open_vector_groups(
                 id: gid,
                 shapes: untouched_shapes,
                 transform: groups[g_idx].transform,
+                is_drawing_object: false,
             });
         }
     }
@@ -531,6 +532,7 @@ pub fn join_open_vector_groups(
             id: gid,
             shapes: vec![chain.shape],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         });
     }
 

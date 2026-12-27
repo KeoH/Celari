@@ -1516,6 +1516,7 @@ fn insert_shape_element(
         id: group_id,
         shapes: vec![shape],
         transform,
+        is_drawing_object: false,
     }));
 
     register_alias(aliases, &target.alias, group_id.as_uuid())?;

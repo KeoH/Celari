@@ -150,6 +150,7 @@ pub fn apply_boolean_combine(
                         y: center.y,
                         ..Transform2D::IDENTITY
                     },
+                    is_drawing_object: false,
                 }));
             }
         }

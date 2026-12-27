@@ -209,7 +209,15 @@ pub fn resolve_paint_bucket(
         }
     }
 
-    // Tier 3: Multi-stroke enclosed region flood fill in world space.
+    // Tier 3: Topological DCEL face region first, with deterministic raster flood-fill fallback.
+    if let Some((world_path, insert_index)) =
+        crate::planar::topological_paint_bucket_region(groups, world_point, gap_close)
+    {
+        return Some(PaintBucketAction::CreateFillRegion {
+            world_path,
+            insert_index,
+        });
+    }
     flood_fill_enclosed_region(groups, world_point, gap_close)
 }
 

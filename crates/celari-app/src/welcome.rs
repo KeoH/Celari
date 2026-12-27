@@ -203,6 +203,7 @@ pub fn build_demo_project(lang: Language) -> Project {
             fill_rule: FillRule::NonZero,
         }],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     });
     let floor = DisplayElement::VectorObject(VectorGroup {
         id: ElementId::new(),
@@ -216,6 +217,7 @@ pub fn build_demo_project(lang: Language) -> Project {
             fill_rule: FillRule::NonZero,
         }],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     });
     let ground_line = DisplayElement::VectorObject(VectorGroup {
         id: ElementId::new(),
@@ -227,6 +229,7 @@ pub fn build_demo_project(lang: Language) -> Project {
             fill_rule: FillRule::NonZero,
         }],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     });
     bg_layer.keyframes.insert(
         0,
@@ -262,6 +265,7 @@ pub fn build_demo_project(lang: Language) -> Project {
                 scale_y: sy,
                 ..Transform2D::IDENTITY
             },
+            is_drawing_object: false,
         })]
     };
     let mut shadow_layer = Layer::new_empty(lang.t("Shadow", "Sombra"), LayerKind::Normal);
@@ -330,6 +334,7 @@ pub fn build_demo_project(lang: Language) -> Project {
                 scale_y: sy,
                 ..Transform2D::IDENTITY
             },
+            is_drawing_object: false,
         })]
     };
     let mut ball_layer = Layer::new_empty(lang.t("Ball", "Pelota"), LayerKind::Normal);

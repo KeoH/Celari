@@ -296,12 +296,26 @@ pub struct VectorShape {
     pub fill_rule: FillRule,
 }
 
-/// Grouped vector drawing object (Object Drawing mode).
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Grouped vector drawing object (Object Drawing mode) or single raw Merge Drawing piece.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VectorGroup {
     pub id: ElementId,
     pub shapes: Vec<VectorShape>,
     pub transform: Transform2D,
+    /// When `true`, this group is an Object Drawing (`J` mode) isolated from Merge Drawing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_drawing_object: bool,
+}
+
+impl VectorGroup {
+    /// Returns `true` if this element must stay isolated from Merge Drawing operations.
+    pub fn is_isolated_from_merge(&self) -> bool {
+        self.is_drawing_object || self.shapes.len() > 1
+    }
 }
 
 /// Serializable placeholder for Phase 3B Merge Drawing planar subdivision graph.

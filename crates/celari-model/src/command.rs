@@ -2928,6 +2928,7 @@ impl Command for GroupElementsCommand {
                 y: center.y,
                 ..Transform2D::IDENTITY
             },
+            is_drawing_object: false,
         });
 
         let selected_set: std::collections::HashSet<ElementId> = selected_indices
@@ -3042,6 +3043,7 @@ impl Command for UngroupElementsCommand {
                         id: gid,
                         shapes: vec![shape.clone()],
                         transform: g.transform,
+                        is_drawing_object: false,
                     }));
                 }
             } else {

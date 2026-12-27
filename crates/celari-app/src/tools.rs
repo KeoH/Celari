@@ -11,12 +11,13 @@ use celari_model::{
 };
 use celari_vector::{
     BooleanOp, BrushConfig, BrushSample, BrushStabilizer, BrushTipShape, CurveDragOptions,
-    EdgeHit, EndpointEnd, EraserMode, EraserStroke, GapCloseSize, MarqueeMode, NodeCornerMode,
-    OvalArcOptions, PaintBucketAction, PolystarOptions, SpatialIndex, StabilizerConfig,
-    StrokeStabilizer, apply_envelope_quad, boolean_op, can_close_open_subpath,
-    close_open_path_welding_ends, convert_anchor_mode, deform_path_segment, delete_anchor_nodes,
-    erase_stroke_from_groups_with_selection, expand_brush_stroke, expand_brush_stroke_clean,
-    insert_node_at_segment, line_path, move_handle_with_symmetry, open_subpath_endpoints,
+    DcelPlanarFloodFill, EdgeHit, EndpointEnd, EraserMode, EraserStroke, GapCloseSize,
+    MarqueeMode, NodeCornerMode, OvalArcOptions, PaintBucketAction, PlanarFloodFill,
+    PolystarOptions, SpatialIndex, StabilizerConfig, StrokeStabilizer, apply_envelope_quad,
+    boolean_op, can_close_open_subpath, close_open_path_welding_ends, convert_anchor_mode,
+    deform_path_segment, delete_anchor_nodes, erase_stroke_from_groups_with_selection,
+    expand_brush_stroke, expand_brush_stroke_clean, insert_node_at_segment, line_path,
+    merge_shape_into_keyframe_elements, move_handle_with_symmetry, open_subpath_endpoints,
     oval_arc_path, polystar_path, rect_path, resolve_paint_bucket, rounded_rect_path,
     text_local_bbox, transform_serializable_path, weld_open_paths,
 };
@@ -81,6 +82,9 @@ pub struct ToolSettings {
     pub lock_fill: bool,
     pub use_stroke: bool,
     pub use_fill: bool,
+    /// When `false` (default, matching Adobe Animate), shapes merge via planar DCEL.
+    /// When `true` (toggled with `J`), shapes are created as isolated Object Drawings.
+    pub object_drawing: bool,
     pub stroke_width: f64,
     pub stroke_cap: StrokeCap,
     pub stroke_join: StrokeJoin,
@@ -131,6 +135,7 @@ impl Default for ToolSettings {
             lock_fill: false,
             use_stroke: true,
             use_fill: true,
+            object_drawing: false,
             stroke_width: 4.0,
             stroke_cap: StrokeCap::Round,
             stroke_join: StrokeJoin::Round,
@@ -648,29 +653,105 @@ impl ToolController {
         } else {
             None
         };
-        let shape = VectorShape {
-            id: ElementId::new(),
-            path: SerializableBezPath::from(&path),
-            fill,
-            stroke: Some(stroke),
-            fill_rule: FillRule::NonZero,
-        };
-        let group = VectorGroup {
-            id: ElementId::new(),
-            shapes: vec![shape],
-            transform: Transform2D::IDENTITY,
-        };
-        let group_id = group.id;
-        let cmd = AddElementCommand::new(
-            scene_id,
-            layer_id,
+        let _ = (scene_id, layer_id, locked);
+        self.commit_drawn_shape(
+            project,
+            history,
+            scene_idx,
+            layer_idx,
             frame,
-            DisplayElement::VectorObject(group),
-        );
-        history
-            .execute(Box::new(cmd), project)
-            .map_err(|e| e.to_string())?;
-        self.select_only(group_id);
+            path,
+            fill,
+            Some(stroke),
+            FillRule::NonZero,
+        )
+    }
+
+    /// Commits a newly drawn shape using either **Merge Drawing** (default) or
+    /// **Object Drawing** (`self.settings.object_drawing == true`, toggled with `J`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_drawn_shape(
+        &mut self,
+        project: &mut Project,
+        history: &mut CommandHistory,
+        scene_idx: usize,
+        layer_idx: usize,
+        frame: u32,
+        path: BezPath,
+        fill: Option<FillStyle>,
+        stroke: Option<StrokeStyle>,
+        fill_rule: FillRule,
+    ) -> Result<bool, String> {
+        let Some((scene_id, layer_id, locked)) = layer_ids(project, scene_idx, layer_idx) else {
+            return Ok(false);
+        };
+        if locked || (fill.is_none() && stroke.is_none()) || path.elements().is_empty() {
+            return Ok(false);
+        }
+
+        if self.settings.object_drawing {
+            let group = VectorGroup {
+                id: ElementId::new(),
+                shapes: vec![VectorShape {
+                    id: ElementId::new(),
+                    path: SerializableBezPath::from(&path),
+                    fill,
+                    stroke,
+                    fill_rule,
+                }],
+                transform: Transform2D::IDENTITY,
+                is_drawing_object: true,
+            };
+            let group_id = group.id;
+            let cmd = AddElementCommand::new(
+                scene_id,
+                layer_id,
+                frame,
+                DisplayElement::VectorObject(group),
+            );
+            history
+                .execute(Box::new(cmd), project)
+                .map_err(|e| e.to_string())?;
+            self.select_only(group_id);
+            return Ok(true);
+        }
+
+        let existing = active_elements(project, scene_idx, layer_idx, frame)
+            .map(|els| els.to_vec())
+            .unwrap_or_default();
+        let (updated, created_ids, merged) =
+            merge_shape_into_keyframe_elements(&existing, &path, fill.clone(), stroke.clone());
+        if merged {
+            let cmd = ReplaceKeyframeElementsCommand::new(scene_id, layer_id, frame, updated);
+            history
+                .execute(Box::new(cmd), project)
+                .map_err(|e| e.to_string())?;
+            self.selected_ids = created_ids;
+        } else {
+            let gid = created_ids.first().copied().unwrap_or_else(ElementId::new);
+            let group = VectorGroup {
+                id: gid,
+                shapes: vec![VectorShape {
+                    id: ElementId::new(),
+                    path: SerializableBezPath::from(&path),
+                    fill,
+                    stroke,
+                    fill_rule,
+                }],
+                transform: Transform2D::IDENTITY,
+                is_drawing_object: false,
+            };
+            let cmd = AddElementCommand::new(
+                scene_id,
+                layer_id,
+                frame,
+                DisplayElement::VectorObject(group),
+            );
+            history
+                .execute(Box::new(cmd), project)
+                .map_err(|e| e.to_string())?;
+            self.select_only(gid);
+        }
         Ok(true)
     }
 
@@ -904,30 +985,18 @@ impl ToolController {
         } else {
             None
         };
-        let shape = VectorShape {
-            id: ElementId::new(),
-            path: SerializableBezPath::from(&path),
-            fill,
-            stroke: Some(stroke),
-            fill_rule: FillRule::NonZero,
-        };
-        let group = VectorGroup {
-            id: ElementId::new(),
-            shapes: vec![shape],
-            transform: Transform2D::IDENTITY,
-        };
-        let group_id = group.id;
-        let cmd = AddElementCommand::new(
-            scene_id,
-            layer_id,
+        let _ = (scene_id, layer_id, locked);
+        self.commit_drawn_shape(
+            project,
+            history,
+            scene_idx,
+            layer_idx,
             frame,
-            DisplayElement::VectorObject(group),
-        );
-        history
-            .execute(Box::new(cmd), project)
-            .map_err(|e| e.to_string())?;
-        self.select_only(group_id);
-        Ok(true)
+            path,
+            fill,
+            Some(stroke),
+            FillRule::NonZero,
+        )
     }
 
     pub fn clear_selection(&mut self) {
@@ -1981,18 +2050,44 @@ impl ToolController {
                 else {
                     return false;
                 };
-                let groups = collect_groups(&elements);
-                let Some(action) =
-                    resolve_paint_bucket(&groups, world_pt, self.settings.gap_close)
-                else {
-                    return false;
-                };
                 let stage_bounds = Rect::new(
                     0.0,
                     0.0,
                     f64::from(project.settings.width),
                     f64::from(project.settings.height),
                 );
+                // Tier 0: Fill directly inside any existing PlanarCanvas via DCEL flood-fill.
+                for (el_idx, el) in elements.iter().enumerate().rev() {
+                    if let DisplayElement::PlanarCanvas(graph) = el {
+                        let mut updated_graph = graph.clone();
+                        let fill = self
+                            .settings
+                            .build_fill_for_bounds(stage_bounds, stage_bounds)
+                            .unwrap_or(FillStyle::Solid(self.settings.fill_color));
+                        if let Ok(Some(_face_id)) = DcelPlanarFloodFill.flood_fill(
+                            &mut updated_graph,
+                            world_pt,
+                            fill,
+                            self.settings.gap_close,
+                        ) {
+                            let mut updated = elements.clone();
+                            updated[el_idx] = DisplayElement::PlanarCanvas(updated_graph);
+                            let cmd = ReplaceKeyframeElementsCommand::new(
+                                scene_id, layer_id, frame, updated,
+                            );
+                            if history.execute(Box::new(cmd), project).is_ok() {
+                                self.select_only(graph.id);
+                                return true;
+                            }
+                        }
+                    }
+                }
+                let groups = collect_groups(&elements);
+                let Some(action) =
+                    resolve_paint_bucket(&groups, world_pt, self.settings.gap_close)
+                else {
+                    return false;
+                };
                 match action {
                     PaintBucketAction::RecolorShape(hit) => {
                         let group = &groups[hit.group_index];
@@ -2065,6 +2160,7 @@ impl ToolController {
                             id: ElementId::new(),
                             shapes: vec![fill_shape],
                             transform: Transform2D::IDENTITY,
+                            is_drawing_object: false,
                         };
                         let fill_group_id = fill_group.id;
                         let mut updated = elements;
@@ -3204,30 +3300,17 @@ impl ToolController {
                 } else {
                     None
                 };
-                let shape = VectorShape {
-                    id: ElementId::new(),
-                    path: SerializableBezPath::from(&bez),
-                    fill,
-                    stroke: Some(stroke),
-                    fill_rule: FillRule::NonZero,
-                };
-                let group = VectorGroup {
-                    id: ElementId::new(),
-                    shapes: vec![shape],
-                    transform: Transform2D::IDENTITY,
-                };
-                let group_id = group.id;
-                let cmd = AddElementCommand::new(
-                    scene_id,
-                    layer_id,
+                self.commit_drawn_shape(
+                    project,
+                    history,
+                    scene_idx,
+                    layer_idx,
                     frame,
-                    DisplayElement::VectorObject(group),
-                );
-                history
-                    .execute(Box::new(cmd), project)
-                    .map_err(|e| e.to_string())?;
-                self.select_only(group_id);
-                Ok(true)
+                    bez,
+                    fill,
+                    Some(stroke),
+                    FillRule::NonZero,
+                )
             }
             ActiveDrag::Brush {
                 mut stabilizer,
@@ -3345,14 +3428,14 @@ impl ToolController {
                     stroke: None,
                     fill_rule,
                 };
-                let group = VectorGroup {
-                    id: ElementId::new(),
-                    shapes: vec![shape],
-                    transform: Transform2D::IDENTITY,
-                };
-                let group_id = group.id;
-
                 if let Some(pos) = insert_idx {
+                    let group = VectorGroup {
+                        id: ElementId::new(),
+                        shapes: vec![shape],
+                        transform: Transform2D::IDENTITY,
+                        is_drawing_object: self.settings.object_drawing,
+                    };
+                    let group_id = group.id;
                     let mut updated = existing;
                     updated.insert(pos.min(updated.len()), DisplayElement::VectorObject(group));
                     let cmd =
@@ -3360,21 +3443,27 @@ impl ToolController {
                     history
                         .execute(Box::new(cmd), project)
                         .map_err(|e| e.to_string())?;
+                    if mode != BrushPaintMode::Selection {
+                        self.select_only(group_id);
+                    }
+                    Ok(true)
                 } else {
-                    let cmd = AddElementCommand::new(
-                        scene_id,
-                        layer_id,
+                    let committed = self.commit_drawn_shape(
+                        project,
+                        history,
+                        scene_idx,
+                        layer_idx,
                         frame,
-                        DisplayElement::VectorObject(group),
-                    );
-                    history
-                        .execute(Box::new(cmd), project)
-                        .map_err(|e| e.to_string())?;
+                        contour,
+                        Some(FillStyle::Solid(fill_color)),
+                        None,
+                        fill_rule,
+                    )?;
+                    if mode == BrushPaintMode::Selection {
+                        self.clear_selection();
+                    }
+                    Ok(committed)
                 }
-                if mode != BrushPaintMode::Selection {
-                    self.select_only(group_id);
-                }
-                Ok(true)
             }
             ActiveDrag::Primitive {
                 kind,
@@ -3416,30 +3505,17 @@ impl ToolController {
                 if fill.is_none() && stroke.is_none() {
                     return Ok(false);
                 }
-                let shape = VectorShape {
-                    id: ElementId::new(),
-                    path: SerializableBezPath::from(&path),
+                self.commit_drawn_shape(
+                    project,
+                    history,
+                    scene_idx,
+                    layer_idx,
+                    frame,
+                    path,
                     fill,
                     stroke,
-                    fill_rule: FillRule::NonZero,
-                };
-                let group = VectorGroup {
-                    id: ElementId::new(),
-                    shapes: vec![shape],
-                    transform: Transform2D::IDENTITY,
-                };
-                let group_id = group.id;
-                let cmd = AddElementCommand::new(
-                    scene_id,
-                    layer_id,
-                    frame,
-                    DisplayElement::VectorObject(group),
-                );
-                history
-                    .execute(Box::new(cmd), project)
-                    .map_err(|e| e.to_string())?;
-                self.select_only(group_id);
-                Ok(true)
+                    FillRule::NonZero,
+                )
             }
             ActiveDrag::GradientTransform {
                 group_id,
@@ -4556,7 +4632,17 @@ fn element_local_bbox_inner(
             .map(|m| Rect::new(0.0, 0.0, f64::from(m.width), f64::from(m.height)))
             .unwrap_or_else(|| Rect::new(-64.0, -64.0, 64.0, 64.0)),
         DisplayElement::Text(t) => text_local_bbox(t),
-        DisplayElement::PlanarCanvas(_) => Rect::new(0.0, 0.0, 100.0, 100.0),
+        DisplayElement::PlanarCanvas(planar) => {
+            let mut acc: Option<Rect> = None;
+            for shape in planar.faces.iter().chain(planar.edges.iter()) {
+                let bb = shape.path.to_kurbo().bounding_box();
+                acc = Some(match acc {
+                    Some(prev) => prev.union(bb),
+                    None => bb,
+                });
+            }
+            acc.unwrap_or_else(|| Rect::new(0.0, 0.0, 100.0, 100.0))
+        }
     }
 }
 

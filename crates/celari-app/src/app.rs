@@ -395,6 +395,7 @@ pub enum PendingProjectTransition {
     OpenProjectDialog,
     OpenRecentPath(PathBuf),
     OpenDemoProject,
+    QuitApp,
 }
 
 /// Tracks a single level of in-place symbol editing (double-clicking a SymbolInstance).
@@ -450,6 +451,7 @@ pub struct CelariApp {
     pub recent_projects: RecentProjectsStore,
     pub welcome_state: WelcomeScreenState,
     pub pending_transition: Option<PendingProjectTransition>,
+    pub allow_close: bool,
     pub symbol_edit_stack: Vec<SymbolEditEntry>,
     recovery_slot: Option<RecoverySlot>,
     playback_wall_start: Option<(Instant, u32)>,
@@ -556,6 +558,7 @@ impl CelariApp {
             recent_projects: RecentProjectsStore::new_in_memory(),
             welcome_state: WelcomeScreenState::default(),
             pending_transition: None,
+            allow_close: false,
             symbol_edit_stack: Vec::new(),
             recovery_slot,
             playback_wall_start: None,
@@ -1023,11 +1026,24 @@ impl CelariApp {
                     }
                 }
             }
+            ShortcutAction::ToggleObjectDrawing => {
+                self.tools.settings.object_drawing = !self.tools.settings.object_drawing;
+                self.status_message = Some(
+                    if self.tools.settings.object_drawing {
+                        self.language
+                            .t("Object Drawing: ON (J)", "Dibujo de Objetos: ACTIVO (J)")
+                    } else {
+                        self.language
+                            .t("Merge Drawing: ON (J)", "Dibujo Combinado: ACTIVO (J)")
+                    }
+                    .to_string(),
+                );
+            }
             ShortcutAction::BreakApartSymbol => {
                 if let Some(primary_id) = self.tools.selected_ids.first().copied()
                     && let Some((sid, lid)) = self.active_scene_layer_ids()
                 {
-                    let is_text_el = self
+                    let target_el = self
                         .project
                         .scenes
                         .get(self.scene_idx)
@@ -1036,7 +1052,60 @@ impl CelariApp {
                         .and_then(|(_, kf)| kf.content.as_vector())
                         .and_then(|els| els.iter().find(|e| e.id() == primary_id))
                         .cloned();
-                    if let Some(DisplayElement::Text(text_el)) = is_text_el {
+                    if let Some(DisplayElement::VectorObject(ref group)) = target_el
+                        && group.is_drawing_object
+                    {
+                        if let Some(els) = self
+                            .project
+                            .scenes
+                            .get(self.scene_idx)
+                            .and_then(|s| {
+                                s.timeline.layers.get(self.timeline_panel.active_layer_idx)
+                            })
+                            .and_then(|l| l.keyframe_at(self.current_frame))
+                            .and_then(|(_, kf)| kf.content.as_vector())
+                            .map(|e| e.to_vec())
+                        {
+                            let mut working: Vec<DisplayElement> = els
+                                .into_iter()
+                                .filter(|e| e.id() != primary_id)
+                                .collect();
+                            let affine = group.transform.to_affine();
+                            let mut last_ids = Vec::new();
+                            for shape in &group.shapes {
+                                let mut wp = shape.path.to_kurbo();
+                                wp.apply_affine(affine);
+                                let (next, ids, _) =
+                                    celari_vector::merge_shape_into_keyframe_elements(
+                                        &working,
+                                        &wp,
+                                        shape.fill.clone(),
+                                        shape.stroke.clone(),
+                                    );
+                                working = next;
+                                last_ids = ids;
+                            }
+                            let cmd = ReplaceKeyframeElementsCommand::new(
+                                sid,
+                                lid,
+                                self.current_frame,
+                                working,
+                            );
+                            if self.history.execute(Box::new(cmd), &mut self.project).is_ok() {
+                                self.tools.selected_ids = last_ids;
+                                self.status_message = Some(
+                                    self.language
+                                        .t(
+                                            "Object broken apart into merged shapes",
+                                            "Objeto descompuesto en formas combinadas",
+                                        )
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    if let Some(DisplayElement::Text(text_el)) = target_el {
                         let glyphs = celari_vector::layout_text_to_glyphs(&text_el);
                         let shapes: Vec<celari_model::VectorShape> = glyphs
                             .into_iter()
@@ -1066,6 +1135,7 @@ impl CelariApp {
                                 id: gid,
                                 shapes,
                                 transform: text_el.transform,
+                                is_drawing_object: false,
                             });
                             let cmd = ReplaceKeyframeElementsCommand::new(
                                 sid,
@@ -2412,9 +2482,29 @@ impl CelariApp {
         self.sync_recovery_snapshot();
     }
 
+    /// Returns `true` if the active project or any parent symbol-edit stack has unsaved edits.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.has_active_project
+            && (self.history.is_dirty()
+                || self
+                    .symbol_edit_stack
+                    .iter()
+                    .any(|e| e.parent_history.is_dirty()))
+    }
+
+    /// Requests closing the application window, confirming first if there are unsaved changes.
+    pub fn request_quit(&mut self, ctx: &egui::Context) {
+        if self.has_unsaved_changes() {
+            self.pending_transition = Some(PendingProjectTransition::QuitApp);
+        } else {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
     /// Requests a project navigation transition, prompting if there are unsaved changes.
     pub fn request_project_transition(&mut self, transition: PendingProjectTransition) {
-        if self.has_active_project && self.history.is_dirty() {
+        if self.has_unsaved_changes() {
             self.pending_transition = Some(transition);
         } else {
             self.execute_project_transition(transition);
@@ -2442,6 +2532,9 @@ impl CelariApp {
                 }
             }
             PendingProjectTransition::OpenDemoProject => self.open_demo_project(),
+            PendingProjectTransition::QuitApp => {
+                self.allow_close = true;
+            }
         }
     }
 
@@ -2449,6 +2542,9 @@ impl CelariApp {
         let project_to_save = self.clean_project_for_serialization();
         save_project(path, &project_to_save, &self.assets).map_err(|e| e.to_string())?;
         self.history.mark_saved();
+        for entry in &mut self.symbol_edit_stack {
+            entry.parent_history.mark_saved();
+        }
         self.project_path = Some(path.to_path_buf());
         self.recent_projects.record_project(path, &project_to_save);
         self.sync_recovery_snapshot();
@@ -2600,6 +2696,7 @@ impl CelariApp {
                 scale_y: scale,
                 ..celari_model::Transform2D::IDENTITY
             },
+            is_drawing_object: false,
         };
         let cmd = AddElementCommand::new(
             sid,
@@ -3334,7 +3431,7 @@ impl CelariApp {
                             lang.t("Close", "Cerrar"),
                             paint_window_close_icon,
                         ) {
-                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                            self.request_quit(&ctx);
                         }
 
                         if window_control_button(
@@ -3610,7 +3707,7 @@ impl CelariApp {
                     });
                     ui.separator();
                     if menu_row_button(ui, lang.t("Quit", "Salir"), "Alt+F4") {
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        self.request_quit(&ctx);
                         ui.close();
                     }
                 },
@@ -4371,6 +4468,49 @@ impl CelariApp {
                                 self.tool_icon_button(ui, tokens, tool);
                                 ui.add_space(3.0);
                             }
+                            ui.add_space(3.0);
+                            ui.separator();
+                            ui.add_space(3.0);
+                            let obj_on = self.tools.settings.object_drawing;
+                            let mode_btn = egui::Button::new(
+                                RichText::new(if obj_on { "Obj" } else { "Mrg" })
+                                    .size(10.0)
+                                    .strong()
+                                    .color(if obj_on {
+                                        tokens.accent
+                                    } else {
+                                        tokens.text_secondary
+                                    }),
+                            )
+                            .fill(if obj_on {
+                                Color32::from_rgba_unmultiplied(
+                                    tokens.accent.r(),
+                                    tokens.accent.g(),
+                                    tokens.accent.b(),
+                                    32,
+                                )
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if obj_on {
+                                    tokens.accent
+                                } else {
+                                    tokens.divider_color()
+                                },
+                            ))
+                            .min_size(vec2(36.0, 24.0));
+                            if ui
+                                .add(mode_btn)
+                                .on_hover_text(self.language.t(
+                                    "Toggle Merge Drawing / Object Drawing (J)",
+                                    "Alternar Dibujo Combinado / Dibujo de Objetos (J)",
+                                ))
+                                .clicked()
+                            {
+                                self.handle_shortcut(ShortcutAction::ToggleObjectDrawing);
+                            }
                         });
                     });
             });
@@ -4418,6 +4558,15 @@ impl CelariApp {
         if self.theme_applied != Some(self.theme_mode) {
             self.theme_mode.tokens().apply(&ctx);
             self.theme_applied = Some(self.theme_mode);
+        }
+
+        // Intercept OS/window-manager close requests (Alt+F4, X button) if there are unsaved changes.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.has_unsaved_changes()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.pending_transition = Some(PendingProjectTransition::QuitApp);
         }
 
         let tokens = self.theme_mode.tokens();
@@ -5097,12 +5246,20 @@ impl CelariApp {
                 ui.set_width(380.0);
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(match lang {
-                        Language::English => format!(
+                    RichText::new(match (&transition, lang) {
+                        (PendingProjectTransition::QuitApp, Language::English) => format!(
+                            "\"{}\" has unsaved changes. Do you want to save before closing Celari?",
+                            self.project.metadata.title
+                        ),
+                        (PendingProjectTransition::QuitApp, Language::Spanish) => format!(
+                            "\"{}\" tiene cambios sin guardar. ¿Quieres guardar antes de cerrar Celari?",
+                            self.project.metadata.title
+                        ),
+                        (_, Language::English) => format!(
                             "\"{}\" has unsaved changes. Do you want to save before continuing?",
                             self.project.metadata.title
                         ),
-                        Language::Spanish => format!(
+                        (_, Language::Spanish) => format!(
                             "\"{}\" tiene cambios sin guardar. ¿Quieres guardar antes de continuar?",
                             self.project.metadata.title
                         ),
@@ -5141,14 +5298,28 @@ impl CelariApp {
         match choice {
             Some("save") => {
                 self.save_dialog_or_current();
-                if !self.history.is_dirty() {
+                if !self.has_unsaved_changes() {
                     self.pending_transition = None;
-                    self.execute_project_transition(transition);
+                    if transition == PendingProjectTransition::QuitApp {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    } else {
+                        self.execute_project_transition(transition);
+                    }
                 }
             }
             Some("discard") => {
                 self.pending_transition = None;
-                self.execute_project_transition(transition);
+                if transition == PendingProjectTransition::QuitApp {
+                    self.history.mark_saved();
+                    for entry in &mut self.symbol_edit_stack {
+                        entry.parent_history.mark_saved();
+                    }
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                } else {
+                    self.execute_project_transition(transition);
+                }
             }
             Some("cancel") => {
                 self.pending_transition = None;

@@ -40,6 +40,7 @@ fn make_rect_element(x: f64, y: f64) -> DisplayElement {
             y,
             ..Transform2D::IDENTITY
         },
+        is_drawing_object: false,
     })
 }
 
@@ -928,6 +929,7 @@ fn stroke_segment_colors_serde_legacy_and_command_undo() {
                     id: group_id,
                     shapes: vec![shape],
                     transform: Transform2D::IDENTITY,
+                    is_drawing_object: false,
                 }),
             )),
             &mut project,
@@ -1000,6 +1002,7 @@ fn external_library_import_remaps_segment_stroke_swatches() {
                 fill_rule: FillRule::NonZero,
             }],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         })]);
     master.library.symbols.insert(
         sym_id,
@@ -1090,6 +1093,7 @@ fn group_and_ungroup_elements_command_preserve_world_geometry_and_undo() {
                 y,
                 ..Transform2D::IDENTITY
             },
+            is_drawing_object: false,
         })
     };
 

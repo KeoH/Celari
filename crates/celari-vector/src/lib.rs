@@ -12,6 +12,7 @@ pub mod paint_bucket;
 pub mod path_join;
 pub mod path_ops;
 pub mod pencil;
+pub mod planar;
 pub mod primitives;
 pub mod spatial;
 pub mod svg_import;
@@ -52,6 +53,12 @@ pub use path_ops::{
 };
 pub use pencil::{
     RawSample, StabilizerConfig, StrokeStabilizer, fit_polyline_to_bezpath, stabilize_and_fit,
+};
+pub use planar::{
+    DcelPlanarFloodFill, extract_bounded_faces, find_minimal_face_at,
+    merge_shape_into_keyframe_elements, merge_shape_into_planar,
+    split_closed_path_into_components, split_segments_at_intersections,
+    topological_paint_bucket_region,
 };
 pub use primitives::{
     OvalArcOptions, PolystarOptions, PolystarStyle, ellipse_in_rect, line_path, oval_arc_path,

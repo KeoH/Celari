@@ -299,6 +299,7 @@ fn eraser_modes_split_strokes_and_clear_fills() {
         id: ElementId::new(),
         shapes: vec![make_shape(line, None, Some(black_stroke(4.0)))],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     }];
     let rep = erase_circle_from_groups(&mut groups, Point::new(50.0, 0.0), 10.0, EraserMode::Normal);
     assert_eq!(rep.shapes_split, 1);
@@ -318,6 +319,7 @@ fn eraser_modes_split_strokes_and_clear_fills() {
             Some(black_stroke(4.0)),
         )],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     }];
     let rep_fill = erase_circle_from_groups(
         &mut g_fill_only,
@@ -343,6 +345,7 @@ fn eraser_modes_split_strokes_and_clear_fills() {
             Some(black_stroke(4.0)),
         )],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     }];
     let rep_clear = erase_circle_from_groups(
         &mut g_full_clear,
@@ -362,6 +365,7 @@ fn eraser_modes_split_strokes_and_clear_fills() {
             Some(black_stroke(4.0)),
         )],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     }];
     let rep_stroke = erase_stroke_from_groups(
         &mut g_stroke_only,
@@ -404,6 +408,7 @@ fn paint_bucket_hits_topmost_closed_shape_and_stub_errors() {
             y: 20.0,
             ..Transform2D::IDENTITY
         },
+        is_drawing_object: false,
     }];
 
     // Inside both -> hits `top` (respecting translation (10, 20))
@@ -443,6 +448,7 @@ fn spatial_index_handles_10000_segments_quickly() {
         id: ElementId::new(),
         shapes,
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     }];
 
     let index = SpatialIndex::build(&groups);
@@ -573,6 +579,7 @@ proptest! {
             id: ElementId::new(),
             shapes: vec![make_shape(path, None, Some(black_stroke(3.0)))],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         }];
         let _ = erase_circle_from_groups(&mut groups, Point::new(ex, ey), radius, mode);
         for g in &groups {
@@ -601,6 +608,7 @@ fn paint_bucket_resolves_nearly_closed_pencil_loop() {
         id: ElementId::new(),
         shapes: vec![shape],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     }];
 
     // With GapCloseSize::None (2.5px) the 10px gap stays open.
@@ -637,6 +645,7 @@ fn paint_bucket_flood_fills_multi_stroke_enclosed_region_and_bridges_gaps() {
             id: ElementId::new(),
             shapes: vec![make_shape(p, None, Some(black_stroke(3.0)))],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         })
         .collect();
 
@@ -690,6 +699,7 @@ fn paint_bucket_does_not_create_spurious_bridges_on_interior_detail_strokes() {
             id: ElementId::new(),
             shapes: vec![make_shape(p, None, Some(black_stroke(3.0)))],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         })
         .collect();
 
@@ -744,6 +754,7 @@ fn paint_bucket_prunes_spurious_interior_bridges_when_real_outer_gap_exists() {
             id: ElementId::new(),
             shapes: vec![make_shape(p, None, Some(black_stroke(3.0)))],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         })
         .collect();
 
@@ -879,6 +890,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
                 Some(black_stroke(2.0)),
             )],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         },
         VectorGroup {
             id: ElementId::new(),
@@ -892,6 +904,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
                 y: 0.0,
                 ..Transform2D::IDENTITY
             },
+            is_drawing_object: false,
         },
         VectorGroup {
             id: ElementId::new(),
@@ -905,6 +918,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
                 y: 0.0,
                 ..Transform2D::IDENTITY
             },
+            is_drawing_object: false,
         },
         VectorGroup {
             id: ElementId::new(),
@@ -914,6 +928,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
                 Some(black_stroke(2.0)),
             )],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         },
     ];
     let rep = join_open_vector_groups(&square_groups, 10.0, false, Some(fill.clone()))
@@ -940,6 +955,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
                 fill_rule: FillRule::NonZero,
             }],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         },
         VectorGroup {
             id: ElementId::new(),
@@ -954,6 +970,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
                 fill_rule: FillRule::NonZero,
             }],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         },
     ];
     let lens_rep = join_open_vector_groups(&lens_groups, 5.0, false, Some(fill.clone()))
@@ -975,6 +992,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
             Some(black_stroke(2.0)),
         )],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     };
     let two_tris = vec![
         make_line(Point::new(0.0, 0.0), Point::new(50.0, 0.0)),
@@ -1075,6 +1093,7 @@ fn eraser_sculpts_brush_strokes_and_supports_selected_and_inside_modes() {
         id: ElementId::new(),
         shapes: vec![make_shape(brush_path, Some(solid_red()), None)],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     }];
     let rep = erase_stroke_from_groups(
         &mut groups,
@@ -1094,11 +1113,13 @@ fn eraser_sculpts_brush_strokes_and_supports_selected_and_inside_modes() {
             id: g1_id,
             shapes: vec![make_shape(r.clone(), Some(solid_red()), None)],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         },
         VectorGroup {
             id: g2_id,
             shapes: vec![make_shape(r, Some(solid_red()), None)],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         },
     ];
     let rep_sel = erase_stroke_from_groups_with_selection(
@@ -1120,11 +1141,13 @@ fn eraser_sculpts_brush_strokes_and_supports_selected_and_inside_modes() {
             id: ElementId::new(),
             shapes: vec![make_shape(r_left, Some(solid_red()), None)],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         },
         VectorGroup {
             id: ElementId::new(),
             shapes: vec![make_shape(r_right, Some(solid_red()), None)],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         },
     ];
     let rep_in = erase_stroke_from_groups(
@@ -1456,4 +1479,75 @@ fn svg_import_parses_groups_transforms_shapes_and_gradients() {
     assert!((rect_bb.y0 - 20.0).abs() < 1e-2);
     assert!((rect_bb.x1 - 70.0).abs() < 1e-2);
     assert!((rect_bb.y1 - 60.0).abs() < 1e-2);
+}
+
+#[test]
+fn planar_merge_fuses_same_color_punches_different_color_splits_edges_and_slices_fills() {
+    use celari_vector::merge_shape_into_planar;
+
+    let mut graph = PlanarShapeGraph::default();
+    let r1 = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap();
+    let r2 = rect_path(Rect::new(60.0, 0.0, 160.0, 100.0), 0.0).unwrap();
+
+    // 1. Same-color overlapping fills fuse into a single face spanning [0..160].
+    merge_shape_into_planar(&mut graph, &r1, Some(solid_red()), None);
+    merge_shape_into_planar(&mut graph, &r2, Some(solid_red()), None);
+    assert_eq!(graph.faces.len(), 1);
+    let bb = graph.faces[0].path.to_kurbo().bounding_box();
+    assert!((bb.x0 - 0.0).abs() < 1.0 && (bb.x1 - 160.0).abs() < 1.0);
+
+    // 2. Different-color fill punches out the underlying red fill.
+    let punch = rect_path(Rect::new(40.0, 20.0, 120.0, 80.0), 0.0).unwrap();
+    merge_shape_into_planar(&mut graph, &punch, Some(solid_blue()), None);
+    assert_eq!(graph.faces.len(), 2);
+
+    // 3. Two crossing lines split into 4 independent edge segments.
+    let mut edge_graph = PlanarShapeGraph::default();
+    let l1 = line_path(Point::new(0.0, 50.0), Point::new(100.0, 50.0)).unwrap();
+    let l2 = line_path(Point::new(50.0, 0.0), Point::new(50.0, 100.0)).unwrap();
+    merge_shape_into_planar(&mut edge_graph, &l1, None, Some(black_stroke(2.0)));
+    merge_shape_into_planar(&mut edge_graph, &l2, None, Some(black_stroke(2.0)));
+    assert_eq!(edge_graph.edges.len(), 4);
+
+    // 4. A stroke crossing through a filled rectangle slices it into 2 faces.
+    let mut slice_graph = PlanarShapeGraph::default();
+    let box_p = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap();
+    let cut = line_path(Point::new(50.0, -10.0), Point::new(50.0, 110.0)).unwrap();
+    merge_shape_into_planar(&mut slice_graph, &box_p, Some(solid_red()), None);
+    merge_shape_into_planar(&mut slice_graph, &cut, None, Some(black_stroke(2.0)));
+    assert_eq!(slice_graph.faces.len(), 2);
+}
+
+#[test]
+fn dcel_planar_flood_fill_fills_enclosed_face_with_gaps_and_holes() {
+    use celari_vector::DcelPlanarFloodFill;
+
+    let mut graph = PlanarShapeGraph::default();
+    // Square with an 8 px gap on the top edge (bridged by GapCloseSize::Small = 18 px).
+    let segs = [
+        (Point::new(0.0, 0.0), Point::new(46.0, 0.0)),
+        (Point::new(54.0, 0.0), Point::new(100.0, 0.0)),
+        (Point::new(100.0, 0.0), Point::new(100.0, 100.0)),
+        (Point::new(100.0, 100.0), Point::new(0.0, 100.0)),
+        (Point::new(0.0, 100.0), Point::new(0.0, 0.0)),
+    ];
+    for (a, b) in segs {
+        graph.edges.push(VectorShape {
+            id: ElementId::new(),
+            path: SerializableBezPath::from(&line_path(a, b).unwrap()),
+            fill: None,
+            stroke: Some(black_stroke(2.0)),
+            fill_rule: FillRule::NonZero,
+        });
+    }
+
+    let solver = DcelPlanarFloodFill;
+    let filled_id = solver
+        .flood_fill(&mut graph, Point::new(50.0, 50.0), solid_blue(), GapCloseSize::Small)
+        .expect("flood fill ok");
+    assert!(filled_id.is_some());
+    assert!(!graph.faces.is_empty());
+    let fbb = graph.faces[0].path.to_kurbo().bounding_box();
+    assert!((fbb.width() - 100.0).abs() < 2.0);
+    assert!((fbb.height() - 100.0).abs() < 2.0);
 }

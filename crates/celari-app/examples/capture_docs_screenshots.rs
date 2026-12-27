@@ -393,6 +393,7 @@ fn shape_group(
         id: ElementId::new(),
         shapes: vec![shape],
         transform,
+        is_drawing_object: false,
     }
 }
 

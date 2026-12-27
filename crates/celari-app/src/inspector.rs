@@ -1062,6 +1062,22 @@ impl InspectorPanel {
                     if let DisplayElement::VectorObject(group) = &el
                         && let Some(shape) = group.shapes.first()
                     {
+                        if group.is_drawing_object {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(lang.t("Object Drawing", "Objeto de Dibujo"))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(tokens.accent),
+                                );
+                                if ui
+                                    .small_button(lang.t("Break Apart (Ctrl+B)", "Combinar (Ctrl+B)"))
+                                    .clicked()
+                                {
+                                    actions.break_apart_selection = true;
+                                }
+                            });
+                        }
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(lang.t("Shape Style", "Estilo de forma"))
@@ -2361,6 +2377,25 @@ impl InspectorPanel {
                         | ToolKind::InkBottle
                 ) || (tools.active_tool == ToolKind::Selection && !has_selected_vector);
                 if shows_colors {
+                    if matches!(
+                        tools.active_tool,
+                        ToolKind::Pen
+                            | ToolKind::Pencil
+                            | ToolKind::Brush
+                            | ToolKind::Line
+                            | ToolKind::Oval
+                            | ToolKind::Rectangle
+                            | ToolKind::Polystar
+                    ) {
+                        ui.checkbox(
+                            &mut tools.settings.object_drawing,
+                            lang.t("Object Drawing (J)", "Dibujo de Objetos (J)"),
+                        )
+                        .on_hover_text(lang.t(
+                            "Off = Merge Drawing (Animate default: shapes fuse/cut/split). On = isolated objects.",
+                            "Desactivado = Dibujo Combinado (por defecto en Animate: las formas se fusionan/cortan/dividen). Activado = objetos aislados.",
+                        ));
+                    }
                     if has_selected_vector {
                         ui.label(
                             RichText::new(lang.t(

@@ -849,6 +849,7 @@ fn library_symbol_thumbnail_renders_symbol_fill_and_context_menu_actions_work() 
     use crate::stage::StageContextAction;
 
     let mut app = CelariApp::new_headless();
+    app.tools.settings.object_drawing = true;
     let bright_green = ColorRgba8::new(0x22, 0xCC, 0x55, 255);
     app.tools.settings.fill_color = ColorRef::Literal(bright_green);
     app.tools.settings.use_fill = true;
@@ -2274,6 +2275,7 @@ fn arrange_z_order_step_by_step_multi_select_locked_and_undo() {
     use crate::stage::StageContextAction;
 
     let mut app = CelariApp::new_headless();
+    app.tools.settings.object_drawing = true;
     app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
     for i in 0..4 {
         let offset = i as f64 * 20.0;
@@ -2410,6 +2412,7 @@ fn join_paths_and_subselection_drag_to_weld_end_to_end() {
 
     // 1. Batch JoinPaths (Ctrl+Shift+J) on 3 separate lines forming a triangle with small gaps
     let mut app = CelariApp::new_headless();
+    app.tools.settings.object_drawing = true;
     let l1 = draw_line(&mut app, Point::new(100.0, 100.0), Point::new(220.0, 100.0));
     let l2 = draw_line(&mut app, Point::new(224.0, 103.0), Point::new(160.0, 210.0));
     let l3 = draw_line(&mut app, Point::new(157.0, 206.0), Point::new(103.0, 104.0));
@@ -2453,6 +2456,7 @@ fn join_paths_and_subselection_drag_to_weld_end_to_end() {
 
     // 2. Subselection drag-to-weld between 2 lines, then weld 3rd line to auto-close
     let mut app = CelariApp::new_headless();
+    app.tools.settings.object_drawing = true;
     let a = draw_line(&mut app, Point::new(100.0, 100.0), Point::new(220.0, 100.0));
     let b = draw_line(&mut app, Point::new(260.0, 120.0), Point::new(160.0, 220.0));
     let _ = a;
@@ -2997,6 +3001,7 @@ fn stroke_color_multi_shape_segments_transparent_and_inspector_ui() {
             },
         ],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     };
 
     // Group 2 with a distinct fill to verify stroke updates do not clobber fills.
@@ -3017,6 +3022,7 @@ fn stroke_color_multi_shape_segments_transparent_and_inspector_ui() {
             fill_rule: FillRule::NonZero,
         }],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     };
 
     app.history
@@ -3333,6 +3339,7 @@ fn align_distribute_flip_and_group_ungroup_work_with_undo() {
     use crate::tools::element_world_bbox;
 
     let mut app = CelariApp::new_headless();
+    app.tools.settings.object_drawing = true;
     let draw_rect = |app: &mut CelariApp, x0: f64, y0: f64, x1: f64, y1: f64| {
         app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
         app.tools.on_pointer_down(
@@ -3469,6 +3476,7 @@ fn boolean_combine_sculpting_eraser_and_path_actions_undo_cleanly() {
     use celari_vector::BooleanOp;
 
     let mut app = CelariApp::new_headless();
+    app.tools.settings.object_drawing = true;
     let draw_rect = |app: &mut CelariApp, x0: f64, y0: f64, x1: f64, y1: f64| {
         app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
         app.tools.on_pointer_down(
@@ -4629,6 +4637,7 @@ fn phase6_polystar_text_break_apart_free_transform_skew_multi_symbol_edit_and_sv
     assert!(app.is_editing_symbol());
     assert_eq!(app.project.scenes.len(), 2);
     // Draw a rectangle inside the symbol edit scratch scene.
+    app.tools.settings.object_drawing = true;
     app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
     app.tools.on_pointer_down(
         Point::new(0.0, 0.0),
@@ -4705,4 +4714,98 @@ fn phase6_polystar_text_break_apart_free_transform_skew_multi_symbol_edit_and_sv
             .iter()
             .any(|e| e.id() == svg_id)
     );
+}
+
+#[test]
+fn phase7_merge_drawing_default_object_toggle_j_and_close_unsaved_confirmation() {
+    use crate::app::PendingProjectTransition;
+    use celari_model::DisplayElement;
+
+    let mut app = CelariApp::new_headless();
+    // 1. Merge Drawing is the default; J toggles Object Drawing.
+    assert!(!app.tools.settings.object_drawing);
+    assert_eq!(
+        resolve_key_shortcut(Key::J, Modifiers::NONE, false),
+        Some(ShortcutAction::ToggleObjectDrawing)
+    );
+    app.handle_shortcut(ShortcutAction::ToggleObjectDrawing);
+    assert!(app.tools.settings.object_drawing);
+    app.handle_shortcut(ShortcutAction::ToggleObjectDrawing);
+    assert!(!app.tools.settings.object_drawing);
+
+    // 2. Two overlapping same-color rectangles fuse in Merge Drawing mode.
+    let draw_rect = |app: &mut CelariApp, x0: f64, y0: f64, x1: f64, y1: f64| {
+        app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+        app.tools.on_pointer_down(
+            Point::new(x0, y0),
+            false,
+            5.0,
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            0.0,
+        );
+        app.tools
+            .on_pointer_drag(Point::new(x1, y1), false, &mut app.project, 0, 0, 0, 0.1);
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap();
+    };
+    app.tools.settings.use_stroke = false;
+    app.tools.settings.use_fill = true;
+    app.tools.settings.fill_color = ColorRef::Literal(ColorRgba8::new(220, 80, 50, 255));
+    draw_rect(&mut app, 100.0, 100.0, 200.0, 200.0);
+    draw_rect(&mut app, 160.0, 100.0, 260.0, 200.0);
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els.len(), 1, "same-color merge rects must fuse into 1 element");
+
+    // 3. Different-color Object Drawing stays isolated until Break Apart (Ctrl+B).
+    app.handle_shortcut(ShortcutAction::ToggleObjectDrawing);
+    app.tools.settings.fill_color = ColorRef::Literal(ColorRgba8::new(50, 120, 220, 255));
+    draw_rect(&mut app, 140.0, 120.0, 220.0, 180.0);
+    let obj_id = app.tools.selected_ids[0];
+    let els2 = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els2.len(), 2);
+    assert!(matches!(&els2[1], DisplayElement::VectorObject(g) if g.is_drawing_object));
+    app.tools.select_only(obj_id);
+    app.handle_shortcut(ShortcutAction::BreakApartSymbol);
+    let els3 = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert!(els3.iter().all(|e| match e {
+        DisplayElement::VectorObject(g) => !g.is_drawing_object,
+        _ => true,
+    }));
+
+    // 4. Unsaved changes confirmation guards quitting / closing the window.
+    assert!(app.has_unsaved_changes());
+    let ctx = egui::Context::default();
+    app.request_quit(&ctx);
+    assert_eq!(app.pending_transition, Some(PendingProjectTransition::QuitApp));
+    assert!(!app.allow_close);
+    // Once saved/clean, request_quit allows immediate close.
+    app.pending_transition = None;
+    app.history.mark_saved();
+    assert!(!app.has_unsaved_changes());
+    app.request_quit(&ctx);
+    assert!(app.allow_close);
+    assert!(app.pending_transition.is_none());
 }
