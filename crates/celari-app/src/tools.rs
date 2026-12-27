@@ -348,6 +348,27 @@ pub struct WidthHandleOverlay {
     pub shape_id: ElementId,
 }
 
+/// Contextual cursor hint computed by `ToolController::hover_cursor_hint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StageCursorHint {
+    #[default]
+    Default,
+    Move,
+    Grab,
+    Grabbing,
+    Crosshair,
+    ResizeNwSe,
+    ResizeNeSw,
+    ResizeHorizontal,
+    ResizeVertical,
+    Rotate,
+    Skew,
+    BendCurve,
+    MoveVertex,
+    AddPoint,
+    TextBeam,
+}
+
 /// Overlay geometry passed from `ToolController` to `StageViewport` for crisp 2D drawing.
 #[derive(Debug, Clone, Default)]
 pub struct ToolOverlayData {
@@ -362,6 +383,8 @@ pub struct ToolOverlayData {
     pub live_eraser_points: Vec<Point>,
     pub live_eraser_radius: f64,
     pub selection_bounds: Vec<Rect>,
+    pub merge_selected_fills: Vec<BezPath>,
+    pub merge_selected_strokes: Vec<BezPath>,
     pub free_transform: Option<FreeTransformOverlay>,
     pub subselection_nodes: Vec<SubselectionNodeOverlay>,
     pub selected_nodes: Vec<SubselectionNodeRef>,
@@ -3637,6 +3660,287 @@ impl ToolController {
         }
     }
 
+    /// Computes the contextual Stage cursor hint for the active tool at `world_pt`.
+    pub fn hover_cursor_hint(
+        &self,
+        world_pt: Point,
+        tol: f64,
+        project: &Project,
+        scene_idx: usize,
+        layer_idx: usize,
+        frame: u32,
+    ) -> StageCursorHint {
+        if self.is_dragging() {
+            return match self.drag {
+                Some(ActiveDrag::MoveElements { .. }) => StageCursorHint::Grabbing,
+                Some(ActiveDrag::FreeTransform { handle, .. }) => match handle {
+                    TransformHandle::TopLeft | TransformHandle::BottomRight => {
+                        StageCursorHint::ResizeNwSe
+                    }
+                    TransformHandle::TopRight | TransformHandle::BottomLeft => {
+                        StageCursorHint::ResizeNeSw
+                    }
+                    TransformHandle::TopCenter | TransformHandle::BottomCenter => {
+                        StageCursorHint::ResizeVertical
+                    }
+                    TransformHandle::MidLeft | TransformHandle::MidRight => {
+                        StageCursorHint::ResizeHorizontal
+                    }
+                    TransformHandle::SkewTop
+                    | TransformHandle::SkewRight
+                    | TransformHandle::SkewBottom
+                    | TransformHandle::SkewLeft => StageCursorHint::Skew,
+                    TransformHandle::Rotate => StageCursorHint::Rotate,
+                    TransformHandle::Pivot => StageCursorHint::Crosshair,
+                    TransformHandle::Body => StageCursorHint::Grabbing,
+                },
+                _ => StageCursorHint::Crosshair,
+            };
+        }
+
+        let elements = active_elements(project, scene_idx, layer_idx, frame).unwrap_or(&[]);
+
+        match self.active_tool {
+            ToolKind::Selection => {
+                if self.hovered_vertex.is_some() {
+                    return StageCursorHint::MoveVertex;
+                }
+                if self.hovered_edge.is_some() {
+                    return StageCursorHint::BendCurve;
+                }
+                if let Some(id) = self.hit_test_at(world_pt, tol, project, scene_idx, layer_idx, frame)
+                    && self.selected_ids.contains(&id)
+                {
+                    return StageCursorHint::Move;
+                }
+                StageCursorHint::Default
+            }
+            ToolKind::Subselection => {
+                if self.hovered_edge.is_some() {
+                    StageCursorHint::BendCurve
+                } else {
+                    StageCursorHint::Default
+                }
+            }
+            ToolKind::FreeTransform => {
+                if self.selected_ids.len() > 1 {
+                    if let Some(union_bbox) =
+                        selection_world_bbox(project, scene_idx, layer_idx, frame, &self.selected_ids)
+                    {
+                        let c = union_bbox.center();
+                        let tr = Transform2D {
+                            x: c.x,
+                            y: c.y,
+                            pivot_x: c.x,
+                            pivot_y: c.y,
+                            ..Transform2D::IDENTITY
+                        };
+                        if let Some(h) = hit_test_transform_handles(tr, union_bbox, world_pt, tol) {
+                            return transform_handle_cursor_hint(h);
+                        }
+                        if union_bbox.contains(world_pt) {
+                            return StageCursorHint::Move;
+                        }
+                    }
+                } else if let Some(primary_id) = self.selected_ids.first().copied()
+                    && let Some(el) = elements.iter().find(|e| e.id() == primary_id)
+                    && let Some(tr) = el.transform().copied()
+                {
+                    let local_bb = element_local_bbox(el, project);
+                    if let Some(h) = hit_test_transform_handles(tr, local_bb, world_pt, tol) {
+                        return transform_handle_cursor_hint(h);
+                    }
+                    if element_world_bbox(el, project).contains(world_pt) {
+                        return StageCursorHint::Move;
+                    }
+                }
+                StageCursorHint::Default
+            }
+            ToolKind::GradientTransform => {
+                if let Some((_, _, fill, affine)) =
+                    find_selected_gradient_shape(elements, &self.selected_ids)
+                {
+                    let gizmo = build_gradient_gizmo(&fill, affine);
+                    if hit_test_gradient_handle(&gizmo, world_pt, tol * 1.4).is_some() {
+                        return StageCursorHint::Grab;
+                    }
+                }
+                StageCursorHint::Default
+            }
+            ToolKind::WidthTool => {
+                let handles = collect_width_handles(elements, &self.selected_ids);
+                for h in handles {
+                    if h.left_world.distance(world_pt) <= tol * 1.4
+                        || h.right_world.distance(world_pt) <= tol * 1.4
+                        || h.spine_world.distance(world_pt) <= tol * 1.4
+                    {
+                        return StageCursorHint::Grab;
+                    }
+                }
+                if self.hit_test_edge_at(world_pt, tol * 1.2, project, scene_idx, layer_idx, frame).is_some() {
+                    return StageCursorHint::AddPoint;
+                }
+                StageCursorHint::Crosshair
+            }
+            ToolKind::Text => StageCursorHint::TextBeam,
+            ToolKind::Pen
+            | ToolKind::Pencil
+            | ToolKind::Brush
+            | ToolKind::Line
+            | ToolKind::Oval
+            | ToolKind::Rectangle
+            | ToolKind::Polystar
+            | ToolKind::Lasso
+            | ToolKind::Eraser
+            | ToolKind::Eyedropper
+            | ToolKind::PaintBucket
+            | ToolKind::InkBottle => StageCursorHint::Crosshair,
+        }
+    }
+
+    /// Animate-style double-click on a Merge Drawing:
+    /// - On a stroke-only shape: BFS-selects the full chain of connected Merge strokes.
+    /// - On a filled shape: selects the fill plus all Merge strokes touching its boundary.
+    pub fn select_merge_connected_at(
+        &mut self,
+        world_pt: Point,
+        tol: f64,
+        project: &Project,
+        scene_idx: usize,
+        layer_idx: usize,
+        frame: u32,
+    ) -> bool {
+        let Some(elements) = active_elements(project, scene_idx, layer_idx, frame) else {
+            return false;
+        };
+        let Some(hit_id) = self.hit_test_at(world_pt, tol, project, scene_idx, layer_idx, frame)
+        else {
+            return false;
+        };
+        let Some(DisplayElement::VectorObject(hit_group)) =
+            elements.iter().find(|e| e.id() == hit_id)
+        else {
+            return false;
+        };
+        if hit_group.is_drawing_object || hit_group.shapes.is_empty() {
+            return false;
+        }
+        let hit_shape = &hit_group.shapes[0];
+        let connect_tol = tol.max(3.5);
+
+        let path_endpoints = |g: &VectorGroup| -> Vec<Point> {
+            let mut pts = Vec::new();
+            let aff = g.transform.to_affine();
+            for s in &g.shapes {
+                let bp = s.path.to_kurbo();
+                if let Some(first) = bp.elements().first() {
+                    match *first {
+                        kurbo::PathEl::MoveTo(p) => pts.push(aff * p),
+                        _ => {}
+                    }
+                }
+                let mut last_pt: Option<Point> = None;
+                for el in bp.elements() {
+                    match *el {
+                        kurbo::PathEl::MoveTo(p)
+                        | kurbo::PathEl::LineTo(p)
+                        | kurbo::PathEl::QuadTo(_, p)
+                        | kurbo::PathEl::CurveTo(_, _, p) => last_pt = Some(aff * p),
+                        kurbo::PathEl::ClosePath => {}
+                    }
+                }
+                if let Some(lp) = last_pt {
+                    pts.push(lp);
+                }
+            }
+            pts
+        };
+
+        let sample_boundary = |g: &VectorGroup| -> Vec<Point> {
+            let mut out = Vec::new();
+            let aff = g.transform.to_affine();
+            for s in &g.shapes {
+                let mut bp = s.path.to_kurbo();
+                bp.apply_affine(aff);
+                kurbo::flatten(bp.elements().iter().copied(), 2.0, |el| match el {
+                    kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => out.push(p),
+                    kurbo::PathEl::QuadTo(_, p) | kurbo::PathEl::CurveTo(_, _, p) => out.push(p),
+                    kurbo::PathEl::ClosePath => {}
+                });
+            }
+            out
+        };
+
+        let merge_groups: Vec<&VectorGroup> = elements
+            .iter()
+            .filter_map(|e| match e {
+                DisplayElement::VectorObject(g) if !g.is_drawing_object && !g.shapes.is_empty() => {
+                    Some(g)
+                }
+                _ => None,
+            })
+            .collect();
+
+        if hit_shape.fill.is_none() && hit_shape.stroke.is_some() {
+            // BFS over connected stroke-only Merge shapes sharing endpoints within connect_tol.
+            let stroke_groups: Vec<(&VectorGroup, Vec<Point>)> = merge_groups
+                .into_iter()
+                .filter(|g| g.shapes[0].fill.is_none() && g.shapes[0].stroke.is_some())
+                .map(|g| (g, path_endpoints(g)))
+                .collect();
+
+            let mut visited = std::collections::HashSet::new();
+            let mut queue = std::collections::VecDeque::new();
+            visited.insert(hit_id);
+            queue.push_back(hit_id);
+
+            while let Some(cur_id) = queue.pop_front() {
+                let Some((_, cur_pts)) = stroke_groups.iter().find(|(g, _)| g.id == cur_id) else {
+                    continue;
+                };
+                for (cand_g, cand_pts) in &stroke_groups {
+                    if visited.contains(&cand_g.id) {
+                        continue;
+                    }
+                    let connected = cur_pts
+                        .iter()
+                        .any(|a| cand_pts.iter().any(|b| a.distance(*b) <= connect_tol));
+                    if connected {
+                        visited.insert(cand_g.id);
+                        queue.push_back(cand_g.id);
+                    }
+                }
+            }
+            self.selected_ids = stroke_groups
+                .iter()
+                .filter(|(g, _)| visited.contains(&g.id))
+                .map(|(g, _)| g.id)
+                .collect();
+            true
+        } else if hit_shape.fill.is_some() {
+            let boundary = sample_boundary(hit_group);
+            let mut selected = vec![hit_id];
+            for g in merge_groups {
+                if g.id == hit_id {
+                    continue;
+                }
+                if g.shapes[0].fill.is_none() && g.shapes[0].stroke.is_some() {
+                    let pts = sample_boundary(g);
+                    let touches = pts
+                        .iter()
+                        .any(|p| boundary.iter().any(|b| p.distance(*b) <= connect_tol));
+                    if touches {
+                        selected.push(g.id);
+                    }
+                }
+            }
+            self.selected_ids = selected;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Computes live overlay geometry (selection bounds, pivots, handles, live stroke preview).
     pub fn build_overlay(
         &self,
@@ -3658,11 +3962,27 @@ impl ToolController {
 
         if !self.selected_ids.is_empty() {
             for el in elements {
-                if self.selected_ids.contains(&el.id()) {
-                    overlay
-                        .selection_bounds
-                        .push(element_world_bbox(el, project));
+                if !self.selected_ids.contains(&el.id()) {
+                    continue;
                 }
+                if let DisplayElement::VectorObject(group) = el
+                    && !group.is_drawing_object
+                    && group.shapes.len() == 1
+                {
+                    let shape = &group.shapes[0];
+                    let mut wp = shape.path.to_kurbo();
+                    wp.apply_affine(group.transform.to_affine());
+                    if shape.fill.is_some() {
+                        overlay.merge_selected_fills.push(wp.clone());
+                    }
+                    if shape.stroke.is_some() {
+                        overlay.merge_selected_strokes.push(wp);
+                    }
+                    continue;
+                }
+                overlay
+                    .selection_bounds
+                    .push(element_world_bbox(el, project));
             }
         }
 
@@ -4814,6 +5134,24 @@ fn apply_affine_to_transform_2d(init: Transform2D, delta_world: Affine) -> Trans
     out.y = p_target.y - p_mapped.y;
     let _ = (tx, ty);
     out
+}
+
+fn transform_handle_cursor_hint(handle: TransformHandle) -> StageCursorHint {
+    match handle {
+        TransformHandle::TopLeft | TransformHandle::BottomRight => StageCursorHint::ResizeNwSe,
+        TransformHandle::TopRight | TransformHandle::BottomLeft => StageCursorHint::ResizeNeSw,
+        TransformHandle::TopCenter | TransformHandle::BottomCenter => {
+            StageCursorHint::ResizeVertical
+        }
+        TransformHandle::MidLeft | TransformHandle::MidRight => StageCursorHint::ResizeHorizontal,
+        TransformHandle::SkewTop
+        | TransformHandle::SkewRight
+        | TransformHandle::SkewBottom
+        | TransformHandle::SkewLeft => StageCursorHint::Skew,
+        TransformHandle::Rotate => StageCursorHint::Rotate,
+        TransformHandle::Pivot => StageCursorHint::Crosshair,
+        TransformHandle::Body => StageCursorHint::Move,
+    }
 }
 
 fn hit_test_transform_handles(

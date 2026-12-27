@@ -1551,3 +1551,19 @@ fn dcel_planar_flood_fill_fills_enclosed_face_with_gaps_and_holes() {
     assert!((fbb.width() - 100.0).abs() < 2.0);
     assert!((fbb.height() - 100.0).abs() < 2.0);
 }
+
+#[test]
+fn list_system_font_families_returns_non_empty_sorted_unique_list() {
+    let families = celari_vector::list_system_font_families();
+    assert!(!families.is_empty());
+    for pair in families.windows(2) {
+        let a = pair[0].to_lowercase();
+        let b = pair[1].to_lowercase();
+        assert!(a <= b, "font list not sorted: {} > {}", pair[0], pair[1]);
+        assert!(
+            !pair[0].eq_ignore_ascii_case(&pair[1]),
+            "duplicate font family: {}",
+            pair[0]
+        );
+    }
+}

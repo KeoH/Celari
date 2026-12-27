@@ -286,6 +286,33 @@ pub fn layout_text_to_path(el: &TextElement) -> BezPath {
     combined
 }
 
+/// Returns sorted, unique system font family names discovered by `fontique`.
+/// Falls back to `["Monospace", "Sans", "Serif"]` if no system fonts are available.
+pub fn list_system_font_families() -> Vec<String> {
+    let mut families: Vec<String> = font_registry()
+        .lock()
+        .map(|mut reg| {
+            reg.collection
+                .family_names()
+                .map(|name| name.to_string())
+                .filter(|name| !name.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    families.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    families.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+
+    if families.is_empty() {
+        return vec![
+            "Monospace".to_string(),
+            "Sans".to_string(),
+            "Serif".to_string(),
+        ];
+    }
+    families
+}
+
 /// Computes the local bounding box of `el` from its outlined glyphs.
 pub fn text_local_bbox(el: &TextElement) -> Rect {
     let path = layout_text_to_path(el);

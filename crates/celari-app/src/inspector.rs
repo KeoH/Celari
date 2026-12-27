@@ -45,7 +45,15 @@ use crate::app::{
     apply_arrange_selection, apply_join_selected_paths, can_join_selection,
     compute_image_stage_transform, selection_arrange_bounds,
 };
-use crate::i18n::Language;
+use crate::i18n::{InspectorSectionsState, Language};
+use crate::icons::{
+    paint_align_bottom_icon, paint_align_center_h_icon, paint_align_center_v_icon,
+    paint_align_left_icon, paint_align_right_icon, paint_align_top_icon, paint_bool_difference_icon,
+    paint_bool_intersect_icon, paint_bool_union_icon, paint_bool_xor_icon,
+    paint_bring_forward_icon, paint_bring_to_front_icon, paint_distribute_h_icon,
+    paint_distribute_v_icon, paint_flip_h_icon, paint_flip_v_icon, paint_lock_icon,
+    paint_send_backward_icon, paint_send_to_back_icon, paint_swap_colors_icon,
+};
 use crate::path_actions::{
     apply_boolean_combine, apply_convert_lines_to_fills, apply_offset_fill_selection,
     apply_optimize_selection, apply_smooth_selection, apply_straighten_selection,
@@ -53,12 +61,15 @@ use crate::path_actions::{
 use crate::shortcuts::ToolKind;
 use crate::tablet::PressureCurve;
 use crate::tools::{BrushPaintMode, FillKind, FreeTransformMode, LassoMode};
-use celari_vector::{BooleanOp, BrushTipShape, NodeCornerMode, PolystarStyle};
+use celari_vector::{
+    BooleanOp, BrushTipShape, NodeCornerMode, PolystarStyle, list_system_font_families,
+};
 use crate::theme::{
     ThemeTokens, color32_to_rgba8, format_hex_rgb, format_hex_rgba_label, rgba8_to_color32,
 };
 use crate::tools::{
-    LineMode, SelectedSegmentRef, ToolController, element_local_bbox, selection_world_bbox,
+    LineMode, SelectedSegmentRef, ToolController, element_local_bbox, element_world_bbox,
+    selection_world_bbox,
 };
 
 /// Segmented tab inside the right Inspector dock panel.
@@ -67,6 +78,67 @@ pub enum InspectorTab {
     #[default]
     Propiedades,
     Biblioteca,
+}
+
+/// Contextual sub-tabs inside the Properties view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PropertiesSubTab {
+    #[default]
+    Object,
+    Tool,
+    Layer,
+    Document,
+}
+
+/// Returns the localized display name for a [`BlendMode`].
+pub fn blend_mode_label(mode: BlendMode, lang: Language) -> &'static str {
+    match mode {
+        BlendMode::Normal => lang.t("Normal", "Normal"),
+        BlendMode::Multiply => lang.t("Multiply", "Multiplicar"),
+        BlendMode::Screen => lang.t("Screen", "Trama"),
+        BlendMode::Add => lang.t("Add", "Añadir"),
+        BlendMode::Overlay => lang.t("Overlay", "Superponer"),
+        BlendMode::Darken => lang.t("Darken", "Oscurecer"),
+        BlendMode::Lighten => lang.t("Lighten", "Aclarar"),
+    }
+}
+
+/// Updates `tr.scale_x` / `tr.scale_y` to match a target world `W` and/or `H` computed from `local_bb`.
+pub fn apply_transform_wh_update(
+    tr: &mut Transform2D,
+    local_bb: kurbo::Rect,
+    new_w: Option<f64>,
+    new_h: Option<f64>,
+    lock_aspect: bool,
+) {
+    let lw = local_bb.width();
+    let lh = local_bb.height();
+    let sign_x = if tr.scale_x < 0.0 { -1.0 } else { 1.0 };
+    let sign_y = if tr.scale_y < 0.0 { -1.0 } else { 1.0 };
+    let old_w = (lw * tr.scale_x.abs()).max(1e-3);
+    let old_h = (lh * tr.scale_y.abs()).max(1e-3);
+
+    if let Some(target_w) = new_w
+        && lw > 1e-3
+        && target_w.is_finite()
+        && target_w > 0.1
+    {
+        let ratio = target_w / old_w;
+        tr.scale_x = sign_x * (target_w / lw).max(0.001);
+        if lock_aspect && lh > 1e-3 {
+            tr.scale_y = sign_y * ((old_h * ratio) / lh).max(0.001);
+        }
+    } else if let Some(target_h) = new_h
+        && lh > 1e-3
+        && target_h.is_finite()
+        && target_h > 0.1
+    {
+        let ratio = target_h / old_h;
+        tr.scale_y = sign_y * (target_h / lh).max(0.001);
+        if lock_aspect && lw > 1e-3 {
+            tr.scale_x = sign_x * ((old_w * ratio) / lw).max(0.001);
+        }
+    }
 }
 
 /// Item currently being dragged from the Library preview onto the Stage canvas.
@@ -128,6 +200,7 @@ pub struct InspectorActions {
     pub close_external_library: Option<ExternalLibraryId>,
     pub status_message: Option<String>,
     pub start_drag: Option<LibraryDragItem>,
+    pub sections_changed: bool,
 }
 
 /// Target channel when clicking a color swatch tile in the Library palette.
@@ -141,6 +214,17 @@ pub enum SwatchApplyTarget {
 /// Right Inspector state.
 pub struct InspectorPanel {
     pub active_tab: InspectorTab,
+    pub props_subtab: PropertiesSubTab,
+    props_subtab_pinned: bool,
+    last_selection_ids: Vec<celari_model::ElementId>,
+    last_active_tool: ToolKind,
+    pub sections: InspectorSectionsState,
+    pub lock_transform_aspect: bool,
+    pub offset_amount_px: f64,
+    pub smooth_strength: f64,
+    pub optimize_tolerance: f64,
+    system_fonts: Option<Vec<String>>,
+    font_search: String,
     pub swatch_apply_target: SwatchApplyTarget,
     pub new_swatch_name: String,
     pub new_swatch_color: Color32,
@@ -180,6 +264,17 @@ impl InspectorPanel {
     pub fn new() -> Self {
         Self {
             active_tab: InspectorTab::Propiedades,
+            props_subtab: PropertiesSubTab::Tool,
+            props_subtab_pinned: false,
+            last_selection_ids: Vec::new(),
+            last_active_tool: ToolKind::Selection,
+            sections: InspectorSectionsState::default(),
+            lock_transform_aspect: true,
+            offset_amount_px: 4.0,
+            smooth_strength: 0.55,
+            optimize_tolerance: 1.5,
+            system_fonts: None,
+            font_search: String::new(),
             swatch_apply_target: SwatchApplyTarget::Fill,
             new_swatch_name: String::new(),
             new_swatch_color: Color32::from_rgb(0x4D, 0xB6, 0xAC),
@@ -468,6 +563,13 @@ impl InspectorPanel {
         actions
     }
 
+    pub fn ensure_system_fonts(&mut self) -> &[String] {
+        if self.system_fonts.is_none() {
+            self.system_fonts = Some(list_system_font_families());
+        }
+        self.system_fonts.as_deref().unwrap_or(&[])
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn show_properties(
         &mut self,
@@ -482,6 +584,62 @@ impl InspectorPanel {
         current_frame: u32,
         actions: &mut InspectorActions,
     ) {
+        // Non-intrusive contextual sub-tab auto-switch.
+        let sel_changed = tools.selected_ids != self.last_selection_ids;
+        let tool_changed = tools.active_tool != self.last_active_tool;
+        if sel_changed {
+            if !tools.selected_ids.is_empty() && !self.props_subtab_pinned {
+                self.props_subtab = PropertiesSubTab::Object;
+            } else if tools.selected_ids.is_empty()
+                && self.props_subtab == PropertiesSubTab::Object
+                && !self.props_subtab_pinned
+            {
+                self.props_subtab = PropertiesSubTab::Tool;
+            }
+            self.last_selection_ids = tools.selected_ids.clone();
+        } else if tool_changed
+            && tools.selected_ids.is_empty()
+            && !self.props_subtab_pinned
+            && !matches!(
+                tools.active_tool,
+                ToolKind::Selection | ToolKind::Subselection | ToolKind::FreeTransform
+            )
+        {
+            self.props_subtab = PropertiesSubTab::Tool;
+        }
+        if tool_changed {
+            self.last_active_tool = tools.active_tool;
+        }
+
+        // Contextual sub-tab bar: [ Object | Tool | Layer | Doc ]
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let btn_w = ((ui.available_width() - 6.0) * 0.25).max(46.0);
+            for (tab, label) in [
+                (PropertiesSubTab::Object, lang.t("Object", "Objeto")),
+                (PropertiesSubTab::Tool, lang.t("Tool", "Herr.")),
+                (PropertiesSubTab::Layer, lang.t("Layer", "Capa")),
+                (PropertiesSubTab::Document, lang.t("Doc", "Doc")),
+            ] {
+                let selected = self.props_subtab == tab;
+                let resp = ui.add_sized(
+                    [btn_w, 22.0],
+                    egui::Button::new(RichText::new(label).size(11.0).strong()).selected(selected),
+                );
+                let resp = if tab == PropertiesSubTab::Tool {
+                    resp.on_hover_text(lang.t("Active Tool settings", "Ajustes de herramienta activa"))
+                } else {
+                    resp
+                };
+                if resp.clicked() {
+                    self.props_subtab = tab;
+                    self.props_subtab_pinned =
+                        matches!(tab, PropertiesSubTab::Layer | PropertiesSubTab::Document);
+                }
+            }
+        });
+        ui.add_space(4.0);
+
         let used_colors = collect_project_custom_colors(project);
         let has_selected_vector = project
             .scenes
@@ -496,8 +654,32 @@ impl InspectorPanel {
                 })
             });
 
-        // 1. Selected Element Properties (Progressive Disclosure)
-        if let Some(primary_id) = tools.selected_ids.first().copied() {
+        // 1. Selected Element Properties (Object sub-tab)
+        if self.props_subtab == PropertiesSubTab::Object && tools.selected_ids.is_empty() {
+            section_card(ui, tokens, lang.t("OBJECT", "OBJETO"), |ui| {
+                ui.label(
+                    RichText::new(lang.t(
+                        "No element selected on the Stage.",
+                        "No hay ningún elemento seleccionado en el escenario.",
+                    ))
+                    .size(11.0)
+                    .color(tokens.text_secondary),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.small_button(lang.t("Tool settings", "Herramienta")).clicked() {
+                        self.props_subtab = PropertiesSubTab::Tool;
+                    }
+                    if ui.small_button(lang.t("Document", "Documento")).clicked() {
+                        self.props_subtab = PropertiesSubTab::Document;
+                        self.props_subtab_pinned = true;
+                    }
+                });
+            });
+        }
+        if self.props_subtab == PropertiesSubTab::Object
+            && let Some(primary_id) = tools.selected_ids.first().copied()
+        {
             section_card(ui, tokens, lang.t("SELECTION", "SELECCIÓN"), |ui| {
                 ui.horizontal(|ui| {
                     ui.label(match lang {
@@ -591,78 +773,6 @@ impl InspectorPanel {
                     (fwd, bwd, pos, join)
                 };
                 let mut arrange_req: Option<ArrangeDirection> = None;
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    let order_label = match order_pos {
-                        Some((pos, total)) => match lang {
-                            Language::English => format!("Order {pos}/{total}"),
-                            Language::Spanish => format!("Orden {pos}/{total}"),
-                        },
-                        None => lang.t("Order", "Orden").to_string(),
-                    };
-                    ui.label(
-                        RichText::new(order_label)
-                            .size(11.0)
-                            .color(tokens.text_secondary),
-                    )
-                    .on_hover_text(lang.t(
-                        "Z-order in layer (1 = back, N = front)",
-                        "Orden Z en la capa (1 = fondo, N = frente)",
-                    ));
-                    if ui
-                        .add_enabled(can_fwd, egui::Button::new("↑↑").small())
-                        .on_hover_text(lang.t(
-                            "Bring to Front (Ctrl+Shift+↑)",
-                            "Traer al frente (Ctrl+Shift+↑)",
-                        ))
-                        .clicked()
-                    {
-                        arrange_req = Some(ArrangeDirection::BringToFront);
-                    }
-                    if ui
-                        .add_enabled(can_fwd, egui::Button::new("↑").small())
-                        .on_hover_text(lang.t(
-                            "Bring Forward (Ctrl+↑)",
-                            "Traer adelante (Ctrl+↑)",
-                        ))
-                        .clicked()
-                    {
-                        arrange_req = Some(ArrangeDirection::BringForward);
-                    }
-                    if ui
-                        .add_enabled(can_bwd, egui::Button::new("↓").small())
-                        .on_hover_text(lang.t(
-                            "Send Backward (Ctrl+↓)",
-                            "Enviar atrás (Ctrl+↓)",
-                        ))
-                        .clicked()
-                    {
-                        arrange_req = Some(ArrangeDirection::SendBackward);
-                    }
-                    if ui
-                        .add_enabled(can_bwd, egui::Button::new("↓↓").small())
-                        .on_hover_text(lang.t(
-                            "Send to Back (Ctrl+Shift+↓)",
-                            "Enviar al fondo (Ctrl+Shift+↓)",
-                        ))
-                        .clicked()
-                    {
-                        arrange_req = Some(ArrangeDirection::SendToBack);
-                    }
-                });
-                if let Some(dir) = arrange_req {
-                    apply_arrange_selection(
-                        project,
-                        history,
-                        scene_idx,
-                        layer_idx,
-                        current_frame,
-                        &tools.selected_ids,
-                        dir,
-                    );
-                }
-
-                // Group / Ungroup actions
                 let (sel_vec_count, has_multi_shape_grp) = project
                     .scenes
                     .get(scene_idx)
@@ -685,325 +795,6 @@ impl InspectorPanel {
                         (vc, multi)
                     })
                     .unwrap_or((0, false));
-                if sel_vec_count >= 2 || has_multi_shape_grp {
-                    ui.horizontal(|ui| {
-                        if sel_vec_count >= 2
-                            && ui
-                                .small_button(lang.t("Group (Ctrl+G)", "Agrupar (Ctrl+G)"))
-                                .clicked()
-                            && let Some((scene_id, layer_id)) =
-                                scene_layer_ids(project, scene_idx, layer_idx)
-                        {
-                            let cmd = GroupElementsCommand::new(
-                                scene_id,
-                                layer_id,
-                                current_frame,
-                                tools.selected_ids.clone(),
-                            );
-                            let gid = cmd.grouped_id();
-                            if history.execute(Box::new(cmd), project).is_ok() {
-                                tools.select_only(gid);
-                            }
-                        }
-                        if has_multi_shape_grp
-                            && ui
-                                .small_button(lang.t("Ungroup", "Desagrupar"))
-                                .on_hover_text(lang.t(
-                                    "Ungroup selected objects (Ctrl+Shift+G)",
-                                    "Desagrupar objetos seleccionados (Ctrl+Shift+G)",
-                                ))
-                                .clicked()
-                            && let Some((scene_id, layer_id)) =
-                                scene_layer_ids(project, scene_idx, layer_idx)
-                        {
-                            let before_ids: HashSet<celari_model::ElementId> = project
-                                .scenes
-                                .get(scene_idx)
-                                .and_then(|s| s.timeline.layers.get(layer_idx))
-                                .and_then(|l| l.keyframe_at(current_frame))
-                                .and_then(|(_, kf)| kf.content.as_vector())
-                                .map(|els| els.iter().map(|e| e.id()).collect())
-                                .unwrap_or_default();
-                            let cmd = UngroupElementsCommand::new(
-                                scene_id,
-                                layer_id,
-                                current_frame,
-                                tools.selected_ids.clone(),
-                            );
-                            if history.execute(Box::new(cmd), project).is_ok()
-                                && let Some(els) = project
-                                    .scenes
-                                    .get(scene_idx)
-                                    .and_then(|s| s.timeline.layers.get(layer_idx))
-                                    .and_then(|l| l.keyframe_at(current_frame))
-                                    .and_then(|(_, kf)| kf.content.as_vector())
-                            {
-                                tools.selected_ids = els
-                                    .iter()
-                                    .map(|e| e.id())
-                                    .filter(|id| !before_ids.contains(id))
-                                    .collect();
-                            }
-                        }
-                    });
-                }
-
-                // Align, Distribute & Flip H/V
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(lang.t("Align", "Alinear"))
-                            .size(11.0)
-                            .color(tokens.text_secondary),
-                    );
-                    ui.checkbox(&mut self.align_to_stage, lang.t("Stage", "Escenario"))
-                        .on_hover_text(lang.t(
-                            "Align relative to Stage bounds",
-                            "Alinear respecto al tamaño del escenario",
-                        ));
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
-                    let to_stage = self.align_to_stage;
-                    for (mode, lbl, tip_en, tip_es) in [
-                        (AlignMode::Left, "⇤", "Align Left", "Alinear a la izquierda"),
-                        (AlignMode::CenterH, "↔", "Align Center H", "Centrar horizontal"),
-                        (AlignMode::Right, "⇥", "Align Right", "Alinear a la derecha"),
-                        (AlignMode::Top, "⇡", "Align Top", "Alinear arriba"),
-                        (AlignMode::CenterV, "↕", "Align Center V", "Centrar vertical"),
-                        (AlignMode::Bottom, "⇣", "Align Bottom", "Alinear abajo"),
-                    ] {
-                        if ui
-                            .small_button(lbl)
-                            .on_hover_text(lang.t(tip_en, tip_es))
-                            .clicked()
-                        {
-                            apply_align_selection(
-                                project,
-                                history,
-                                scene_idx,
-                                layer_idx,
-                                current_frame,
-                                &tools.selected_ids,
-                                mode,
-                                to_stage,
-                            );
-                        }
-                    }
-                    let can_dist = tools.selected_ids.len() >= 3;
-                    if ui
-                        .add_enabled(can_dist, egui::Button::new("⋮H").small())
-                        .on_hover_text(lang.t(
-                            "Distribute Horizontally (3+ selected)",
-                            "Distribuir horizontalmente (3+ sel.)",
-                        ))
-                        .clicked()
-                    {
-                        apply_distribute_selection(
-                            project,
-                            history,
-                            scene_idx,
-                            layer_idx,
-                            current_frame,
-                            &tools.selected_ids,
-                            DistributeMode::Horizontal,
-                        );
-                    }
-                    if ui
-                        .add_enabled(can_dist, egui::Button::new("⋯V").small())
-                        .on_hover_text(lang.t(
-                            "Distribute Vertically (3+ selected)",
-                            "Distribuir verticalmente (3+ sel.)",
-                        ))
-                        .clicked()
-                    {
-                        apply_distribute_selection(
-                            project,
-                            history,
-                            scene_idx,
-                            layer_idx,
-                            current_frame,
-                            &tools.selected_ids,
-                            DistributeMode::Vertical,
-                        );
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .small_button(lang.t("Flip H", "Voltear H"))
-                        .on_hover_text(lang.t("Flip horizontally", "Voltear horizontalmente"))
-                        .clicked()
-                    {
-                        apply_flip_selection(
-                            project,
-                            history,
-                            scene_idx,
-                            layer_idx,
-                            current_frame,
-                            &tools.selected_ids,
-                            FlipAxis::Horizontal,
-                        );
-                    }
-                    if ui
-                        .small_button(lang.t("Flip V", "Voltear V"))
-                        .on_hover_text(lang.t("Flip vertically", "Voltear verticalmente"))
-                        .clicked()
-                    {
-                        apply_flip_selection(
-                            project,
-                            history,
-                            scene_idx,
-                            layer_idx,
-                            current_frame,
-                            &tools.selected_ids,
-                            FlipAxis::Vertical,
-                        );
-                    }
-                });
-
-                if has_selected_vector {
-                    ui.add_space(3.0);
-                    ui.label(
-                        RichText::new(lang.t("Path & Boolean", "Trazo y booleanas"))
-                            .size(11.0)
-                            .color(tokens.text_secondary),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
-                        if ui
-                            .small_button(lang.t("Smooth", "Suavizar"))
-                            .clicked()
-                            && apply_smooth_selection(
-                                project,
-                                history,
-                                scene_idx,
-                                layer_idx,
-                                current_frame,
-                                &tools.selected_ids,
-                                0.55,
-                            )
-                        {
-                            actions.status_message = Some(
-                                lang.t("Path smoothed", "Trazo suavizado").to_string(),
-                            );
-                        }
-                        if ui
-                            .small_button(lang.t("Straighten", "Enderezar"))
-                            .clicked()
-                            && apply_straighten_selection(
-                                project,
-                                history,
-                                scene_idx,
-                                layer_idx,
-                                current_frame,
-                                &tools.selected_ids,
-                            )
-                        {
-                            actions.status_message = Some(
-                                lang.t("Path straightened", "Trazo enderezado").to_string(),
-                            );
-                        }
-                        if ui
-                            .small_button(lang.t("Optimize", "Optimizar"))
-                            .clicked()
-                            && let Some((before, after)) = apply_optimize_selection(
-                                project,
-                                history,
-                                scene_idx,
-                                layer_idx,
-                                current_frame,
-                                &tools.selected_ids,
-                                1.5,
-                            )
-                        {
-                            actions.status_message = Some(match lang {
-                                Language::English => {
-                                    format!("Optimized: {before} → {after} segments")
-                                }
-                                Language::Spanish => {
-                                    format!("Optimizado: {before} → {after} segmentos")
-                                }
-                            });
-                        }
-                        if ui
-                            .small_button(lang.t("Lines→Fill", "Línea→Rell."))
-                            .on_hover_text(lang.t(
-                                "Convert strokes into filled shapes",
-                                "Convertir trazos en formas rellenas",
-                            ))
-                            .clicked()
-                            && apply_convert_lines_to_fills(
-                                project,
-                                history,
-                                scene_idx,
-                                layer_idx,
-                                current_frame,
-                                &tools.selected_ids,
-                            )
-                        {
-                            actions.status_message = Some(
-                                lang.t("Converted lines to fills", "Líneas convertidas en relleno")
-                                    .to_string(),
-                            );
-                        }
-                        if ui
-                            .small_button(lang.t("Expand +4", "Expandir +4"))
-                            .clicked()
-                        {
-                            apply_offset_fill_selection(
-                                project,
-                                history,
-                                scene_idx,
-                                layer_idx,
-                                current_frame,
-                                &tools.selected_ids,
-                                4.0,
-                            );
-                        }
-                        if ui
-                            .small_button(lang.t("Inset -4", "Contraer -4"))
-                            .clicked()
-                        {
-                            apply_offset_fill_selection(
-                                project,
-                                history,
-                                scene_idx,
-                                layer_idx,
-                                current_frame,
-                                &tools.selected_ids,
-                                -4.0,
-                            );
-                        }
-                    });
-                    if sel_vec_count >= 2 {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
-                            for (op, en, es) in [
-                                (BooleanOp::Union, "Union", "Unión"),
-                                (BooleanOp::Difference, "Punch", "Perforar"),
-                                (BooleanOp::Intersection, "Intersect", "Intersec."),
-                                (BooleanOp::Xor, "Xor", "Xor"),
-                            ] {
-                                if ui.small_button(lang.t(en, es)).clicked()
-                                    && apply_boolean_combine(
-                                        project,
-                                        history,
-                                        scene_idx,
-                                        layer_idx,
-                                        current_frame,
-                                        &mut tools.selected_ids,
-                                        op,
-                                    )
-                                {
-                                    actions.status_message = Some(
-                                        lang.t("Boolean operation applied", "Operación booleana aplicada")
-                                            .to_string(),
-                                    );
-                                }
-                            }
-                        });
-                    }
-                }
                 if can_join
                     && ui
                         .small_button(lang.t(
@@ -1058,7 +849,15 @@ impl InspectorPanel {
                     .and_then(|els| els.iter().find(|e| e.id() == primary_id))
                     .cloned();
 
-                if let Some(el) = selected_el {
+                // --- Accordion 1: Style ---
+                if let Some(ref el) = selected_el {
+                    let style_open_changed = collapsible_section_card(
+                        ui,
+                        tokens,
+                        "insp_sec_style",
+                        lang.t("STYLE", "ESTILO"),
+                        &mut self.sections.style,
+                        |ui| {
                     if let DisplayElement::VectorObject(group) = &el
                         && let Some(shape) = group.shapes.first()
                     {
@@ -1136,14 +935,17 @@ impl InspectorPanel {
                                 }
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .small_button("⇄")
-                                    .on_hover_text(lang.t(
+                                if icon_tool_button(
+                                    ui,
+                                    tokens,
+                                    vec2(24.0, 20.0),
+                                    true,
+                                    lang.t(
                                         "Swap fill and stroke colors",
                                         "Intercambiar color de relleno y trazo",
-                                    ))
-                                    .clicked()
-                                {
+                                    ),
+                                    paint_swap_colors_icon,
+                                ) {
                                     let f_col = match &new_fill {
                                         Some(FillStyle::Solid(c)) => *c,
                                         _ => tools.settings.fill_color,
@@ -1837,81 +1639,6 @@ impl InspectorPanel {
                         }
                     }
 
-                    if let Some(mut tr) = el.transform().copied() {
-                        let orig = tr;
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(lang.t("Transform", "Transformación"))
-                                .size(11.0)
-                                .color(tokens.text_secondary),
-                        );
-                        egui::Grid::new("sel_transform_grid")
-                            .num_columns(2)
-                            .spacing([8.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.label("X / Y");
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::DragValue::new(&mut tr.x).speed(1.0).prefix("X:"));
-                                    ui.add(egui::DragValue::new(&mut tr.y).speed(1.0).prefix("Y:"));
-                                });
-                                ui.end_row();
-
-                                ui.label(lang.t("Pivot", "Pivote"));
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::DragValue::new(&mut tr.pivot_x)
-                                            .speed(1.0)
-                                            .prefix("PX:"),
-                                    );
-                                    ui.add(
-                                        egui::DragValue::new(&mut tr.pivot_y)
-                                            .speed(1.0)
-                                            .prefix("PY:"),
-                                    );
-                                });
-                                ui.end_row();
-
-                                ui.label(lang.t("Scale", "Escala"));
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::DragValue::new(&mut tr.scale_x)
-                                            .speed(0.02)
-                                            .prefix("SX:"),
-                                    );
-                                    ui.add(
-                                        egui::DragValue::new(&mut tr.scale_y)
-                                            .speed(0.02)
-                                            .prefix("SY:"),
-                                    );
-                                });
-                                ui.end_row();
-
-                                ui.label(lang.t("Rotation", "Rotación"));
-                                let mut deg = tr.rotation.to_degrees();
-                                if ui
-                                    .add(egui::DragValue::new(&mut deg).speed(1.0).suffix("°"))
-                                    .changed()
-                                {
-                                    tr.rotation = deg.to_radians();
-                                }
-                                ui.end_row();
-                            });
-
-                        if tr != orig
-                            && let Some((scene_id, layer_id)) =
-                                scene_layer_ids(project, scene_idx, layer_idx)
-                        {
-                            let cmd = UpdateElementTransformCommand::new(
-                                scene_id,
-                                layer_id,
-                                current_frame,
-                                primary_id,
-                                tr,
-                            );
-                            let _ = history.execute(Box::new(cmd), project);
-                        }
-                    }
-
                     if let DisplayElement::SymbolInstance(sym_inst) = &el {
                         ui.add_space(4.0);
                         ui.label(
@@ -2092,7 +1819,7 @@ impl InspectorPanel {
                         ui.horizontal(|ui| {
                             ui.label(lang.t("Blend:", "Fusión:"));
                             egui::ComboBox::from_id_salt(("sym_blend", sym_inst.id))
-                                .selected_text(format!("{new_blend:?}"))
+                                .selected_text(blend_mode_label(new_blend, lang))
                                 .show_ui(ui, |ui| {
                                     for mode in [
                                         BlendMode::Normal,
@@ -2104,7 +1831,7 @@ impl InspectorPanel {
                                         BlendMode::Lighten,
                                     ] {
                                         if ui
-                                            .selectable_label(new_blend == mode, format!("{mode:?}"))
+                                            .selectable_label(new_blend == mode, blend_mode_label(mode, lang))
                                             .clicked()
                                         {
                                             new_blend = mode;
@@ -2146,7 +1873,18 @@ impl InspectorPanel {
                         }
                         ui.horizontal(|ui| {
                             ui.label(lang.t("Font:", "Fuente:"));
-                            if ui.text_edit_singleline(&mut updated.font_family).changed() {
+                            if self.system_fonts.is_none() {
+                                self.system_fonts = Some(list_system_font_families());
+                            }
+                            let fonts = self.system_fonts.as_deref().unwrap_or(&[]);
+                            if searchable_font_picker(
+                                ui,
+                                lang,
+                                ("sel_text_font", text_el.id),
+                                &mut updated.font_family,
+                                &mut self.font_search,
+                                fonts,
+                            ) {
                                 text_changed = true;
                             }
                         });
@@ -2315,7 +2053,7 @@ impl InspectorPanel {
                         ui.horizontal(|ui| {
                             ui.label(lang.t("Blend:", "Fusión:"));
                             egui::ComboBox::from_id_salt(("bmp_blend", bmp.id))
-                                .selected_text(format!("{new_blend:?}"))
+                                .selected_text(blend_mode_label(new_blend, lang))
                                 .show_ui(ui, |ui| {
                                     for mode in [
                                         BlendMode::Normal,
@@ -2327,7 +2065,7 @@ impl InspectorPanel {
                                         BlendMode::Lighten,
                                     ] {
                                         if ui
-                                            .selectable_label(new_blend == mode, format!("{mode:?}"))
+                                            .selectable_label(new_blend == mode, blend_mode_label(mode, lang))
                                             .clicked()
                                         {
                                             new_blend = mode;
@@ -2351,11 +2089,710 @@ impl InspectorPanel {
                             let _ = history.execute(Box::new(cmd), project);
                         }
                     }
+                        },
+                    );
+                    actions.sections_changed |= style_open_changed;
+
+                    // --- Accordion 2: Transform ---
+                    if let Some(mut tr) = el.transform().copied() {
+                        let orig = tr;
+                        let local_bb = element_local_bbox(&el, project);
+                        let world_bb = element_world_bbox(&el, project);
+                        let mut cur_w = world_bb.width().max(0.0);
+                        let mut cur_h = world_bb.height().max(0.0);
+                        let mut tr_changed = false;
+                        let tr_open_changed = collapsible_section_card(
+                            ui,
+                            tokens,
+                            "insp_sec_transform",
+                            lang.t("TRANSFORM", "TRANSFORMACIÓN"),
+                            &mut self.sections.transform,
+                            |ui| {
+                                egui::Grid::new("sel_transform_grid")
+                                    .num_columns(2)
+                                    .spacing([8.0, 4.0])
+                                    .show(ui, |ui| {
+                                        ui.label("X / Y");
+                                        ui.horizontal(|ui| {
+                                            tr_changed |= ui
+                                                .add(
+                                                    egui::DragValue::new(&mut tr.x)
+                                                        .speed(1.0)
+                                                        .prefix("X: "),
+                                                )
+                                                .changed();
+                                            tr_changed |= ui
+                                                .add(
+                                                    egui::DragValue::new(&mut tr.y)
+                                                        .speed(1.0)
+                                                        .prefix("Y: "),
+                                                )
+                                                .changed();
+                                        });
+                                        ui.end_row();
+
+                                        ui.label("W / H");
+                                        ui.horizontal(|ui| {
+                                            let w_resp = ui.add(
+                                                egui::DragValue::new(&mut cur_w)
+                                                    .range(0.1..=16384.0)
+                                                    .speed(1.0)
+                                                    .prefix("W: "),
+                                            );
+                                            let h_resp = ui.add(
+                                                egui::DragValue::new(&mut cur_h)
+                                                    .range(0.1..=16384.0)
+                                                    .speed(1.0)
+                                                    .prefix("H: "),
+                                            );
+                                            if w_resp.changed() {
+                                                apply_transform_wh_update(
+                                                    &mut tr,
+                                                    local_bb,
+                                                    Some(cur_w),
+                                                    None,
+                                                    self.lock_transform_aspect,
+                                                );
+                                                tr_changed = true;
+                                            } else if h_resp.changed() {
+                                                apply_transform_wh_update(
+                                                    &mut tr,
+                                                    local_bb,
+                                                    None,
+                                                    Some(cur_h),
+                                                    self.lock_transform_aspect,
+                                                );
+                                                tr_changed = true;
+                                            }
+                                            let locked = self.lock_transform_aspect;
+                                            if icon_tool_button(
+                                                ui,
+                                                tokens,
+                                                vec2(20.0, 20.0),
+                                                true,
+                                                lang.t(
+                                                    "Lock aspect ratio",
+                                                    "Bloquear proporción",
+                                                ),
+                                                |p, c, col| {
+                                                    paint_lock_icon(
+                                                        p,
+                                                        c,
+                                                        if locked { tokens.accent } else { col },
+                                                        locked,
+                                                    );
+                                                },
+                                            ) {
+                                                self.lock_transform_aspect = !locked;
+                                            }
+                                        });
+                                        ui.end_row();
+
+                                        ui.label(lang.t("Scale", "Escala"));
+                                        ui.horizontal(|ui| {
+                                            let mut sx_pct = tr.scale_x * 100.0;
+                                            let mut sy_pct = tr.scale_y * 100.0;
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut sx_pct)
+                                                        .speed(1.0)
+                                                        .suffix("%"),
+                                                )
+                                                .changed()
+                                            {
+                                                tr.scale_x = sx_pct / 100.0;
+                                                tr_changed = true;
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut sy_pct)
+                                                        .speed(1.0)
+                                                        .suffix("%"),
+                                                )
+                                                .changed()
+                                            {
+                                                tr.scale_y = sy_pct / 100.0;
+                                                tr_changed = true;
+                                            }
+                                        });
+                                        ui.end_row();
+
+                                        ui.label(lang.t("Rotation", "Rotación"));
+                                        let mut deg = tr.rotation.to_degrees();
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut deg)
+                                                    .speed(1.0)
+                                                    .suffix("°"),
+                                            )
+                                            .changed()
+                                        {
+                                            tr.rotation = deg.to_radians();
+                                            tr_changed = true;
+                                        }
+                                        ui.end_row();
+
+                                        ui.label(lang.t("Skew", "Sesgo"));
+                                        ui.horizontal(|ui| {
+                                            let mut skx = tr.skew_x.atan().to_degrees();
+                                            let mut sky = tr.skew_y.atan().to_degrees();
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut skx)
+                                                        .range(-85.0..=85.0)
+                                                        .speed(0.5)
+                                                        .prefix("X: ")
+                                                        .suffix("°"),
+                                                )
+                                                .changed()
+                                            {
+                                                tr.skew_x = skx.to_radians().tan();
+                                                tr_changed = true;
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut sky)
+                                                        .range(-85.0..=85.0)
+                                                        .speed(0.5)
+                                                        .prefix("Y: ")
+                                                        .suffix("°"),
+                                                )
+                                                .changed()
+                                            {
+                                                tr.skew_y = sky.to_radians().tan();
+                                                tr_changed = true;
+                                            }
+                                        });
+                                        ui.end_row();
+                                    });
+
+                                ui.add_space(2.0);
+                                let pivot_resp = egui::CollapsingHeader::new(
+                                    RichText::new(lang.t("Pivot", "Pivote"))
+                                        .size(10.5)
+                                        .color(tokens.text_secondary),
+                                )
+                                .id_salt("insp_sec_pivot")
+                                .open(Some(self.sections.pivot))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        tr_changed |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut tr.pivot_x)
+                                                    .speed(1.0)
+                                                    .prefix("PX: "),
+                                            )
+                                            .changed();
+                                        tr_changed |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut tr.pivot_y)
+                                                    .speed(1.0)
+                                                    .prefix("PY: "),
+                                            )
+                                            .changed();
+                                    });
+                                });
+                                if pivot_resp.header_response.clicked() {
+                                    self.sections.pivot = !self.sections.pivot;
+                                    actions.sections_changed = true;
+                                }
+                            },
+                        );
+                        actions.sections_changed |= tr_open_changed;
+                        if (tr_changed || tr != orig)
+                            && let Some((scene_id, layer_id)) =
+                                scene_layer_ids(project, scene_idx, layer_idx)
+                        {
+                            let cmd = UpdateElementTransformCommand::new(
+                                scene_id,
+                                layer_id,
+                                current_frame,
+                                primary_id,
+                                tr,
+                            );
+                            let _ = history.execute(Box::new(cmd), project);
+                        }
+                    }
+
+                    // --- Accordion 3: Align & Order ---
+                    let align_open_changed = collapsible_section_card(
+                        ui,
+                        tokens,
+                        "insp_sec_align_order",
+                        lang.t("ALIGN & ORDER", "ALINEAR Y ORDEN"),
+                        &mut self.sections.align_order,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                let order_label = match order_pos {
+                                    Some((pos, total)) => match lang {
+                                        Language::English => format!("Order {pos}/{total}"),
+                                        Language::Spanish => format!("Orden {pos}/{total}"),
+                                    },
+                                    None => lang.t("Order", "Orden").to_string(),
+                                };
+                                ui.label(
+                                    RichText::new(order_label)
+                                        .size(11.0)
+                                        .color(tokens.text_secondary),
+                                );
+                                if icon_tool_button(
+                                    ui,
+                                    tokens,
+                                    vec2(24.0, 22.0),
+                                    can_fwd,
+                                    lang.t(
+                                        "Bring to Front (Ctrl+Shift+↑)",
+                                        "Traer al frente (Ctrl+Shift+↑)",
+                                    ),
+                                    paint_bring_to_front_icon,
+                                ) {
+                                    arrange_req = Some(ArrangeDirection::BringToFront);
+                                }
+                                if icon_tool_button(
+                                    ui,
+                                    tokens,
+                                    vec2(24.0, 22.0),
+                                    can_fwd,
+                                    lang.t("Bring Forward (Ctrl+↑)", "Traer adelante (Ctrl+↑)"),
+                                    paint_bring_forward_icon,
+                                ) {
+                                    arrange_req = Some(ArrangeDirection::BringForward);
+                                }
+                                if icon_tool_button(
+                                    ui,
+                                    tokens,
+                                    vec2(24.0, 22.0),
+                                    can_bwd,
+                                    lang.t("Send Backward (Ctrl+↓)", "Enviar atrás (Ctrl+↓)"),
+                                    paint_send_backward_icon,
+                                ) {
+                                    arrange_req = Some(ArrangeDirection::SendBackward);
+                                }
+                                if icon_tool_button(
+                                    ui,
+                                    tokens,
+                                    vec2(24.0, 22.0),
+                                    can_bwd,
+                                    lang.t(
+                                        "Send to Back (Ctrl+Shift+↓)",
+                                        "Enviar al fondo (Ctrl+Shift+↓)",
+                                    ),
+                                    paint_send_to_back_icon,
+                                ) {
+                                    arrange_req = Some(ArrangeDirection::SendToBack);
+                                }
+                            });
+                            if let Some(dir) = arrange_req {
+                                apply_arrange_selection(
+                                    project,
+                                    history,
+                                    scene_idx,
+                                    layer_idx,
+                                    current_frame,
+                                    &tools.selected_ids,
+                                    dir,
+                                );
+                            }
+
+                            if sel_vec_count >= 2 || has_multi_shape_grp {
+                                ui.horizontal(|ui| {
+                                    if sel_vec_count >= 2
+                                        && ui
+                                            .small_button(lang.t("Group (Ctrl+G)", "Agrupar (Ctrl+G)"))
+                                            .clicked()
+                                        && let Some((scene_id, layer_id)) =
+                                            scene_layer_ids(project, scene_idx, layer_idx)
+                                    {
+                                        let cmd = GroupElementsCommand::new(
+                                            scene_id,
+                                            layer_id,
+                                            current_frame,
+                                            tools.selected_ids.clone(),
+                                        );
+                                        let gid = cmd.grouped_id();
+                                        if history.execute(Box::new(cmd), project).is_ok() {
+                                            tools.select_only(gid);
+                                        }
+                                    }
+                                    if has_multi_shape_grp
+                                        && ui
+                                            .small_button(lang.t("Ungroup", "Desagrupar"))
+                                            .on_hover_text(lang.t(
+                                                "Ungroup selected objects (Ctrl+Shift+G)",
+                                                "Desagrupar objetos seleccionados (Ctrl+Shift+G)",
+                                            ))
+                                            .clicked()
+                                        && let Some((scene_id, layer_id)) =
+                                            scene_layer_ids(project, scene_idx, layer_idx)
+                                    {
+                                        let before_ids: HashSet<celari_model::ElementId> = project
+                                            .scenes
+                                            .get(scene_idx)
+                                            .and_then(|s| s.timeline.layers.get(layer_idx))
+                                            .and_then(|l| l.keyframe_at(current_frame))
+                                            .and_then(|(_, kf)| kf.content.as_vector())
+                                            .map(|els| els.iter().map(|e| e.id()).collect())
+                                            .unwrap_or_default();
+                                        let cmd = UngroupElementsCommand::new(
+                                            scene_id,
+                                            layer_id,
+                                            current_frame,
+                                            tools.selected_ids.clone(),
+                                        );
+                                        if history.execute(Box::new(cmd), project).is_ok()
+                                            && let Some(els) = project
+                                                .scenes
+                                                .get(scene_idx)
+                                                .and_then(|s| s.timeline.layers.get(layer_idx))
+                                                .and_then(|l| l.keyframe_at(current_frame))
+                                                .and_then(|(_, kf)| kf.content.as_vector())
+                                        {
+                                            tools.selected_ids = els
+                                                .iter()
+                                                .map(|e| e.id())
+                                                .filter(|id| !before_ids.contains(id))
+                                                .collect();
+                                        }
+                                    }
+                                });
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(lang.t("Align", "Alinear"))
+                                        .size(11.0)
+                                        .color(tokens.text_secondary),
+                                );
+                                ui.checkbox(&mut self.align_to_stage, lang.t("Stage", "Escenario"))
+                                    .on_hover_text(lang.t(
+                                        "Align relative to Stage bounds",
+                                        "Alinear respecto al tamaño del escenario",
+                                    ));
+                            });
+                            let to_stage = self.align_to_stage;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                                let align_items: [(AlignMode, &str, &str, fn(&egui::Painter, Pos2, Color32)); 6] = [
+                                    (AlignMode::Left, "Align Left", "Alinear a la izquierda", paint_align_left_icon),
+                                    (AlignMode::CenterH, "Align Center Horizontally", "Centrar horizontalmente", paint_align_center_h_icon),
+                                    (AlignMode::Right, "Align Right", "Alinear a la derecha", paint_align_right_icon),
+                                    (AlignMode::Top, "Align Top", "Alinear arriba", paint_align_top_icon),
+                                    (AlignMode::CenterV, "Align Center Vertically", "Centrar verticalmente", paint_align_center_v_icon),
+                                    (AlignMode::Bottom, "Align Bottom", "Alinear abajo", paint_align_bottom_icon),
+                                ];
+                                for (mode, tip_en, tip_es, paint_fn) in align_items {
+                                    if icon_tool_button(
+                                        ui,
+                                        tokens,
+                                        vec2(26.0, 24.0),
+                                        true,
+                                        lang.t(tip_en, tip_es),
+                                        paint_fn,
+                                    ) {
+                                        apply_align_selection(
+                                            project,
+                                            history,
+                                            scene_idx,
+                                            layer_idx,
+                                            current_frame,
+                                            &tools.selected_ids,
+                                            mode,
+                                            to_stage,
+                                        );
+                                    }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+                                if icon_tool_button(
+                                    ui,
+                                    tokens,
+                                    vec2(26.0, 24.0),
+                                    true,
+                                    lang.t("Flip Horizontally", "Voltear horizontalmente"),
+                                    paint_flip_h_icon,
+                                ) {
+                                    apply_flip_selection(
+                                        project,
+                                        history,
+                                        scene_idx,
+                                        layer_idx,
+                                        current_frame,
+                                        &tools.selected_ids,
+                                        FlipAxis::Horizontal,
+                                    );
+                                }
+                                if icon_tool_button(
+                                    ui,
+                                    tokens,
+                                    vec2(26.0, 24.0),
+                                    true,
+                                    lang.t("Flip Vertically", "Voltear verticalmente"),
+                                    paint_flip_v_icon,
+                                ) {
+                                    apply_flip_selection(
+                                        project,
+                                        history,
+                                        scene_idx,
+                                        layer_idx,
+                                        current_frame,
+                                        &tools.selected_ids,
+                                        FlipAxis::Vertical,
+                                    );
+                                }
+                                if tools.selected_ids.len() >= 3 {
+                                    ui.separator();
+                                    if icon_tool_button(
+                                        ui,
+                                        tokens,
+                                        vec2(26.0, 24.0),
+                                        true,
+                                        lang.t(
+                                            "Distribute Horizontally",
+                                            "Distribuir horizontalmente",
+                                        ),
+                                        paint_distribute_h_icon,
+                                    ) {
+                                        apply_distribute_selection(
+                                            project,
+                                            history,
+                                            scene_idx,
+                                            layer_idx,
+                                            current_frame,
+                                            &tools.selected_ids,
+                                            DistributeMode::Horizontal,
+                                        );
+                                    }
+                                    if icon_tool_button(
+                                        ui,
+                                        tokens,
+                                        vec2(26.0, 24.0),
+                                        true,
+                                        lang.t(
+                                            "Distribute Vertically",
+                                            "Distribuir verticalmente",
+                                        ),
+                                        paint_distribute_v_icon,
+                                    ) {
+                                        apply_distribute_selection(
+                                            project,
+                                            history,
+                                            scene_idx,
+                                            layer_idx,
+                                            current_frame,
+                                            &tools.selected_ids,
+                                            DistributeMode::Vertical,
+                                        );
+                                    }
+                                }
+                            });
+                        },
+                    );
+                    actions.sections_changed |= align_open_changed;
+
+                    // --- Accordion 4: Path & Boolean ---
+                    if has_selected_vector {
+                        let pb_open_changed = collapsible_section_card(
+                            ui,
+                            tokens,
+                            "insp_sec_path_boolean",
+                            lang.t("PATH & BOOLEAN", "TRAZO Y BOOLEANAS"),
+                            &mut self.sections.path_boolean,
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button(lang.t("Smooth", "Suavizar"))
+                                        .clicked()
+                                        && apply_smooth_selection(
+                                            project,
+                                            history,
+                                            scene_idx,
+                                            layer_idx,
+                                            current_frame,
+                                            &tools.selected_ids,
+                                            self.smooth_strength,
+                                        )
+                                    {
+                                        actions.status_message = Some(
+                                            lang.t("Path smoothed", "Trazo suavizado").to_string(),
+                                        );
+                                    }
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.smooth_strength)
+                                            .range(0.05..=1.0)
+                                            .speed(0.02),
+                                    )
+                                    .on_hover_text(lang.t("Smoothing strength", "Fuerza de suavizado"));
+                                    if ui
+                                        .small_button(lang.t("Straighten", "Enderezar"))
+                                        .clicked()
+                                        && apply_straighten_selection(
+                                            project,
+                                            history,
+                                            scene_idx,
+                                            layer_idx,
+                                            current_frame,
+                                            &tools.selected_ids,
+                                        )
+                                    {
+                                        actions.status_message = Some(
+                                            lang.t("Path straightened", "Trazo enderezado")
+                                                .to_string(),
+                                        );
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button(lang.t("Optimize", "Optimizar"))
+                                        .clicked()
+                                        && let Some((before, after)) = apply_optimize_selection(
+                                            project,
+                                            history,
+                                            scene_idx,
+                                            layer_idx,
+                                            current_frame,
+                                            &tools.selected_ids,
+                                            self.optimize_tolerance,
+                                        )
+                                    {
+                                        actions.status_message = Some(match lang {
+                                            Language::English => {
+                                                format!("Optimized: {before} → {after} segments")
+                                            }
+                                            Language::Spanish => {
+                                                format!("Optimizado: {before} → {after} segmentos")
+                                            }
+                                        });
+                                    }
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.optimize_tolerance)
+                                            .range(0.25..=10.0)
+                                            .speed(0.1)
+                                            .suffix(" px"),
+                                    )
+                                    .on_hover_text(lang.t("Optimize tolerance", "Tolerancia de optimización"));
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button(lang.t("Expand", "Expandir"))
+                                        .on_hover_text(lang.t(
+                                            "Expand fill outward by distance",
+                                            "Expandir relleno hacia afuera",
+                                        ))
+                                        .clicked()
+                                    {
+                                        apply_offset_fill_selection(
+                                            project,
+                                            history,
+                                            scene_idx,
+                                            layer_idx,
+                                            current_frame,
+                                            &tools.selected_ids,
+                                            self.offset_amount_px.abs(),
+                                        );
+                                    }
+                                    if ui
+                                        .small_button(lang.t("Inset", "Contraer"))
+                                        .on_hover_text(lang.t(
+                                            "Inset fill inward by distance",
+                                            "Contraer relleno hacia adentro",
+                                        ))
+                                        .clicked()
+                                    {
+                                        apply_offset_fill_selection(
+                                            project,
+                                            history,
+                                            scene_idx,
+                                            layer_idx,
+                                            current_frame,
+                                            &tools.selected_ids,
+                                            -self.offset_amount_px.abs(),
+                                        );
+                                    }
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.offset_amount_px)
+                                            .range(0.5..=64.0)
+                                            .speed(0.5)
+                                            .suffix(" px"),
+                                    );
+                                });
+                                if ui
+                                    .small_button(lang.t("Lines → Fill", "Líneas a Relleno"))
+                                    .on_hover_text(lang.t(
+                                        "Convert strokes into filled shapes",
+                                        "Convertir trazos en formas rellenas",
+                                    ))
+                                    .clicked()
+                                    && apply_convert_lines_to_fills(
+                                        project,
+                                        history,
+                                        scene_idx,
+                                        layer_idx,
+                                        current_frame,
+                                        &tools.selected_ids,
+                                    )
+                                {
+                                    actions.status_message = Some(
+                                        lang.t(
+                                            "Converted lines to fills",
+                                            "Líneas convertidas en relleno",
+                                        )
+                                        .to_string(),
+                                    );
+                                }
+                                if sel_vec_count >= 2 {
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+                                        ui.label(
+                                            RichText::new(lang.t("Boolean:", "Booleanas:"))
+                                                .size(11.0)
+                                                .color(tokens.text_secondary),
+                                        );
+                                        let bool_items: [(BooleanOp, &str, &str, fn(&egui::Painter, Pos2, Color32)); 4] = [
+                                            (BooleanOp::Union, "Union", "Unión", paint_bool_union_icon),
+                                            (BooleanOp::Difference, "Punch / Subtract", "Perforar / Restar", paint_bool_difference_icon),
+                                            (BooleanOp::Intersection, "Intersect", "Intersección", paint_bool_intersect_icon),
+                                            (BooleanOp::Xor, "Exclude (XOR)", "Excluir (XOR)", paint_bool_xor_icon),
+                                        ];
+                                        for (op, tip_en, tip_es, paint_fn) in bool_items {
+                                            if icon_tool_button(
+                                                ui,
+                                                tokens,
+                                                vec2(26.0, 24.0),
+                                                true,
+                                                lang.t(tip_en, tip_es),
+                                                paint_fn,
+                                            ) && apply_boolean_combine(
+                                                project,
+                                                history,
+                                                scene_idx,
+                                                layer_idx,
+                                                current_frame,
+                                                &mut tools.selected_ids,
+                                                op,
+                                            ) {
+                                                actions.status_message = Some(
+                                                    lang.t(
+                                                        "Boolean operation applied",
+                                                        "Operación booleana aplicada",
+                                                    )
+                                                    .to_string(),
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            },
+                        );
+                        actions.sections_changed |= pb_open_changed;
+                    }
                 }
             });
         }
 
         // 2. Active Tool Card (only shows options relevant to active_tool)
+        if self.props_subtab == PropertiesSubTab::Tool {
         section_card(
             ui,
             tokens,
@@ -2433,14 +2870,17 @@ impl InspectorPanel {
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("⇄")
-                                .on_hover_text(lang.t(
+                            if icon_tool_button(
+                                ui,
+                                tokens,
+                                vec2(24.0, 20.0),
+                                true,
+                                lang.t(
                                     "Swap stroke and fill colors",
                                     "Intercambiar color de trazo y relleno",
-                                ))
-                                .clicked()
-                            {
+                                ),
+                                paint_swap_colors_icon,
+                            ) {
                                 std::mem::swap(
                                     &mut tools.settings.stroke_color,
                                     &mut tools.settings.fill_color,
@@ -2945,7 +3385,18 @@ impl InspectorPanel {
                     ToolKind::Text => {
                         ui.horizontal(|ui| {
                             ui.label(lang.t("Font:", "Fuente:"));
-                            ui.text_edit_singleline(&mut tools.settings.text_font_family);
+                            if self.system_fonts.is_none() {
+                                self.system_fonts = Some(list_system_font_families());
+                            }
+                            let fonts = self.system_fonts.as_deref().unwrap_or(&[]);
+                            searchable_font_picker(
+                                ui,
+                                lang,
+                                "tool_text_font",
+                                &mut tools.settings.text_font_family,
+                                &mut self.font_search,
+                                fonts,
+                            );
                         });
                         ui.horizontal(|ui| {
                             for preset in ["Sans", "Serif", "Monospace"] {
@@ -3016,7 +3467,7 @@ impl InspectorPanel {
                             ui.selectable_value(
                                 &mut tools.settings.eraser_mode,
                                 EraserMode::SelectedFillsOnly,
-                                lang.t("Selected fills", "Rell. sel."),
+                                lang.t("Selected Fills", "Rellenos sel."),
                             );
                             ui.selectable_value(
                                 &mut tools.settings.eraser_mode,
@@ -3032,12 +3483,16 @@ impl InspectorPanel {
                     ToolKind::Selection => {
                         ui.label(
                             RichText::new(lang.t(
-                                "Drag unselected edges or vertices to reshape directly (Animate-style). Click to select, drag selected objects to move.",
-                                "Arrastra bordes o vértices no seleccionados para deformar directamente (estilo Animate). Clic para seleccionar, arrastra objetos seleccionados para moverlos.",
+                                "Select, move, or bend edges directly.",
+                                "Selecciona, mueve o curva bordes directamente.",
                             ))
                             .size(11.0)
                             .color(tokens.text_secondary),
-                        );
+                        )
+                        .on_hover_text(lang.t(
+                            "Drag unselected edges or vertices to reshape directly (Animate-style). Click to select, drag selected objects to move. Double-click Merge strokes/fills for connected selection.",
+                            "Arrastra bordes o vértices no seleccionados para deformar directamente (estilo Animate). Clic para seleccionar, arrastra objetos seleccionados para moverlos. Doble clic en dibujo combinado selecciona cadena conectada.",
+                        ));
                     }
                     ToolKind::Subselection => {
                         if !tools.selected_nodes.is_empty() {
@@ -3078,12 +3533,16 @@ impl InspectorPanel {
                         }
                         ui.label(
                             RichText::new(lang.t(
-                                "Drag anchors/handles (Alt breaks tangent), marquee-select nodes, double-click anchor for corner↔smooth, or pull any segment to curve it.",
-                                "Arrastra nodos/manejadores (Alt rompe tangente), selecciona varios con marquesina, doble clic alterna esquina↔suave, o tira de un segmento para curvarlo.",
+                                "Edit anchors & Bézier handles (Alt breaks tangent).",
+                                "Edita nodos y manejadores Bézier (Alt rompe tangente).",
                             ))
                             .size(11.0)
                             .color(tokens.text_secondary),
-                        );
+                        )
+                        .on_hover_text(lang.t(
+                            "Drag anchors/handles (Alt breaks tangent), marquee-select nodes, double-click anchor for corner↔smooth, or pull any segment to curve it.",
+                            "Arrastra nodos/manejadores (Alt rompe tangente), selecciona varios con marquesina, doble clic alterna esquina↔suave, o tira de un segmento para curvarlo.",
+                        ));
                     }
                     ToolKind::Pen => {
                         if tools.has_active_pen() {
@@ -3112,7 +3571,7 @@ impl InspectorPanel {
                                         true, project, history, scene_idx, layer_idx, current_frame,
                                     );
                                 }
-                                if ui.small_button(lang.t("Undo pt", "Quitar pto")).clicked() {
+                                if ui.small_button(lang.t("Undo point", "Deshacer punto")).clicked() {
                                     tools.pop_pen_node();
                                 }
                                 if ui.small_button(lang.t("Cancel", "Cancelar")).clicked() {
@@ -3122,12 +3581,16 @@ impl InspectorPanel {
                         }
                         ui.label(
                             RichText::new(lang.t(
-                                "Click for corner, click+drag for smooth Bézier (Alt breaks tangent). Click existing segment to add node, or anchor to delete.",
-                                "Clic = esquina, clic+arrastrar = curva suave (Alt rompe tangente). Clic en segmento añade nodo; en ancla lo borra.",
+                                "Click = corner, drag = curve (Alt breaks tangent).",
+                                "Clic = esquina, arrastre = curva (Alt rompe tangente).",
                             ))
                             .size(11.0)
                             .color(tokens.text_secondary),
-                        );
+                        )
+                        .on_hover_text(lang.t(
+                            "Click for corner, click+drag for smooth Bézier (Alt breaks tangent). Click existing segment to add node, or anchor to delete.",
+                            "Clic = esquina, clic+arrastrar = curva suave (Alt rompe tangente). Clic en segmento añade nodo; en ancla lo borra.",
+                        ));
                     }
                     ToolKind::Lasso => {
                         ui.horizontal(|ui| {
@@ -3309,7 +3772,7 @@ impl InspectorPanel {
                                     );
                                 }
                                 if ui
-                                    .small_button(lang.t("Undo pt", "Quitar pto"))
+                                    .small_button(lang.t("Undo point", "Deshacer punto"))
                                     .clicked()
                                 {
                                     tools.pop_polyline_vertex();
@@ -3339,8 +3802,10 @@ impl InspectorPanel {
                 }
             },
         );
+        }
 
         // 2b. Active Layer Card (accessible even when the layer is locked)
+        if self.props_subtab == PropertiesSubTab::Layer {
         let active_layer_snap = project.scenes.get(scene_idx).and_then(|s| {
             let total_frames = s.timeline.total_frames().max(1);
             let l = s.timeline.layers.get(layer_idx)?;
@@ -3635,8 +4100,10 @@ impl InspectorPanel {
                 }
             });
         }
+        }
 
         // 4. Stage Card
+        if self.props_subtab == PropertiesSubTab::Document {
         section_card(ui, tokens, lang.t("STAGE", "ESCENARIO"), |ui| {
             let ratio_text = crate::document_dialog::format_aspect_ratio(
                 project.settings.width,
@@ -3780,6 +4247,7 @@ impl InspectorPanel {
                 actions.open_document_settings = true;
             }
         });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5656,6 +6124,132 @@ fn paint_join_selector(
     changed
 }
 
+fn collapsible_section_card(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    id_salt: &str,
+    title: &str,
+    is_open: &mut bool,
+    body: impl FnOnce(&mut Ui),
+) -> bool {
+    let mut toggled = false;
+    egui::Frame::NONE
+        .fill(tokens.bg_elevated)
+        .stroke(Stroke::new(1.0, tokens.divider_color()))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.set_max_width(w);
+            let resp = egui::CollapsingHeader::new(
+                RichText::new(title)
+                    .size(10.5)
+                    .strong()
+                    .color(tokens.text_muted),
+            )
+            .id_salt(id_salt)
+            .open(Some(*is_open))
+            .show(ui, |ui| {
+                ui.add_space(2.0);
+                body(ui);
+            });
+            if resp.header_response.clicked() {
+                *is_open = !*is_open;
+                toggled = true;
+            }
+        });
+    ui.add_space(5.0);
+    toggled
+}
+
+fn icon_tool_button(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    size: egui::Vec2,
+    enabled: bool,
+    tooltip: &str,
+    paint_fn: impl FnOnce(&egui::Painter, Pos2, Color32),
+) -> bool {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let bg = if !enabled {
+        Color32::TRANSPARENT
+    } else if resp.is_pointer_button_down_on() {
+        tokens.bg_hover
+    } else if resp.hovered() {
+        tokens.bg_hover
+    } else {
+        tokens.bg_panel
+    };
+    let border = if enabled && resp.hovered() {
+        tokens.accent
+    } else {
+        tokens.divider_color()
+    };
+    let fg = if enabled {
+        if resp.hovered() {
+            tokens.accent
+        } else {
+            tokens.text_primary
+        }
+    } else {
+        tokens.text_muted
+    };
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, CornerRadius::same(4), bg);
+    p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, border), StrokeKind::Inside);
+    paint_fn(&p, rect.center(), fg);
+    resp.on_hover_text(tooltip).clicked() && enabled
+}
+
+fn searchable_font_picker<Id: Hash + Copy + std::fmt::Debug>(
+    ui: &mut Ui,
+    lang: Language,
+    id_salt: Id,
+    current_family: &mut String,
+    search: &mut String,
+    families: &[String],
+) -> bool {
+    let mut changed = false;
+    let display = if current_family.trim().is_empty() {
+        "Sans"
+    } else {
+        current_family.as_str()
+    };
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(display)
+        .width(150.0)
+        .show_ui(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(search)
+                    .hint_text(lang.t("Filter fonts...", "Filtrar fuentes..."))
+                    .desired_width(170.0),
+            );
+            ui.separator();
+            let q = search.trim().to_ascii_lowercase();
+            egui::ScrollArea::vertical()
+                .max_height(200.0)
+                .show(ui, |ui| {
+                    for fam in families {
+                        if !q.is_empty() && !fam.to_ascii_lowercase().contains(&q) {
+                            continue;
+                        }
+                        let selected = current_family.eq_ignore_ascii_case(fam);
+                        if ui.selectable_label(selected, fam).clicked() && !selected {
+                            *current_family = fam.clone();
+                            changed = true;
+                        }
+                    }
+                });
+        });
+    changed
+}
+
 fn section_card(ui: &mut Ui, tokens: &ThemeTokens, title: &str, body: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
         .fill(tokens.bg_elevated)
@@ -6587,20 +7181,74 @@ fn paint_dash_presets(
 ) -> bool {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(
             RichText::new(lang.t("Dash:", "Guiones:"))
                 .size(11.0)
                 .color(tokens.text_secondary),
         );
         let presets: [(&str, &[f64]); 4] = [
-            (lang.t("Solid", "Sólido"), &[]),
-            (lang.t("Dashed", "Discont."), &[12.0, 8.0]),
-            (lang.t("Dotted", "Puntos"), &[2.0, 6.0]),
+            (lang.t("Solid", "Continua"), &[]),
+            (lang.t("Dashed", "Discontinua"), &[12.0, 8.0]),
+            (lang.t("Dotted", "Punteada"), &[2.0, 6.0]),
             (lang.t("Dash-Dot", "Guion-Punto"), &[14.0, 6.0, 2.0, 6.0]),
         ];
-        for (label, pat) in presets {
-            let selected = dash_pattern.as_slice() == pat;
-            if ui.selectable_label(selected, label).clicked() && !selected {
+        for (idx, (tip, pat)) in presets.iter().enumerate() {
+            let selected = dash_pattern.as_slice() == *pat;
+            let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 22.0), Sense::click());
+            let p = ui.painter_at(rect);
+            let bg = if resp.hovered() {
+                tokens.bg_hover
+            } else {
+                tokens.bg_panel
+            };
+            let border = if selected {
+                tokens.accent
+            } else {
+                tokens.divider_color()
+            };
+            p.rect_filled(rect, CornerRadius::same(4), bg);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(if selected { 1.4 } else { 1.0 }, border),
+                StrokeKind::Inside,
+            );
+            let y = rect.center().y;
+            let x0 = rect.left() + 6.0;
+            let x1 = rect.right() - 6.0;
+            let fg = if selected {
+                tokens.accent
+            } else {
+                tokens.text_primary
+            };
+            let st = Stroke::new(2.0, fg);
+            match idx {
+                0 => {
+                    p.line_segment([pos2(x0, y), pos2(x1, y)], st);
+                }
+                1 => {
+                    let mut x = x0;
+                    while x < x1 - 1.0 {
+                        let xe = (x + 7.5).min(x1);
+                        p.line_segment([pos2(x, y), pos2(xe, y)], st);
+                        x += 12.0;
+                    }
+                }
+                2 => {
+                    let mut x = x0 + 1.5;
+                    while x < x1 {
+                        p.circle_filled(pos2(x, y), 1.4, fg);
+                        x += 6.2;
+                    }
+                }
+                _ => {
+                    p.line_segment([pos2(x0, y), pos2(x0 + 10.0, y)], st);
+                    p.circle_filled(pos2(x0 + 15.0, y), 1.3, fg);
+                    p.line_segment([pos2(x0 + 20.0, y), pos2(x1, y)], st);
+                }
+            }
+            if resp.on_hover_text(*tip).clicked() && !selected {
                 *dash_pattern = pat.to_vec();
                 changed = true;
             }
@@ -6617,6 +7265,7 @@ fn paint_width_profile_presets(
 ) -> bool {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(
             RichText::new(lang.t("Profile:", "Perfil:"))
                 .size(11.0)
@@ -6626,11 +7275,68 @@ fn paint_width_profile_presets(
             (lang.t("Uniform", "Uniforme"), Vec::new()),
             (lang.t("Spindle", "Huso"), StrokeStyle::profile_taper_both()),
             (lang.t("Taper End", "Punta Fin"), StrokeStyle::profile_taper_end()),
-            (lang.t("Taper Start", "Punta Inicio"), StrokeStyle::profile_taper_start()),
+            (
+                lang.t("Taper Start", "Punta Inicio"),
+                StrokeStyle::profile_taper_start(),
+            ),
         ];
-        for (label, prof) in presets {
+        for (idx, (tip, prof)) in presets.into_iter().enumerate() {
             let selected = *profile == prof;
-            if ui.selectable_label(selected, label).clicked() && !selected {
+            let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 22.0), Sense::click());
+            let p = ui.painter_at(rect);
+            let bg = if resp.hovered() {
+                tokens.bg_hover
+            } else {
+                tokens.bg_panel
+            };
+            let border = if selected {
+                tokens.accent
+            } else {
+                tokens.divider_color()
+            };
+            p.rect_filled(rect, CornerRadius::same(4), bg);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(if selected { 1.4 } else { 1.0 }, border),
+                StrokeKind::Inside,
+            );
+            let cy = rect.center().y;
+            let x0 = rect.left() + 5.0;
+            let x1 = rect.right() - 5.0;
+            let xm = (x0 + x1) * 0.5;
+            let h = 4.2;
+            let fg = if selected {
+                tokens.accent
+            } else {
+                tokens.text_primary
+            };
+            let poly = match idx {
+                0 => vec![
+                    pos2(x0, cy - 2.6),
+                    pos2(x1, cy - 2.6),
+                    pos2(x1, cy + 2.6),
+                    pos2(x0, cy + 2.6),
+                ],
+                1 => vec![
+                    pos2(x0, cy),
+                    pos2(xm, cy - h),
+                    pos2(x1, cy),
+                    pos2(xm, cy + h),
+                ],
+                2 => vec![
+                    pos2(x0, cy - h),
+                    pos2(x1, cy),
+                    pos2(x0, cy + h),
+                ],
+                _ => vec![
+                    pos2(x0, cy),
+                    pos2(x1, cy - h),
+                    pos2(x1, cy + h),
+                ],
+            };
+            p.add(egui::Shape::convex_polygon(poly, fg, Stroke::NONE));
+            if resp.on_hover_text(tip).clicked() && !selected {
                 *profile = prof;
                 changed = true;
             }

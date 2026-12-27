@@ -7,10 +7,11 @@
 use std::collections::HashMap;
 
 use celari_model::CommandHistory;
-use celari_model::elements::{DisplayElement, PathElement};
-use celari_model::eval_types::OnionSkinConfig;
-use celari_model::ids::{BitmapAssetId, SymbolId};
+use celari_model::elements::{DisplayElement, PathElement, Transform2D};
+use celari_model::eval_types::{EvaluatedDrawable, OnionSkinConfig};
+use celari_model::ids::{BitmapAssetId, ElementId, SymbolId};
 use celari_model::project::{ColorRef, ColorRgba8, Project};
+use celari_model::UpdateTextElementCommand;
 use celari_render::{CpuRenderer, GpuRenderer, StageRenderOptions, unpremultiply_rgba8};
 use celari_timeline::{evaluate_onion_skin, evaluate_scene};
 use egui::epaint::StrokeKind;
@@ -26,7 +27,26 @@ use crate::shortcuts::ToolKind;
 use crate::snap::ruler_tick_step;
 use celari_vector::BooleanOp;
 use crate::theme::ThemeTokens;
-use crate::tools::{SelectedSegmentRef, ToolController, flatten_bezpath_for_preview};
+use crate::tools::{
+    SelectedSegmentRef, StageCursorHint, ToolController, flatten_bezpath_for_preview,
+};
+
+/// Parent scene reference used to render a dimmed background while editing a symbol in place.
+#[derive(Debug, Clone, Copy)]
+pub struct SymbolParentContext {
+    pub parent_scene_idx: usize,
+    pub parent_frame: u32,
+    pub instance_transform: Transform2D,
+}
+
+#[derive(Debug, Clone)]
+struct InlineTextEdit {
+    element_id: ElementId,
+    text: String,
+    original_text: String,
+    needs_focus: bool,
+    opened_this_frame: bool,
+}
 
 const RULER_SIZE: f32 = 18.0;
 
@@ -119,10 +139,14 @@ pub struct StageViewport {
     pub has_fitted_initially: bool,
     pub clip_to_stage: bool,
     pub show_guides: bool,
+    pub show_symbol_context: bool,
+    pub invert_zoom_wheel: bool,
+    pub snap_tolerance_px: f64,
     context_menu_world_pt: Point,
     context_menu_segment: Option<SelectedSegmentRef>,
     last_rotate_angle: Option<f64>,
     active_guide_drag: Option<ActiveGuideDrag>,
+    inline_text_edit: Option<InlineTextEdit>,
     backend: ViewportBackend,
 }
 
@@ -153,6 +177,9 @@ impl StageViewport {
                         has_fitted_initially: false,
                         clip_to_stage: false,
                         show_guides: true,
+                        show_symbol_context: true,
+                        invert_zoom_wheel: false,
+                        snap_tolerance_px: 8.0,
                         context_menu_world_pt: Point::new(
                             f64::from(stage_width) * 0.5,
                             f64::from(stage_height) * 0.5,
@@ -160,6 +187,7 @@ impl StageViewport {
                         context_menu_segment: None,
                         last_rotate_angle: None,
                         active_guide_drag: None,
+                        inline_text_edit: None,
                         backend: ViewportBackend::Gpu {
                             renderer,
                             device: rs.device.clone(),
@@ -184,6 +212,9 @@ impl StageViewport {
             has_fitted_initially: false,
             clip_to_stage: false,
             show_guides: true,
+            show_symbol_context: true,
+            invert_zoom_wheel: false,
+            snap_tolerance_px: 8.0,
             context_menu_world_pt: Point::new(
                 f64::from(stage_width) * 0.5,
                 f64::from(stage_height) * 0.5,
@@ -191,6 +222,7 @@ impl StageViewport {
             context_menu_segment: None,
             last_rotate_angle: None,
             active_guide_drag: None,
+            inline_text_edit: None,
             backend: ViewportBackend::Cpu {
                 renderer: cpu,
                 tex_handle: None,
@@ -220,6 +252,45 @@ impl StageViewport {
         space_pan_held: bool,
         is_playing: bool,
         library_drag_active: bool,
+    ) -> StageShowResult {
+        self.show_with_context(
+            ui,
+            tokens,
+            lang,
+            project,
+            history,
+            tools,
+            bitmaps,
+            scene_idx,
+            active_layer_idx,
+            current_frame,
+            onion_skin,
+            space_pan_held,
+            is_playing,
+            library_drag_active,
+            None,
+        )
+    }
+
+    /// Renders the Stage with optional dimmed parent scene context during in-place symbol editing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_with_context(
+        &mut self,
+        ui: &mut Ui,
+        tokens: &ThemeTokens,
+        lang: Language,
+        project: &mut Project,
+        history: &mut CommandHistory,
+        tools: &mut ToolController,
+        bitmaps: &HashMap<BitmapAssetId, ImageData>,
+        scene_idx: usize,
+        active_layer_idx: usize,
+        current_frame: u32,
+        onion_skin: &OnionSkinConfig,
+        space_pan_held: bool,
+        is_playing: bool,
+        library_drag_active: bool,
+        symbol_parent_ctx: Option<SymbolParentContext>,
     ) -> StageShowResult {
         let mut modified = false;
         let mut context_action: Option<StageContextAction> = None;
@@ -254,7 +325,8 @@ impl StageViewport {
             } else if scroll_y.abs() > 0.1
                 && let Some(cursor) = hovered_pos
             {
-                let factor = (1.0 + f64::from(scroll_y) * 0.0018).clamp(0.75, 1.35);
+                let dir = if self.invert_zoom_wheel { -1.0 } else { 1.0 };
+                let factor = (1.0 + f64::from(scroll_y) * dir * 0.0018).clamp(0.75, 1.35);
                 self.coords.zoom_at_screen_pos(factor, cursor);
             }
         }
@@ -267,23 +339,52 @@ impl StageViewport {
         if !rotating_view {
             self.last_rotate_angle = None;
         }
+        let mut cursor_cue: Option<(Pos2, StageCursorHint)> = None;
         if panning && response.hovered() {
             ui.ctx().set_cursor_icon(if response.dragged() {
                 CursorIcon::Grabbing
             } else {
                 CursorIcon::Grab
             });
-        } else if !is_playing
-            && response.hovered()
-            && ((tools.active_tool == ToolKind::Subselection && tools.hovered_edge.is_some())
-                || (tools.active_tool == ToolKind::Selection
-                    && (tools.hovered_edge.is_some() || tools.hovered_vertex.is_some())))
-        {
-            ui.ctx().set_cursor_icon(if tools.is_dragging() {
-                CursorIcon::Grabbing
-            } else {
-                CursorIcon::Grab
-            });
+        } else if !is_playing && response.hovered() && let Some(pos) = hovered_pos {
+            let wp = self.coords.screen_to_stage(pos);
+            let htol = self
+                .coords
+                .screen_tolerance_to_stage(self.snap_tolerance_px.clamp(2.0, 24.0));
+            let hint = tools.hover_cursor_hint(
+                wp,
+                htol,
+                project,
+                scene_idx,
+                active_layer_idx,
+                current_frame,
+            );
+            let icon = match hint {
+                StageCursorHint::Default => CursorIcon::Default,
+                StageCursorHint::Move => CursorIcon::Move,
+                StageCursorHint::Grab => CursorIcon::Grab,
+                StageCursorHint::Grabbing => CursorIcon::Grabbing,
+                StageCursorHint::Crosshair | StageCursorHint::AddPoint => CursorIcon::Crosshair,
+                StageCursorHint::ResizeNwSe => CursorIcon::ResizeNwSe,
+                StageCursorHint::ResizeNeSw => CursorIcon::ResizeNeSw,
+                StageCursorHint::ResizeHorizontal => CursorIcon::ResizeHorizontal,
+                StageCursorHint::ResizeVertical => CursorIcon::ResizeVertical,
+                StageCursorHint::Rotate => CursorIcon::Alias,
+                StageCursorHint::Skew => CursorIcon::ResizeColumn,
+                StageCursorHint::BendCurve | StageCursorHint::MoveVertex => CursorIcon::Grab,
+                StageCursorHint::TextBeam => CursorIcon::Text,
+            };
+            ui.ctx().set_cursor_icon(icon);
+            if matches!(
+                hint,
+                StageCursorHint::BendCurve
+                    | StageCursorHint::MoveVertex
+                    | StageCursorHint::Rotate
+                    | StageCursorHint::Skew
+                    | StageCursorHint::AddPoint
+            ) {
+                cursor_cue = Some((pos, hint));
+            }
         }
 
         // Handle ruler drag-to-create guide and existing guide dragging (when rulers/guides enabled).
@@ -415,7 +516,9 @@ impl StageViewport {
         } else if !is_playing && !panning {
             let shift = ui.input(|i| i.modifiers.shift);
             let now_secs = ui.input(|i| i.time);
-            let tol = self.coords.screen_tolerance_to_stage(8.0);
+            let tol = self
+                .coords
+                .screen_tolerance_to_stage(self.snap_tolerance_px.clamp(2.0, 24.0));
 
             if tools.active_tool == ToolKind::Selection
                 && response.double_clicked()
@@ -424,18 +527,43 @@ impl StageViewport {
                 let world_pt = self.coords.screen_to_stage(pos);
                 if let Some(id) =
                     tools.hit_test_at(world_pt, tol, project, scene_idx, active_layer_idx, current_frame)
-                    && let Some(DisplayElement::SymbolInstance(inst)) = project
+                    && let Some(hit_el) = project
                         .scenes
                         .get(scene_idx)
                         .and_then(|s| s.timeline.layers.get(active_layer_idx))
                         .and_then(|l| l.keyframe_at(current_frame))
                         .and_then(|(_, kf)| kf.content.as_vector())
                         .and_then(|els| els.iter().find(|e| e.id() == id))
+                        .cloned()
                 {
-                    context_action = Some(StageContextAction::EditSymbolInPlace {
-                        symbol_id: inst.symbol_id,
-                        instance_transform: inst.transform,
-                    });
+                    match hit_el {
+                        DisplayElement::SymbolInstance(inst) => {
+                            context_action = Some(StageContextAction::EditSymbolInPlace {
+                                symbol_id: inst.symbol_id,
+                                instance_transform: inst.transform,
+                            });
+                        }
+                        DisplayElement::Text(text_el) => {
+                            self.inline_text_edit = Some(InlineTextEdit {
+                                element_id: text_el.id,
+                                text: text_el.text.clone(),
+                                original_text: text_el.text,
+                                needs_focus: true,
+                                opened_this_frame: true,
+                            });
+                        }
+                        DisplayElement::VectorObject(group) if !group.is_drawing_object => {
+                            tools.select_merge_connected_at(
+                                world_pt,
+                                tol,
+                                project,
+                                scene_idx,
+                                active_layer_idx,
+                                current_frame,
+                            );
+                        }
+                        _ => {}
+                    }
                 }
             }
             if tools.has_active_polyline() {
@@ -482,7 +610,7 @@ impl StageViewport {
                     && rect.contains(pos)
                 {
                     let world_pt = self.coords.screen_to_stage(pos);
-                    modified |= tools.on_pointer_down(
+                    let tool_changed = tools.on_pointer_down(
                         world_pt,
                         shift,
                         tol,
@@ -493,6 +621,27 @@ impl StageViewport {
                         current_frame,
                         now_secs,
                     );
+                    modified |= tool_changed;
+                    // Auto-open inline text editor when Text tool creates a new TextElement.
+                    if tool_changed
+                        && tools.active_tool == ToolKind::Text
+                        && let Some(tid) = tools.selected_ids.first().copied()
+                        && let Some(DisplayElement::Text(text_el)) = project
+                            .scenes
+                            .get(scene_idx)
+                            .and_then(|s| s.timeline.layers.get(active_layer_idx))
+                            .and_then(|l| l.keyframe_at(current_frame))
+                            .and_then(|(_, kf)| kf.content.as_vector())
+                            .and_then(|els| els.iter().find(|e| e.id() == tid))
+                    {
+                        self.inline_text_edit = Some(InlineTextEdit {
+                            element_id: text_el.id,
+                            text: text_el.text.clone(),
+                            original_text: text_el.text.clone(),
+                            needs_focus: true,
+                            opened_this_frame: true,
+                        });
+                    }
                 }
             }
 
@@ -540,28 +689,7 @@ impl StageViewport {
                 && let Some(pos) = hovered_pos
                 && rect.contains(pos)
             {
-                if tools.active_tool == ToolKind::Selection
-                && response.double_clicked()
-                && let Some(pos) = response.interact_pointer_pos().or(hovered_pos)
-            {
-                let world_pt = self.coords.screen_to_stage(pos);
-                if let Some(id) =
-                    tools.hit_test_at(world_pt, tol, project, scene_idx, active_layer_idx, current_frame)
-                    && let Some(DisplayElement::SymbolInstance(inst)) = project
-                        .scenes
-                        .get(scene_idx)
-                        .and_then(|s| s.timeline.layers.get(active_layer_idx))
-                        .and_then(|l| l.keyframe_at(current_frame))
-                        .and_then(|(_, kf)| kf.content.as_vector())
-                        .and_then(|els| els.iter().find(|e| e.id() == id))
-                {
-                    context_action = Some(StageContextAction::EditSymbolInPlace {
-                        symbol_id: inst.symbol_id,
-                        instance_transform: inst.transform,
-                    });
-                }
-            }
-            if tools.has_active_polyline() {
+                if tools.has_active_polyline() {
                     suppress_context_menu = true;
                     if tools.active_polyline_vertex_count() >= 2 {
                         match tools.finish_polyline(
@@ -1128,6 +1256,7 @@ impl StageViewport {
             scene_idx,
             current_frame,
             onion_skin,
+            symbol_parent_ctx,
         );
 
         let painter = ui.painter_at(rect);
@@ -1165,6 +1294,88 @@ impl StageViewport {
         }
 
         self.paint_tool_overlays(&painter, tokens, tools, project, scene_idx, active_layer_idx, current_frame);
+
+        if let Some((ptr, hint)) = cursor_cue {
+            paint_cursor_cue_badge(&painter, ptr + vec2(14.0, 14.0), hint, tokens);
+        }
+
+        // Inline Text editing overlay on Stage.
+        if let Some(mut edit) = self.inline_text_edit.take() {
+            let target_el = project
+                .scenes
+                .get(scene_idx)
+                .and_then(|s| s.timeline.layers.get(active_layer_idx))
+                .and_then(|l| l.keyframe_at(current_frame))
+                .and_then(|(_, kf)| kf.content.as_vector())
+                .and_then(|els| els.iter().find(|e| e.id() == edit.element_id))
+                .and_then(|el| match el {
+                    DisplayElement::Text(t) => Some(t.clone()),
+                    _ => None,
+                });
+            if let Some(mut text_el) = target_el {
+                let anchor = self
+                    .coords
+                    .stage_to_screen(Point::new(text_el.transform.x, text_el.transform.y));
+                let mut commit = false;
+                let mut cancel = false;
+                egui::Area::new(egui::Id::NULL.with("celari_inline_text_area"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(anchor)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::NONE
+                            .fill(tokens.bg_elevated)
+                            .stroke(Stroke::new(1.5, tokens.accent))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::same(4))
+                            .show(ui, |ui| {
+                                let te = ui.add(
+                                    egui::TextEdit::multiline(&mut edit.text)
+                                        .desired_width(180.0)
+                                        .desired_rows(2),
+                                );
+                                if edit.needs_focus {
+                                    te.request_focus();
+                                    edit.needs_focus = false;
+                                }
+                                let ctrl_enter = ui.input(|i| {
+                                    (i.modifiers.ctrl || i.modifiers.command)
+                                        && i.key_pressed(egui::Key::Enter)
+                                });
+                                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                if ctrl_enter {
+                                    commit = true;
+                                } else if esc {
+                                    cancel = true;
+                                } else if !edit.opened_this_frame && te.lost_focus() {
+                                    commit = true;
+                                }
+                            });
+                    });
+                if cancel {
+                    // Discard edits without modifying the model.
+                } else if commit {
+                    if edit.text != edit.original_text
+                        && let Some(scene) = project.scenes.get(scene_idx)
+                        && let Some(layer) = scene.timeline.layers.get(active_layer_idx)
+                    {
+                        text_el.text = edit.text;
+                        let cmd = UpdateTextElementCommand::new(
+                            scene.id,
+                            layer.id,
+                            current_frame,
+                            text_el.id,
+                            text_el,
+                        );
+                        if history.execute(Box::new(cmd), project).is_ok() {
+                            modified = true;
+                        }
+                    }
+                } else {
+                    edit.opened_this_frame = false;
+                    self.inline_text_edit = Some(edit);
+                }
+            }
+        }
 
         if tools.snap.show_rulers {
             self.paint_rulers(&painter, rect, tokens);
@@ -1256,6 +1467,7 @@ impl StageViewport {
         scene_idx: usize,
         current_frame: u32,
         onion_skin: &OnionSkinConfig,
+        symbol_parent_ctx: Option<SymbolParentContext>,
     ) -> Option<egui::TextureId> {
         let [phys_w, phys_h] = self.coords.viewport_physical_size();
         let mut eval_scene = match evaluate_scene(project, scene_idx, current_frame) {
@@ -1265,6 +1477,31 @@ impl StageViewport {
                 return None;
             }
         };
+
+        // Dimmed parent scene context behind the active symbol during in-place editing.
+        if self.show_symbol_context
+            && let Some(pctx) = symbol_parent_ctx
+            && let Ok(mut parent_eval) =
+                evaluate_scene(project, pctx.parent_scene_idx, pctx.parent_frame)
+        {
+            let inst_aff = pctx.instance_transform.to_affine();
+            if inst_aff.determinant().abs() > 1e-9 {
+                let inv_inst = inst_aff.inverse();
+                for layer in &mut parent_eval.layers {
+                    layer.opacity *= 0.25;
+                    for drawable in &mut layer.drawables {
+                        match drawable {
+                            EvaluatedDrawable::Vector { transform, .. }
+                            | EvaluatedDrawable::Bitmap { transform, .. } => {
+                                *transform = inv_inst * *transform;
+                            }
+                        }
+                    }
+                }
+                parent_eval.layers.append(&mut eval_scene.layers);
+                eval_scene.layers = parent_eval.layers;
+            }
+        }
 
         let ghosts = if onion_skin.enabled {
             evaluate_onion_skin(project, scene_idx, current_frame, onion_skin).unwrap_or_default()
@@ -1376,7 +1613,7 @@ impl StageViewport {
         let overlay = tools.build_overlay(project, scene_idx, active_layer_idx, current_frame);
         let accent = tokens.accent;
 
-        // Selection bounding boxes.
+        // Selection bounding boxes (Object Drawings, Symbols, Groups, Bitmaps, Text).
         for bb in &overlay.selection_bounds {
             let min = self.coords.stage_to_screen(Point::new(bb.x0, bb.y0));
             let max = self.coords.stage_to_screen(Point::new(bb.x1, bb.y1));
@@ -1387,6 +1624,55 @@ impl StageViewport {
                 Stroke::new(1.2, accent),
                 StrokeKind::Outside,
             );
+        }
+
+        // Merge Drawing selected fills: soft translucent contour band + dashed perimeter (Animate-style).
+        for fpath in &overlay.merge_selected_fills {
+            let subpaths = flatten_bezpath_for_preview(fpath, 0.75 / self.coords.zoom.max(0.1));
+            let tint = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 64);
+            for poly in subpaths {
+                if poly.len() >= 3 {
+                    let spts: Vec<Pos2> = poly
+                        .iter()
+                        .map(|&p| self.coords.stage_to_screen(p))
+                        .collect();
+                    painter.add(egui::Shape::line(spts.clone(), Stroke::new(5.0, tint)));
+                    paint_dashed_polyline(
+                        painter,
+                        &spts,
+                        4.0,
+                        3.5,
+                        Stroke::new(1.2, accent),
+                    );
+                }
+            }
+        }
+
+        // Merge Drawing selected strokes: dashed dual accent/white highlight.
+        for spath in &overlay.merge_selected_strokes {
+            let subpaths = flatten_bezpath_for_preview(spath, 0.75 / self.coords.zoom.max(0.1));
+            for poly in subpaths {
+                if poly.len() >= 2 {
+                    let spts: Vec<Pos2> = poly
+                        .iter()
+                        .map(|&p| self.coords.stage_to_screen(p))
+                        .collect();
+                    paint_dashed_polyline(
+                        painter,
+                        &spts,
+                        5.0,
+                        4.0,
+                        Stroke::new(2.2, accent),
+                    );
+                    paint_dashed_polyline(
+                        painter,
+                        &spts,
+                        2.5,
+                        6.5,
+                        Stroke::new(1.2, Color32::WHITE),
+                    );
+                }
+            }
         }
 
         // Dashed muted guide for transparent stroke segments while editing.
@@ -2041,5 +2327,66 @@ fn paint_transparency_checkerboard(painter: &egui::Painter, stage_rect: Rect) {
                 dark,
             );
         }
+    }
+}
+
+fn paint_cursor_cue_badge(
+    painter: &egui::Painter,
+    center: Pos2,
+    hint: StageCursorHint,
+    tokens: &ThemeTokens,
+) {
+    let bg = Color32::from_rgba_unmultiplied(
+        tokens.bg_elevated.r(),
+        tokens.bg_elevated.g(),
+        tokens.bg_elevated.b(),
+        225,
+    );
+    painter.circle_filled(center, 7.0, bg);
+    painter.circle_stroke(center, 7.0, Stroke::new(1.0, tokens.accent));
+    let s = Stroke::new(1.25, tokens.accent);
+    match hint {
+        StageCursorHint::BendCurve => {
+            let pts = vec![
+                pos2(center.x - 3.8, center.y + 2.0),
+                pos2(center.x - 1.5, center.y - 1.8),
+                pos2(center.x + 1.5, center.y - 1.8),
+                pos2(center.x + 3.8, center.y + 2.0),
+            ];
+            painter.add(egui::Shape::line(pts, s));
+        }
+        StageCursorHint::MoveVertex => {
+            let pts = vec![
+                pos2(center.x - 3.0, center.y - 3.0),
+                pos2(center.x - 3.0, center.y + 2.5),
+                pos2(center.x + 3.0, center.y + 2.5),
+            ];
+            painter.add(egui::Shape::line(pts, s));
+        }
+        StageCursorHint::Rotate => {
+            let r = 3.5;
+            let pts: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let a = -0.4 + (i as f32 / 8.0) * std::f32::consts::PI * 1.45;
+                    pos2(center.x + r * a.cos(), center.y + r * a.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, s));
+        }
+        StageCursorHint::Skew => {
+            painter.line_segment(
+                [pos2(center.x - 3.8, center.y - 2.0), pos2(center.x + 3.8, center.y - 2.0)],
+                s,
+            );
+            painter.line_segment(
+                [pos2(center.x - 3.8, center.y + 2.0), pos2(center.x + 3.8, center.y + 2.0)],
+                s,
+            );
+        }
+        StageCursorHint::AddPoint => {
+            painter.line_segment([pos2(center.x - 3.0, center.y), pos2(center.x + 3.0, center.y)], s);
+            painter.line_segment([pos2(center.x, center.y - 3.0), pos2(center.x, center.y + 3.0)], s);
+        }
+        _ => {}
     }
 }
