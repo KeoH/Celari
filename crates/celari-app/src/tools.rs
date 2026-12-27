@@ -12,7 +12,7 @@ use celari_vector::{
     BrushConfig, BrushSample, CurveDragOptions, EdgeHit, EndpointEnd, EraserMode, EraserStroke,
     GapCloseSize, MarqueeMode, PaintBucketAction, SpatialIndex, StabilizerConfig, StrokeStabilizer,
     can_close_open_subpath, close_open_path_welding_ends, deform_path_segment, ellipse_in_rect,
-    erase_stroke_from_groups, expand_brush_stroke, line_path, open_subpath_endpoints, rect_path,
+    erase_stroke_from_groups_with_selection, expand_brush_stroke, line_path, open_subpath_endpoints, rect_path,
     resolve_paint_bucket, transform_serializable_path, weld_open_paths,
 };
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape, Vec2};
@@ -1924,7 +1924,12 @@ impl ToolController {
                     return Ok(false);
                 }
                 let eraser = EraserStroke::new(points, self.settings.eraser_radius);
-                let report = erase_stroke_from_groups(&mut groups, &eraser, self.settings.eraser_mode);
+                let report = erase_stroke_from_groups_with_selection(
+                    &mut groups,
+                    &eraser,
+                    self.settings.eraser_mode,
+                    &self.selected_ids,
+                );
                 if !report.changed() {
                     return Ok(false);
                 }

@@ -24,6 +24,7 @@ use crate::coords::StageViewportTransform;
 use crate::i18n::Language;
 use crate::shortcuts::ToolKind;
 use crate::snap::ruler_tick_step;
+use celari_vector::BooleanOp;
 use crate::theme::ThemeTokens;
 use crate::tools::{SelectedSegmentRef, ToolController, flatten_bezpath_for_preview};
 
@@ -47,6 +48,12 @@ pub enum StageContextAction {
     GroupSelection,
     UngroupSelection,
     FlipSelection(FlipAxis),
+    CombineBoolean(BooleanOp),
+    SmoothSelection,
+    StraightenSelection,
+    OptimizeSelection,
+    ConvertLinesToFills,
+    ExpandFill(f64),
     BreakApartSymbol,
     JoinPaths,
     DeleteSelection,
@@ -814,6 +821,53 @@ impl StageViewport {
                         ui.close();
                     }
                 });
+                if has_vector {
+                    ui.menu_button(lang.t("Modify Path", "Modificar trazo"), |ui| {
+                        if ui.button(lang.t("Smooth", "Suavizar")).clicked() {
+                            context_action = Some(StageContextAction::SmoothSelection);
+                            ui.close();
+                        }
+                        if ui.button(lang.t("Straighten", "Enderezar")).clicked() {
+                            context_action = Some(StageContextAction::StraightenSelection);
+                            ui.close();
+                        }
+                        if ui.button(lang.t("Optimize Curves", "Optimizar curvas")).clicked() {
+                            context_action = Some(StageContextAction::OptimizeSelection);
+                            ui.close();
+                        }
+                        if ui
+                            .button(lang.t("Convert Lines to Fills", "Convertir líneas en relleno"))
+                            .clicked()
+                        {
+                            context_action = Some(StageContextAction::ConvertLinesToFills);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(lang.t("Expand Fill (+4 px)", "Expandir relleno (+4 px)")).clicked() {
+                            context_action = Some(StageContextAction::ExpandFill(4.0));
+                            ui.close();
+                        }
+                        if ui.button(lang.t("Inset Fill (-4 px)", "Contraer relleno (-4 px)")).clicked() {
+                            context_action = Some(StageContextAction::ExpandFill(-4.0));
+                            ui.close();
+                        }
+                    });
+                }
+                if vector_count >= 2 {
+                    ui.menu_button(lang.t("Combine Objects", "Combinar objetos"), |ui| {
+                        for (op, en, es) in [
+                            (BooleanOp::Union, "Union", "Unión"),
+                            (BooleanOp::Difference, "Punch (Subtract)", "Perforar (Restar)"),
+                            (BooleanOp::Intersection, "Intersect", "Intersección"),
+                            (BooleanOp::Xor, "Xor (Crop Overlap)", "Xor (Excluir cruce)"),
+                        ] {
+                            if ui.button(lang.t(en, es)).clicked() {
+                                context_action = Some(StageContextAction::CombineBoolean(op));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
                 if ui
                     .add(egui::Button::new(lang.t("Free Transform", "Transformación Libre")).shortcut_text("Q"))
                     .clicked()

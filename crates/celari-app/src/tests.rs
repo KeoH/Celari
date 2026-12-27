@@ -3458,3 +3458,200 @@ fn align_distribute_flip_and_group_ungroup_work_with_undo() {
         3
     );
 }
+
+#[test]
+fn boolean_combine_sculpting_eraser_and_path_actions_undo_cleanly() {
+    use crate::path_actions::{
+        apply_boolean_combine, apply_convert_lines_to_fills, apply_offset_fill_selection,
+        apply_optimize_selection, apply_smooth_selection, apply_straighten_selection,
+    };
+    use crate::tools::element_world_bbox;
+    use celari_vector::BooleanOp;
+
+    let mut app = CelariApp::new_headless();
+    let draw_rect = |app: &mut CelariApp, x0: f64, y0: f64, x1: f64, y1: f64| {
+        app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+        app.tools.on_pointer_down(
+            Point::new(x0, y0),
+            false,
+            5.0,
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            0.0,
+        );
+        app.tools
+            .on_pointer_drag(Point::new(x1, y1), false, &mut app.project, 0, 0, 0, 0.1);
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap();
+        app.tools.selected_ids[0]
+    };
+
+    let r1 = draw_rect(&mut app, 100.0, 100.0, 220.0, 220.0);
+    let r2 = draw_rect(&mut app, 160.0, 100.0, 280.0, 220.0);
+    let mut sel = vec![r1, r2];
+
+    // Boolean Union merges 2 overlapping rects into 1 covering [100..280].
+    assert!(apply_boolean_combine(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &mut sel,
+        BooleanOp::Union
+    ));
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els.len(), 1);
+    let bb = element_world_bbox(&els[0], &app.project);
+    assert!((bb.x0 - 100.0).abs() < 1.0 && (bb.x1 - 280.0).abs() < 1.0);
+
+    // Undo restores both original rectangles; test Punch (Difference), Intersect, Xor.
+    app.handle_shortcut(ShortcutAction::Undo);
+    assert_eq!(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        2
+    );
+    for op in [BooleanOp::Difference, BooleanOp::Intersection, BooleanOp::Xor] {
+        let mut s = vec![r1, r2];
+        assert!(apply_boolean_combine(
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            &mut s,
+            op
+        ));
+        app.handle_shortcut(ShortcutAction::Undo);
+    }
+
+    // Smooth, Straighten, Optimize, Convert Lines to Fills, and Offset Fill on r1.
+    let single = vec![r1];
+    assert!(apply_smooth_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &single,
+        0.6
+    ));
+    assert!(apply_straighten_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &single
+    ));
+    let _ = apply_optimize_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &single,
+        2.0,
+    );
+    assert!(apply_offset_fill_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &single,
+        4.0
+    ));
+    assert!(apply_convert_lines_to_fills(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &single
+    ));
+
+    // Sculpting Eraser across a Brush stroke keeps the carved shape(s) instead of deleting all.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Brush));
+    app.tools.settings.brush_config.min_width = 18.0;
+    app.tools.settings.brush_config.max_width = 24.0;
+    app.tools.on_pointer_down(
+        Point::new(350.0, 400.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    for i in 1..=8 {
+        app.tools.on_pointer_drag(
+            Point::new(350.0 + i as f64 * 20.0, 400.0),
+            false,
+            &mut app.project,
+            0,
+            0,
+            0,
+            i as f64 * 0.05,
+        );
+    }
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let brush_id = app.tools.selected_ids[0];
+
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Eraser));
+    app.tools.settings.eraser_mode = EraserMode::Normal;
+    app.tools.settings.eraser_radius = 10.0;
+    app.tools.on_pointer_down(
+        Point::new(430.0, 360.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        1.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(430.0, 440.0), false, &mut app.project, 0, 0, 0, 1.1);
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap()
+    );
+    let brush_after = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == brush_id)
+        .expect("brush group remains after sculpting");
+    let DisplayElement::VectorObject(bg) = brush_after else {
+        panic!("expected VectorObject");
+    };
+    assert_eq!(bg.shapes.len(), 2, "brush stroke should be split into 2 carved halves");
+}

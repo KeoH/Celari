@@ -9,6 +9,7 @@ pub mod export_dialog;
 pub mod i18n;
 pub mod icons;
 pub mod inspector;
+pub mod path_actions;
 pub mod recent_projects;
 pub mod scene_panel;
 pub mod shortcuts;

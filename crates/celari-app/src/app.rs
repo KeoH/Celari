@@ -45,6 +45,11 @@ use crate::align::{FlipAxis, apply_flip_selection};
 use crate::clipboard::ElementClipboard;
 use crate::document_dialog::DocumentSettingsDialog;
 use crate::export_dialog::ExportDialog;
+use crate::path_actions::{
+    apply_boolean_combine, apply_convert_lines_to_fills, apply_offset_fill_selection,
+    apply_optimize_selection, apply_smooth_selection, apply_straighten_selection,
+};
+use celari_vector::BooleanOp;
 use crate::i18n::{AppPreferences, Language, load_preferences, save_preferences};
 use crate::icons::{
     paint_celari_brand_mark, paint_panel_bottom_icon, paint_panel_left_icon,
@@ -1178,6 +1183,96 @@ impl CelariApp {
                     self.current_frame,
                     &self.tools.selected_ids,
                     axis,
+                );
+            }
+            StageContextAction::CombineBoolean(op) => {
+                if apply_boolean_combine(
+                    &mut self.project,
+                    &mut self.history,
+                    self.scene_idx,
+                    self.timeline_panel.active_layer_idx,
+                    self.current_frame,
+                    &mut self.tools.selected_ids,
+                    op,
+                ) {
+                    self.status_message = Some(
+                        self.language
+                            .t("Boolean operation applied", "Operación booleana aplicada")
+                            .to_string(),
+                    );
+                }
+            }
+            StageContextAction::SmoothSelection => {
+                if apply_smooth_selection(
+                    &mut self.project,
+                    &mut self.history,
+                    self.scene_idx,
+                    self.timeline_panel.active_layer_idx,
+                    self.current_frame,
+                    &self.tools.selected_ids,
+                    0.55,
+                ) {
+                    self.status_message =
+                        Some(self.language.t("Path smoothed", "Trazo suavizado").to_string());
+                }
+            }
+            StageContextAction::StraightenSelection => {
+                if apply_straighten_selection(
+                    &mut self.project,
+                    &mut self.history,
+                    self.scene_idx,
+                    self.timeline_panel.active_layer_idx,
+                    self.current_frame,
+                    &self.tools.selected_ids,
+                ) {
+                    self.status_message = Some(
+                        self.language
+                            .t("Path straightened", "Trazo enderezado")
+                            .to_string(),
+                    );
+                }
+            }
+            StageContextAction::OptimizeSelection => {
+                if let Some((before, after)) = apply_optimize_selection(
+                    &mut self.project,
+                    &mut self.history,
+                    self.scene_idx,
+                    self.timeline_panel.active_layer_idx,
+                    self.current_frame,
+                    &self.tools.selected_ids,
+                    1.5,
+                ) {
+                    self.status_message = Some(match self.language {
+                        Language::English => format!("Optimized: {before} → {after} segments"),
+                        Language::Spanish => format!("Optimizado: {before} → {after} segmentos"),
+                    });
+                }
+            }
+            StageContextAction::ConvertLinesToFills => {
+                if apply_convert_lines_to_fills(
+                    &mut self.project,
+                    &mut self.history,
+                    self.scene_idx,
+                    self.timeline_panel.active_layer_idx,
+                    self.current_frame,
+                    &self.tools.selected_ids,
+                ) {
+                    self.status_message = Some(
+                        self.language
+                            .t("Converted lines to fills", "Líneas convertidas en relleno")
+                            .to_string(),
+                    );
+                }
+            }
+            StageContextAction::ExpandFill(delta) => {
+                apply_offset_fill_selection(
+                    &mut self.project,
+                    &mut self.history,
+                    self.scene_idx,
+                    self.timeline_panel.active_layer_idx,
+                    self.current_frame,
+                    &self.tools.selected_ids,
+                    delta,
                 );
             }
             StageContextAction::BreakApartSymbol => {
@@ -3437,6 +3532,74 @@ impl CelariApp {
                                 ui.close();
                             }
                         });
+                        ui.menu_button(lang.t("Modify Path", "Modificar trazo"), |ui| {
+                            if ui.button(lang.t("Smooth", "Suavizar")).clicked() {
+                                self.handle_stage_context_action(
+                                    StageContextAction::SmoothSelection,
+                                );
+                                ui.close();
+                            }
+                            if ui.button(lang.t("Straighten", "Enderezar")).clicked() {
+                                self.handle_stage_context_action(
+                                    StageContextAction::StraightenSelection,
+                                );
+                                ui.close();
+                            }
+                            if ui.button(lang.t("Optimize Curves", "Optimizar curvas")).clicked() {
+                                self.handle_stage_context_action(
+                                    StageContextAction::OptimizeSelection,
+                                );
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.t(
+                                    "Convert Lines to Fills",
+                                    "Convertir líneas en relleno",
+                                ))
+                                .clicked()
+                            {
+                                self.handle_stage_context_action(
+                                    StageContextAction::ConvertLinesToFills,
+                                );
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(lang.t("Expand Fill (+4 px)", "Expandir relleno (+4 px)"))
+                                .clicked()
+                            {
+                                self.handle_stage_context_action(StageContextAction::ExpandFill(
+                                    4.0,
+                                ));
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.t("Inset Fill (-4 px)", "Contraer relleno (-4 px)"))
+                                .clicked()
+                            {
+                                self.handle_stage_context_action(StageContextAction::ExpandFill(
+                                    -4.0,
+                                ));
+                                ui.close();
+                            }
+                        });
+                        if self.tools.selected_ids.len() >= 2 {
+                            ui.menu_button(lang.t("Combine Objects", "Combinar objetos"), |ui| {
+                                for (op, en, es) in [
+                                    (BooleanOp::Union, "Union", "Unión"),
+                                    (BooleanOp::Difference, "Punch (Subtract)", "Perforar (Restar)"),
+                                    (BooleanOp::Intersection, "Intersect", "Intersección"),
+                                    (BooleanOp::Xor, "Xor (Crop Overlap)", "Xor (Excluir cruce)"),
+                                ] {
+                                    if ui.button(lang.t(en, es)).clicked() {
+                                        self.handle_stage_context_action(
+                                            StageContextAction::CombineBoolean(op),
+                                        );
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
                     });
                     ui.separator();
                     if menu_row_button(ui, lang.t("Insert Frame", "Insertar fotograma"), "F5") {

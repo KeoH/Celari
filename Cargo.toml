@@ -46,6 +46,7 @@ rubato = "5.1"
 
 # Export, Packaging & Spatial Indexing
 hound = "3.5"
+i_overlay = "9.5"
 png = "0.18"
 zip = { version = "9.8", default-features = false, features = ["deflate"] }
 rstar = "0.14"

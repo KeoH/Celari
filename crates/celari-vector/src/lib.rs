@@ -1,6 +1,7 @@
 //! Celari Vector: Bézier geometry, stroke stabilization, variable-width brush expansion,
 //! primitives, direct curve deformation, vector eraser, paint bucket, and spatial indexing.
 
+pub mod boolean;
 pub mod brush;
 pub mod curve_edit;
 pub mod eraser;
@@ -8,10 +9,15 @@ pub mod error;
 pub(crate) mod geom;
 pub mod paint_bucket;
 pub mod path_join;
+pub mod path_ops;
 pub mod pencil;
 pub mod primitives;
 pub mod spatial;
 
+pub use boolean::{
+    BooleanOp, boolean_op, boolean_op_shapes, offset_closed_path, simplify_closed_path,
+    stroke_to_fill_outline,
+};
 pub use brush::{BrushConfig, BrushSample, expand_brush_stroke};
 pub use celari_model;
 pub use curve_edit::{
@@ -19,7 +25,7 @@ pub use curve_edit::{
 };
 pub use eraser::{
     EraseReport, EraserMode, EraserStroke, erase_circle_from_groups, erase_stroke_from_group,
-    erase_stroke_from_groups,
+    erase_stroke_from_groups, erase_stroke_from_groups_with_selection,
 };
 pub use error::VectorError;
 pub use paint_bucket::{
@@ -31,6 +37,7 @@ pub use path_join::{
     close_open_path_welding_ends, join_open_vector_groups, open_subpath_endpoints,
     reverse_open_path, transform_serializable_path, weld_open_paths,
 };
+pub use path_ops::{OptimizeReport, optimize_path, smooth_path, straighten_path};
 pub use pencil::{
     RawSample, StabilizerConfig, StrokeStabilizer, fit_polyline_to_bezpath, stabilize_and_fit,
 };

@@ -44,7 +44,12 @@ use crate::app::{
     compute_image_stage_transform, selection_arrange_bounds,
 };
 use crate::i18n::Language;
+use crate::path_actions::{
+    apply_boolean_combine, apply_convert_lines_to_fills, apply_offset_fill_selection,
+    apply_optimize_selection, apply_smooth_selection, apply_straighten_selection,
+};
 use crate::shortcuts::ToolKind;
+use celari_vector::BooleanOp;
 use crate::theme::{
     ThemeTokens, color32_to_rgba8, format_hex_rgb, format_hex_rgba_label, rgba8_to_color32,
 };
@@ -848,6 +853,150 @@ impl InspectorPanel {
                         );
                     }
                 });
+
+                if has_selected_vector {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(lang.t("Path & Boolean", "Trazo y booleanas"))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                        if ui
+                            .small_button(lang.t("Smooth", "Suavizar"))
+                            .clicked()
+                            && apply_smooth_selection(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                                0.55,
+                            )
+                        {
+                            actions.status_message = Some(
+                                lang.t("Path smoothed", "Trazo suavizado").to_string(),
+                            );
+                        }
+                        if ui
+                            .small_button(lang.t("Straighten", "Enderezar"))
+                            .clicked()
+                            && apply_straighten_selection(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                            )
+                        {
+                            actions.status_message = Some(
+                                lang.t("Path straightened", "Trazo enderezado").to_string(),
+                            );
+                        }
+                        if ui
+                            .small_button(lang.t("Optimize", "Optimizar"))
+                            .clicked()
+                            && let Some((before, after)) = apply_optimize_selection(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                                1.5,
+                            )
+                        {
+                            actions.status_message = Some(match lang {
+                                Language::English => {
+                                    format!("Optimized: {before} → {after} segments")
+                                }
+                                Language::Spanish => {
+                                    format!("Optimizado: {before} → {after} segmentos")
+                                }
+                            });
+                        }
+                        if ui
+                            .small_button(lang.t("Lines→Fill", "Línea→Rell."))
+                            .on_hover_text(lang.t(
+                                "Convert strokes into filled shapes",
+                                "Convertir trazos en formas rellenas",
+                            ))
+                            .clicked()
+                            && apply_convert_lines_to_fills(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                            )
+                        {
+                            actions.status_message = Some(
+                                lang.t("Converted lines to fills", "Líneas convertidas en relleno")
+                                    .to_string(),
+                            );
+                        }
+                        if ui
+                            .small_button(lang.t("Expand +4", "Expandir +4"))
+                            .clicked()
+                        {
+                            apply_offset_fill_selection(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                                4.0,
+                            );
+                        }
+                        if ui
+                            .small_button(lang.t("Inset -4", "Contraer -4"))
+                            .clicked()
+                        {
+                            apply_offset_fill_selection(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                                -4.0,
+                            );
+                        }
+                    });
+                    if sel_vec_count >= 2 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                            for (op, en, es) in [
+                                (BooleanOp::Union, "Union", "Unión"),
+                                (BooleanOp::Difference, "Punch", "Perforar"),
+                                (BooleanOp::Intersection, "Intersect", "Intersec."),
+                                (BooleanOp::Xor, "Xor", "Xor"),
+                            ] {
+                                if ui.small_button(lang.t(en, es)).clicked()
+                                    && apply_boolean_combine(
+                                        project,
+                                        history,
+                                        scene_idx,
+                                        layer_idx,
+                                        current_frame,
+                                        &mut tools.selected_ids,
+                                        op,
+                                    )
+                                {
+                                    actions.status_message = Some(
+                                        lang.t("Boolean operation applied", "Operación booleana aplicada")
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
                 if can_join
                     && ui
                         .small_button(lang.t(
@@ -2110,7 +2259,7 @@ impl InspectorPanel {
                         );
                     }
                     ToolKind::Eraser => {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.selectable_value(
                                 &mut tools.settings.eraser_mode,
                                 EraserMode::Normal,
@@ -2125,6 +2274,16 @@ impl InspectorPanel {
                                 &mut tools.settings.eraser_mode,
                                 EraserMode::StrokesOnly,
                                 lang.t("Strokes", "Trazos"),
+                            );
+                            ui.selectable_value(
+                                &mut tools.settings.eraser_mode,
+                                EraserMode::SelectedFillsOnly,
+                                lang.t("Selected fills", "Rell. sel."),
+                            );
+                            ui.selectable_value(
+                                &mut tools.settings.eraser_mode,
+                                EraserMode::Inside,
+                                lang.t("Inside", "Interior"),
                             );
                         });
                         ui.add(

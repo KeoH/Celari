@@ -307,7 +307,7 @@ fn eraser_modes_split_strokes_and_clear_fills() {
         assert_all_finite(&s.path.to_kurbo());
     }
 
-    // StrokesOnly vs FillsOnly on a shape with both fill and stroke
+    // StrokesOnly vs FillsOnly (carving a hole + full erase) on a shape with both fill and stroke
     let box_path = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap();
     let mut g_fill_only = vec![VectorGroup {
         id: ElementId::new(),
@@ -324,9 +324,34 @@ fn eraser_modes_split_strokes_and_clear_fills() {
         10.0,
         EraserMode::FillsOnly,
     );
-    assert_eq!(rep_fill.fills_cleared, 1);
-    assert!(g_fill_only[0].shapes[0].fill.is_none());
-    assert!(g_fill_only[0].shapes[0].stroke.is_some());
+    assert_eq!(rep_fill.fills_carved, 1);
+    let carved_path = g_fill_only[0].shapes[0].path.to_kurbo();
+    assert_all_finite(&carved_path);
+    // Center point is carved out (even winding); corner remains filled (odd winding).
+    assert_eq!(carved_path.winding(Point::new(50.0, 50.0)) % 2, 0);
+    assert_ne!(carved_path.winding(Point::new(10.0, 10.0)) % 2, 0);
+    // Original stroke remains intact on top.
+    assert!(g_fill_only[0].shapes.iter().any(|s| s.stroke.is_some()));
+
+    // Full-cover erase clears fill completely while keeping the stroke.
+    let mut g_full_clear = vec![VectorGroup {
+        id: ElementId::new(),
+        shapes: vec![make_shape(
+            box_path.clone(),
+            Some(solid_red()),
+            Some(black_stroke(4.0)),
+        )],
+        transform: Transform2D::IDENTITY,
+    }];
+    let rep_clear = erase_circle_from_groups(
+        &mut g_full_clear,
+        Point::new(50.0, 50.0),
+        120.0,
+        EraserMode::FillsOnly,
+    );
+    assert_eq!(rep_clear.fills_cleared, 1);
+    assert!(g_full_clear[0].shapes[0].fill.is_none());
+    assert!(g_full_clear[0].shapes[0].stroke.is_some());
 
     let mut g_stroke_only = vec![VectorGroup {
         id: ElementId::new(),
@@ -977,4 +1002,196 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
         far_rep.groups[0].shapes[0].path.elements[1],
         PathElement::LineTo([150.0, 0.0])
     );
+}
+
+#[test]
+fn boolean_ops_union_difference_intersection_xor_accuracy() {
+    use celari_vector::{BooleanOp, boolean_op, boolean_op_shapes};
+
+    let a = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap();
+    let b = rect_path(Rect::new(50.0, 0.0, 150.0, 100.0), 0.0).unwrap();
+
+    let u = boolean_op(&a, &b, BooleanOp::Union, FillRule::NonZero, 0.25, 0.4).unwrap();
+    assert_all_finite(&u);
+    assert_ne!(u.winding(Point::new(25.0, 50.0)) % 2, 0);
+    assert_ne!(u.winding(Point::new(75.0, 50.0)) % 2, 0);
+    assert_ne!(u.winding(Point::new(125.0, 50.0)) % 2, 0);
+
+    let d = boolean_op(&a, &b, BooleanOp::Difference, FillRule::NonZero, 0.25, 0.4).unwrap();
+    assert_all_finite(&d);
+    assert_ne!(d.winding(Point::new(25.0, 50.0)) % 2, 0);
+    assert_eq!(d.winding(Point::new(75.0, 50.0)) % 2, 0);
+
+    let inter = boolean_op(&a, &b, BooleanOp::Intersection, FillRule::NonZero, 0.25, 0.4).unwrap();
+    assert_all_finite(&inter);
+    assert_eq!(inter.winding(Point::new(25.0, 50.0)) % 2, 0);
+    assert_ne!(inter.winding(Point::new(75.0, 50.0)) % 2, 0);
+    assert_eq!(inter.winding(Point::new(125.0, 50.0)) % 2, 0);
+
+    let x = boolean_op(&a, &b, BooleanOp::Xor, FillRule::NonZero, 0.25, 0.4).unwrap();
+    assert_all_finite(&x);
+    assert_ne!(x.winding(Point::new(25.0, 50.0)) % 2, 0);
+    assert_eq!(x.winding(Point::new(75.0, 50.0)) % 2, 0);
+    assert_ne!(x.winding(Point::new(125.0, 50.0)) % 2, 0);
+
+    // Slicing a rectangle completely through the middle yields 2 separate shapes.
+    let blade = rect_path(Rect::new(40.0, -20.0, 60.0, 120.0), 0.0).unwrap();
+    let split = boolean_op_shapes(&a, &blade, BooleanOp::Difference, FillRule::NonZero, 0.25, 0.4)
+        .unwrap();
+    assert_eq!(split.len(), 2);
+}
+
+#[test]
+fn boolean_stroke_to_fill_and_offset_expand_inset() {
+    use celari_model::StrokeJoin;
+    use celari_vector::{offset_closed_path, stroke_to_fill_outline};
+
+    let line = line_path(Point::new(0.0, 50.0), Point::new(100.0, 50.0)).unwrap();
+    let outline = stroke_to_fill_outline(&line, &black_stroke(12.0), 0.25, 0.4).unwrap();
+    assert_all_finite(&outline);
+    let bb = outline.bounding_box();
+    assert!(bb.height() >= 11.0 && bb.height() <= 13.0);
+    assert_ne!(outline.winding(Point::new(50.0, 50.0)) % 2, 0);
+
+    let square = rect_path(Rect::new(20.0, 20.0, 80.0, 80.0), 0.0).unwrap();
+    let expanded = offset_closed_path(&square, 5.0, StrokeJoin::Miter, 0.25, 0.4).unwrap();
+    let inset = offset_closed_path(&square, -5.0, StrokeJoin::Miter, 0.25, 0.4).unwrap();
+    assert_all_finite(&expanded);
+    assert_all_finite(&inset);
+    assert!(expanded.bounding_box().width() > square.bounding_box().width() + 8.0);
+    assert!(inset.bounding_box().width() < square.bounding_box().width() - 8.0);
+}
+
+#[test]
+fn eraser_sculpts_brush_strokes_and_supports_selected_and_inside_modes() {
+    use celari_vector::erase_stroke_from_groups_with_selection;
+
+    let samples: Vec<BrushSample> = (0..=10)
+        .map(|i| BrushSample::new(i as f64 * 12.0, 50.0, 0.9))
+        .collect();
+    let brush_path = expand_brush_stroke(&samples, &BrushConfig::default());
+    let mut groups = vec![VectorGroup {
+        id: ElementId::new(),
+        shapes: vec![make_shape(brush_path, Some(solid_red()), None)],
+        transform: Transform2D::IDENTITY,
+    }];
+    let rep = erase_stroke_from_groups(
+        &mut groups,
+        &EraserStroke::new(vec![Point::new(60.0, 10.0), Point::new(60.0, 90.0)], 8.0),
+        EraserMode::Normal,
+    );
+    assert_eq!(rep.fills_carved, 1);
+    assert_eq!(rep.shapes_split, 1);
+    assert_eq!(groups[0].shapes.len(), 2);
+
+    // SelectedFillsOnly ignores unselected groups.
+    let g1_id = ElementId::new();
+    let g2_id = ElementId::new();
+    let r = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap();
+    let mut two_groups = vec![
+        VectorGroup {
+            id: g1_id,
+            shapes: vec![make_shape(r.clone(), Some(solid_red()), None)],
+            transform: Transform2D::IDENTITY,
+        },
+        VectorGroup {
+            id: g2_id,
+            shapes: vec![make_shape(r, Some(solid_red()), None)],
+            transform: Transform2D::IDENTITY,
+        },
+    ];
+    let rep_sel = erase_stroke_from_groups_with_selection(
+        &mut two_groups,
+        &EraserStroke::circle(Point::new(50.0, 50.0), 12.0),
+        EraserMode::SelectedFillsOnly,
+        &[g1_id],
+    );
+    assert_eq!(rep_sel.fills_carved, 1);
+    // g1 has hole at center; g2 is untouched (still filled at center).
+    assert_eq!(two_groups[0].shapes[0].path.to_kurbo().winding(Point::new(50.0, 50.0)) % 2, 0);
+    assert_ne!(two_groups[1].shapes[0].path.to_kurbo().winding(Point::new(50.0, 50.0)) % 2, 0);
+
+    // Inside mode only carves the topmost filled shape containing the starting point.
+    let r_left = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap();
+    let r_right = rect_path(Rect::new(80.0, 0.0, 180.0, 100.0), 0.0).unwrap();
+    let mut pair = vec![
+        VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![make_shape(r_left, Some(solid_red()), None)],
+            transform: Transform2D::IDENTITY,
+        },
+        VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![make_shape(r_right, Some(solid_red()), None)],
+            transform: Transform2D::IDENTITY,
+        },
+    ];
+    let rep_in = erase_stroke_from_groups(
+        &mut pair,
+        &EraserStroke::new(vec![Point::new(20.0, 50.0), Point::new(150.0, 50.0)], 10.0),
+        EraserMode::Inside,
+    );
+    assert_eq!(rep_in.fills_carved, 1);
+    assert_ne!(pair[1].shapes[0].path.to_kurbo().winding(Point::new(150.0, 50.0)) % 2, 0);
+}
+
+#[test]
+fn path_ops_smooth_straighten_and_optimize() {
+    use celari_vector::{optimize_path, smooth_path, straighten_path};
+    use kurbo::ParamCurve;
+
+    // Jagged horizontal zigzag stroke
+    let mut zigzag = BezPath::new();
+    zigzag.move_to((0.0, 50.0));
+    for i in 1..=20 {
+        let y = if i % 2 == 0 { 44.0 } else { 56.0 };
+        zigzag.line_to((i as f64 * 10.0, y));
+    }
+    let smoothed = smooth_path(&zigzag, 0.8);
+    assert_all_finite(&smoothed);
+    // Endpoints pinned for open strokes.
+    assert!(smoothed.segments().next().unwrap().start().distance(Point::new(0.0, 50.0)) < 1e-4);
+
+    // Wobbly square straightened to clean lines
+    let mut wobbly = BezPath::new();
+    wobbly.move_to((0.0, 0.0));
+    wobbly.line_to((50.0, 1.5));
+    wobbly.line_to((100.0, 0.0));
+    wobbly.line_to((101.0, 50.0));
+    wobbly.line_to((100.0, 100.0));
+    wobbly.line_to((50.0, 99.0));
+    wobbly.line_to((0.0, 100.0));
+    wobbly.close_path();
+    let straight = straighten_path(&wobbly, 15.0, 4.0);
+    assert_all_finite(&straight);
+    assert!(straight.segments().count() <= 4);
+
+    // Dense straight-ish polyline optimizes down drastically.
+    let mut dense = BezPath::new();
+    dense.move_to((0.0, 0.0));
+    for i in 1..=40 {
+        dense.line_to((i as f64 * 5.0, (i as f64 * 0.2).sin()));
+    }
+    let opt = optimize_path(&dense, 2.0);
+    assert_all_finite(&opt.path);
+    assert!(opt.segments_after < opt.segments_before);
+}
+
+proptest! {
+    #[test]
+    fn prop_boolean_and_path_ops_never_panic_or_emit_nan(
+        dx in -40.0f64..40.0,
+        dy in -40.0f64..40.0,
+        strength in 0.1f64..1.0,
+    ) {
+        use celari_vector::{BooleanOp, boolean_op, smooth_path, straighten_path};
+        let a = rect_path(Rect::new(0.0, 0.0, 80.0, 80.0), 0.0).unwrap();
+        let b = rect_path(Rect::new(dx, dy, dx + 80.0, dy + 80.0), 0.0).unwrap();
+        let out = boolean_op(&a, &b, BooleanOp::Union, FillRule::NonZero, 0.5, 0.5).unwrap();
+        assert_all_finite(&out);
+        let sm = smooth_path(&out, strength);
+        assert_all_finite(&sm);
+        let st = straighten_path(&out, 15.0, 3.0);
+        assert_all_finite(&st);
+    }
 }
