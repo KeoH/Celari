@@ -1250,6 +1250,9 @@ fn resolve_stroke_spec(
         join: parse_stroke_join(spec.join.as_deref())?,
         miter_limit,
         segment_colors,
+        width_profile: Vec::new(),
+        dash_pattern: Vec::new(),
+        dash_offset: 0.0,
     })
 }
 
@@ -1513,6 +1516,7 @@ fn insert_shape_element(
         id: group_id,
         shapes: vec![shape],
         transform,
+        is_drawing_object: false,
     }));
 
     register_alias(aliases, &target.alias, group_id.as_uuid())?;

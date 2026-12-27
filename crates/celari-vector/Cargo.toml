@@ -7,8 +7,12 @@ description = "Bezier geometry, stroke smoothing, boolean ops, Merge Drawing, an
 
 [dependencies]
 celari-model.workspace = true
+i_overlay.workspace = true
 kurbo.workspace = true
 peniko.workspace = true
+fontique.workspace = true
+skrifa.workspace = true
+roxmltree.workspace = true
 rstar.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

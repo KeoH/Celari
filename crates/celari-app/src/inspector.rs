@@ -8,8 +8,9 @@ use std::path::PathBuf;
 
 use celari_audio::WaveformPeaks;
 use celari_model::elements::{
-    BitmapInstance, ColorEffect, DisplayElement, FillStyle, PathElement, StrokeCap, StrokeJoin,
-    StrokeStyle, SymbolInstance, SymbolKind, SymbolPlayback, Transform2D, TweenConfig,
+    BitmapInstance, ColorEffect, DisplayElement, FillStyle, GradientExtend, GradientStop,
+    PathElement, StrokeCap, StrokeJoin, StrokeStyle, StrokeWidthPoint, SymbolInstance, SymbolKind,
+    SymbolPlayback, TextAlignment, Transform2D, TweenConfig,
 };
 use celari_model::ids::{
     AudioAssetId, BitmapAssetId, ColorSwatchId, ExternalLibraryId, LayerId, SymbolId,
@@ -19,10 +20,10 @@ use celari_model::timeline::{KeyframeContent, LayerKind};
 use celari_model::{
     AddElementCommand, AddSwatchCommand, AssetStore, BreakApartSymbolInstanceCommand,
     CommandHistory, ConvertSelectionToSymbolCommand, DeleteSymbolCommand,
-    DuplicateElementsCommand, ExtendLayerToFrameCommand, LayerStateChange,
-    ReplaceKeyframeElementsCommand, SetTweenCommand, UpdateElementAppearanceCommand,
-    UpdateElementTransformCommand, UpdateLayerStateCommand, UpdateShapeStyleCommand,
-    UpdateSwatchCommand,
+    DuplicateElementsCommand, ExtendLayerToFrameCommand, GroupElementsCommand, LayerStateChange,
+    ReplaceKeyframeElementsCommand, SetTweenCommand, UngroupElementsCommand,
+    UpdateElementAppearanceCommand, UpdateElementTransformCommand, UpdateLayerStateCommand,
+    UpdateShapeStyleCommand, UpdateSwatchCommand, UpdateTextElementCommand,
 };
 use celari_render::{CpuRenderer, StageRenderOptions, unpremultiply_rgba8};
 use celari_timeline::evaluate_scene;
@@ -32,15 +33,27 @@ use egui::{
     Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, TextureHandle,
     TextureOptions, Ui, pos2, vec2,
 };
+use kurbo::Shape;
 use peniko::ImageData;
 
+use crate::align::{
+    AlignMode, DistributeMode, FlipAxis, apply_align_selection, apply_distribute_selection,
+    apply_flip_selection,
+};
 use crate::app::{
     ArrangeDirection, DEFAULT_JOIN_TOLERANCE_WORLD, ImageFitMode, ImagePlacementRole,
     apply_arrange_selection, apply_join_selected_paths, can_join_selection,
     compute_image_stage_transform, selection_arrange_bounds,
 };
 use crate::i18n::Language;
+use crate::path_actions::{
+    apply_boolean_combine, apply_convert_lines_to_fills, apply_offset_fill_selection,
+    apply_optimize_selection, apply_smooth_selection, apply_straighten_selection,
+};
 use crate::shortcuts::ToolKind;
+use crate::tablet::PressureCurve;
+use crate::tools::{BrushPaintMode, FillKind, FreeTransformMode, LassoMode};
+use celari_vector::{BooleanOp, BrushTipShape, NodeCornerMode, PolystarStyle};
 use crate::theme::{
     ThemeTokens, color32_to_rgba8, format_hex_rgb, format_hex_rgba_label, rgba8_to_color32,
 };
@@ -99,6 +112,9 @@ pub struct InspectorActions {
     pub import_bitmap: bool,
     pub import_background_image: bool,
     pub import_guide_image: bool,
+    pub import_svg: bool,
+    pub edit_symbol_in_place: Option<(SymbolId, Transform2D)>,
+    pub break_apart_selection: bool,
     pub place_bitmap_role: Option<(BitmapAssetId, ImagePlacementRole, ImageFitMode)>,
     pub open_document_settings: bool,
     pub stage_resized: bool,
@@ -132,6 +148,7 @@ pub struct InspectorPanel {
     pub symbol_name_buf: String,
     pub symbol_kind: SymbolKind,
     pub lock_stage_aspect: bool,
+    pub align_to_stage: bool,
     pub library_source: LibraryViewSource,
     pub external_import_linked: bool,
     pub external_search: String,
@@ -170,6 +187,7 @@ impl InspectorPanel {
             symbol_name_buf: "Symbol_1".to_string(),
             symbol_kind: SymbolKind::Graphic,
             lock_stage_aspect: true,
+            align_to_stage: false,
             library_source: LibraryViewSource::Local,
             external_import_linked: true,
             external_search: String::new(),
@@ -643,6 +661,349 @@ impl InspectorPanel {
                         dir,
                     );
                 }
+
+                // Group / Ungroup actions
+                let (sel_vec_count, has_multi_shape_grp) = project
+                    .scenes
+                    .get(scene_idx)
+                    .and_then(|s| s.timeline.layers.get(layer_idx))
+                    .filter(|l| !l.locked)
+                    .and_then(|l| l.keyframe_at(current_frame))
+                    .and_then(|(_, kf)| kf.content.as_vector())
+                    .map(|els| {
+                        let vc = els
+                            .iter()
+                            .filter(|e| {
+                                tools.selected_ids.contains(&e.id())
+                                    && matches!(e, DisplayElement::VectorObject(_))
+                            })
+                            .count();
+                        let multi = els.iter().any(|e| {
+                            tools.selected_ids.contains(&e.id())
+                                && matches!(e, DisplayElement::VectorObject(g) if g.shapes.len() > 1)
+                        });
+                        (vc, multi)
+                    })
+                    .unwrap_or((0, false));
+                if sel_vec_count >= 2 || has_multi_shape_grp {
+                    ui.horizontal(|ui| {
+                        if sel_vec_count >= 2
+                            && ui
+                                .small_button(lang.t("Group (Ctrl+G)", "Agrupar (Ctrl+G)"))
+                                .clicked()
+                            && let Some((scene_id, layer_id)) =
+                                scene_layer_ids(project, scene_idx, layer_idx)
+                        {
+                            let cmd = GroupElementsCommand::new(
+                                scene_id,
+                                layer_id,
+                                current_frame,
+                                tools.selected_ids.clone(),
+                            );
+                            let gid = cmd.grouped_id();
+                            if history.execute(Box::new(cmd), project).is_ok() {
+                                tools.select_only(gid);
+                            }
+                        }
+                        if has_multi_shape_grp
+                            && ui
+                                .small_button(lang.t("Ungroup", "Desagrupar"))
+                                .on_hover_text(lang.t(
+                                    "Ungroup selected objects (Ctrl+Shift+G)",
+                                    "Desagrupar objetos seleccionados (Ctrl+Shift+G)",
+                                ))
+                                .clicked()
+                            && let Some((scene_id, layer_id)) =
+                                scene_layer_ids(project, scene_idx, layer_idx)
+                        {
+                            let before_ids: HashSet<celari_model::ElementId> = project
+                                .scenes
+                                .get(scene_idx)
+                                .and_then(|s| s.timeline.layers.get(layer_idx))
+                                .and_then(|l| l.keyframe_at(current_frame))
+                                .and_then(|(_, kf)| kf.content.as_vector())
+                                .map(|els| els.iter().map(|e| e.id()).collect())
+                                .unwrap_or_default();
+                            let cmd = UngroupElementsCommand::new(
+                                scene_id,
+                                layer_id,
+                                current_frame,
+                                tools.selected_ids.clone(),
+                            );
+                            if history.execute(Box::new(cmd), project).is_ok()
+                                && let Some(els) = project
+                                    .scenes
+                                    .get(scene_idx)
+                                    .and_then(|s| s.timeline.layers.get(layer_idx))
+                                    .and_then(|l| l.keyframe_at(current_frame))
+                                    .and_then(|(_, kf)| kf.content.as_vector())
+                            {
+                                tools.selected_ids = els
+                                    .iter()
+                                    .map(|e| e.id())
+                                    .filter(|id| !before_ids.contains(id))
+                                    .collect();
+                            }
+                        }
+                    });
+                }
+
+                // Align, Distribute & Flip H/V
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(lang.t("Align", "Alinear"))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                    );
+                    ui.checkbox(&mut self.align_to_stage, lang.t("Stage", "Escenario"))
+                        .on_hover_text(lang.t(
+                            "Align relative to Stage bounds",
+                            "Alinear respecto al tamaño del escenario",
+                        ));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                    let to_stage = self.align_to_stage;
+                    for (mode, lbl, tip_en, tip_es) in [
+                        (AlignMode::Left, "⇤", "Align Left", "Alinear a la izquierda"),
+                        (AlignMode::CenterH, "↔", "Align Center H", "Centrar horizontal"),
+                        (AlignMode::Right, "⇥", "Align Right", "Alinear a la derecha"),
+                        (AlignMode::Top, "⇡", "Align Top", "Alinear arriba"),
+                        (AlignMode::CenterV, "↕", "Align Center V", "Centrar vertical"),
+                        (AlignMode::Bottom, "⇣", "Align Bottom", "Alinear abajo"),
+                    ] {
+                        if ui
+                            .small_button(lbl)
+                            .on_hover_text(lang.t(tip_en, tip_es))
+                            .clicked()
+                        {
+                            apply_align_selection(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                                mode,
+                                to_stage,
+                            );
+                        }
+                    }
+                    let can_dist = tools.selected_ids.len() >= 3;
+                    if ui
+                        .add_enabled(can_dist, egui::Button::new("⋮H").small())
+                        .on_hover_text(lang.t(
+                            "Distribute Horizontally (3+ selected)",
+                            "Distribuir horizontalmente (3+ sel.)",
+                        ))
+                        .clicked()
+                    {
+                        apply_distribute_selection(
+                            project,
+                            history,
+                            scene_idx,
+                            layer_idx,
+                            current_frame,
+                            &tools.selected_ids,
+                            DistributeMode::Horizontal,
+                        );
+                    }
+                    if ui
+                        .add_enabled(can_dist, egui::Button::new("⋯V").small())
+                        .on_hover_text(lang.t(
+                            "Distribute Vertically (3+ selected)",
+                            "Distribuir verticalmente (3+ sel.)",
+                        ))
+                        .clicked()
+                    {
+                        apply_distribute_selection(
+                            project,
+                            history,
+                            scene_idx,
+                            layer_idx,
+                            current_frame,
+                            &tools.selected_ids,
+                            DistributeMode::Vertical,
+                        );
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button(lang.t("Flip H", "Voltear H"))
+                        .on_hover_text(lang.t("Flip horizontally", "Voltear horizontalmente"))
+                        .clicked()
+                    {
+                        apply_flip_selection(
+                            project,
+                            history,
+                            scene_idx,
+                            layer_idx,
+                            current_frame,
+                            &tools.selected_ids,
+                            FlipAxis::Horizontal,
+                        );
+                    }
+                    if ui
+                        .small_button(lang.t("Flip V", "Voltear V"))
+                        .on_hover_text(lang.t("Flip vertically", "Voltear verticalmente"))
+                        .clicked()
+                    {
+                        apply_flip_selection(
+                            project,
+                            history,
+                            scene_idx,
+                            layer_idx,
+                            current_frame,
+                            &tools.selected_ids,
+                            FlipAxis::Vertical,
+                        );
+                    }
+                });
+
+                if has_selected_vector {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(lang.t("Path & Boolean", "Trazo y booleanas"))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                        if ui
+                            .small_button(lang.t("Smooth", "Suavizar"))
+                            .clicked()
+                            && apply_smooth_selection(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                                0.55,
+                            )
+                        {
+                            actions.status_message = Some(
+                                lang.t("Path smoothed", "Trazo suavizado").to_string(),
+                            );
+                        }
+                        if ui
+                            .small_button(lang.t("Straighten", "Enderezar"))
+                            .clicked()
+                            && apply_straighten_selection(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                            )
+                        {
+                            actions.status_message = Some(
+                                lang.t("Path straightened", "Trazo enderezado").to_string(),
+                            );
+                        }
+                        if ui
+                            .small_button(lang.t("Optimize", "Optimizar"))
+                            .clicked()
+                            && let Some((before, after)) = apply_optimize_selection(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                                1.5,
+                            )
+                        {
+                            actions.status_message = Some(match lang {
+                                Language::English => {
+                                    format!("Optimized: {before} → {after} segments")
+                                }
+                                Language::Spanish => {
+                                    format!("Optimizado: {before} → {after} segmentos")
+                                }
+                            });
+                        }
+                        if ui
+                            .small_button(lang.t("Lines→Fill", "Línea→Rell."))
+                            .on_hover_text(lang.t(
+                                "Convert strokes into filled shapes",
+                                "Convertir trazos en formas rellenas",
+                            ))
+                            .clicked()
+                            && apply_convert_lines_to_fills(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                            )
+                        {
+                            actions.status_message = Some(
+                                lang.t("Converted lines to fills", "Líneas convertidas en relleno")
+                                    .to_string(),
+                            );
+                        }
+                        if ui
+                            .small_button(lang.t("Expand +4", "Expandir +4"))
+                            .clicked()
+                        {
+                            apply_offset_fill_selection(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                                4.0,
+                            );
+                        }
+                        if ui
+                            .small_button(lang.t("Inset -4", "Contraer -4"))
+                            .clicked()
+                        {
+                            apply_offset_fill_selection(
+                                project,
+                                history,
+                                scene_idx,
+                                layer_idx,
+                                current_frame,
+                                &tools.selected_ids,
+                                -4.0,
+                            );
+                        }
+                    });
+                    if sel_vec_count >= 2 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                            for (op, en, es) in [
+                                (BooleanOp::Union, "Union", "Unión"),
+                                (BooleanOp::Difference, "Punch", "Perforar"),
+                                (BooleanOp::Intersection, "Intersect", "Intersec."),
+                                (BooleanOp::Xor, "Xor", "Xor"),
+                            ] {
+                                if ui.small_button(lang.t(en, es)).clicked()
+                                    && apply_boolean_combine(
+                                        project,
+                                        history,
+                                        scene_idx,
+                                        layer_idx,
+                                        current_frame,
+                                        &mut tools.selected_ids,
+                                        op,
+                                    )
+                                {
+                                    actions.status_message = Some(
+                                        lang.t("Boolean operation applied", "Operación booleana aplicada")
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
                 if can_join
                     && ui
                         .small_button(lang.t(
@@ -701,6 +1062,22 @@ impl InspectorPanel {
                     if let DisplayElement::VectorObject(group) = &el
                         && let Some(shape) = group.shapes.first()
                     {
+                        if group.is_drawing_object {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(lang.t("Object Drawing", "Objeto de Dibujo"))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(tokens.accent),
+                                );
+                                if ui
+                                    .small_button(lang.t("Break Apart (Ctrl+B)", "Combinar (Ctrl+B)"))
+                                    .clicked()
+                                {
+                                    actions.break_apart_selection = true;
+                                }
+                            });
+                        }
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(lang.t("Shape Style", "Estilo de forma"))
@@ -715,16 +1092,29 @@ impl InspectorPanel {
                         let mut stroke_width_changed = false;
                         let mut stroke_cap_changed = false;
                         let mut stroke_join_changed = false;
+                        let mut stroke_dash_changed = false;
+                        let mut stroke_profile_changed = false;
                         let mut reset_all_segments = false;
                         let mut swapped_fill_stroke = false;
                         let mut segment_edit_target: Option<(usize, Option<ColorRef>)> = None;
 
-                        // Fill toggle + straight-alpha color picker + Swap button
+                        // Fill toggle + Solid/Linear/Radial selector + Swap button
                         let mut has_fill = new_fill.is_some();
                         ui.horizontal(|ui| {
                             if ui.checkbox(&mut has_fill, lang.t("Fill", "Relleno")).changed() {
-                                new_fill = has_fill
-                                    .then_some(FillStyle::Solid(tools.settings.fill_color));
+                                new_fill = has_fill.then(|| {
+                                    let bb = shape.path.to_kurbo().bounding_box();
+                                    let stage_bb = kurbo::Rect::new(
+                                        0.0,
+                                        0.0,
+                                        f64::from(project.settings.width),
+                                        f64::from(project.settings.height),
+                                    );
+                                    tools
+                                        .settings
+                                        .build_fill_for_bounds(bb, stage_bb)
+                                        .unwrap_or(FillStyle::Solid(tools.settings.fill_color))
+                                });
                                 tools.settings.use_fill = has_fill;
                                 fill_changed = true;
                             }
@@ -784,6 +1174,96 @@ impl InspectorPanel {
                                 }
                             });
                         });
+
+                        if has_fill {
+                            let cur_kind = match &new_fill {
+                                Some(FillStyle::LinearGradient { .. }) => FillKind::LinearGradient,
+                                Some(FillStyle::RadialGradient { .. }) => FillKind::RadialGradient,
+                                _ => FillKind::Solid,
+                            };
+                            let mut next_kind = cur_kind;
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut next_kind, FillKind::Solid, lang.t("Solid", "Sólido"));
+                                ui.selectable_value(&mut next_kind, FillKind::LinearGradient, lang.t("Linear", "Lineal"));
+                                ui.selectable_value(&mut next_kind, FillKind::RadialGradient, lang.t("Radial", "Radial"));
+                            });
+                            if next_kind != cur_kind {
+                                let bb = shape.path.to_kurbo().bounding_box();
+                                let existing_stops = match &new_fill {
+                                    Some(FillStyle::LinearGradient { stops, .. })
+                                    | Some(FillStyle::RadialGradient { stops, .. })
+                                        if stops.len() >= 2 =>
+                                    {
+                                        stops.clone()
+                                    }
+                                    Some(FillStyle::Solid(c)) => vec![
+                                        GradientStop { offset: 0.0, color: *c },
+                                        GradientStop {
+                                            offset: 1.0,
+                                            color: ColorRef::Literal(ColorRgba8::new(0x3A, 0x5B, 0xA0, 255)),
+                                        },
+                                    ],
+                                    _ => tools.settings.gradient_stops.clone(),
+                                };
+                                let existing_extend = match &new_fill {
+                                    Some(FillStyle::LinearGradient { extend, .. })
+                                    | Some(FillStyle::RadialGradient { extend, .. }) => *extend,
+                                    _ => tools.settings.gradient_extend,
+                                };
+                                new_fill = Some(match next_kind {
+                                    FillKind::Solid => FillStyle::Solid(
+                                        existing_stops
+                                            .first()
+                                            .map(|s| s.color)
+                                            .unwrap_or(tools.settings.fill_color),
+                                    ),
+                                    FillKind::LinearGradient => {
+                                        let mid_y = (bb.y0 + bb.y1) * 0.5;
+                                        FillStyle::LinearGradient {
+                                            start: [bb.x0, mid_y],
+                                            end: [bb.x1.max(bb.x0 + 16.0), mid_y],
+                                            stops: existing_stops,
+                                            extend: existing_extend,
+                                        }
+                                    }
+                                    FillKind::RadialGradient => FillStyle::RadialGradient {
+                                        center: [(bb.x0 + bb.x1) * 0.5, (bb.y0 + bb.y1) * 0.5],
+                                        radius: (bb.width().max(bb.height()) * 0.5).max(16.0),
+                                        focal_point: None,
+                                        stops: existing_stops,
+                                        extend: existing_extend,
+                                    },
+                                });
+                                tools.settings.fill_kind = next_kind;
+                                fill_changed = true;
+                            }
+                            match &mut new_fill {
+                                Some(FillStyle::LinearGradient { stops, extend, .. })
+                                | Some(FillStyle::RadialGradient { stops, extend, .. }) => {
+                                    if paint_gradient_editor(
+                                        ui,
+                                        tokens,
+                                        lang,
+                                        ("sel_grad", group.id, shape.id),
+                                        stops,
+                                        extend,
+                                        &project.library.swatches,
+                                        &used_colors,
+                                    ) {
+                                        tools.settings.gradient_stops = stops.clone();
+                                        tools.settings.gradient_extend = *extend;
+                                        fill_changed = true;
+                                    }
+                                    if ui
+                                        .small_button(lang.t("Edit handles (F)", "Editar tiradores (F)"))
+                                        .clicked()
+                                    {
+                                        tools.active_tool = ToolKind::GradientTransform;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
 
                         // Stroke toggle + straight-alpha color picker + width presets/slider + cap/join
                         let mut has_stroke = new_stroke.is_some();
@@ -922,6 +1402,20 @@ impl InspectorPanel {
                             if paint_join_selector(ui, tokens, lang, &mut st.join) {
                                 tools.settings.stroke_join = st.join;
                                 stroke_join_changed = true;
+                            }
+                            if paint_dash_presets(ui, tokens, lang, &mut st.dash_pattern) {
+                                tools.settings.stroke_dash_pattern = st.dash_pattern.clone();
+                                stroke_dash_changed = true;
+                            }
+                            if paint_width_profile_presets(ui, tokens, lang, &mut st.width_profile) {
+                                tools.settings.stroke_width_profile = st.width_profile.clone();
+                                stroke_profile_changed = true;
+                            }
+                            if ui
+                                .small_button(lang.t("Width Tool (U)", "Herramienta de Anchura (U)"))
+                                .clicked()
+                            {
+                                tools.active_tool = ToolKind::WidthTool;
                             }
 
                             // Per-Segment Stroke Color Editor
@@ -1223,6 +1717,8 @@ impl InspectorPanel {
                             || stroke_width_changed
                             || stroke_cap_changed
                             || stroke_join_changed
+                            || stroke_dash_changed
+                            || stroke_profile_changed
                             || reset_all_segments;
 
                         if (fill_changed || any_bulk_stroke_edit || swapped_fill_stroke)
@@ -1284,6 +1780,12 @@ impl InspectorPanel {
                                             }
                                             if stroke_join_changed {
                                                 st.join = proto.join;
+                                            }
+                                            if stroke_dash_changed {
+                                                st.dash_pattern = proto.dash_pattern.clone();
+                                            }
+                                            if stroke_profile_changed {
+                                                st.width_profile = proto.width_profile.clone();
                                             }
                                             if reset_all_segments {
                                                 st.clear_all_segment_colors();
@@ -1422,6 +1924,17 @@ impl InspectorPanel {
                         }
                         ui.horizontal(|ui| {
                             if ui
+                                .small_button(lang.t("Edit Symbol", "Editar Símbolo"))
+                                .on_hover_text(lang.t(
+                                    "Opens this symbol for in-place editing (Esc to exit)",
+                                    "Abre este símbolo para editarlo in situ (Esc para salir)",
+                                ))
+                                .clicked()
+                            {
+                                actions.edit_symbol_in_place =
+                                    Some((sym_inst.symbol_id, sym_inst.transform));
+                            }
+                            if ui
                                 .small_button(lang.t("Break Apart (Ctrl+B)", "Romper (Ctrl+B)"))
                                 .on_hover_text(lang.t(
                                     "Decomposes the instance into editable vector shapes",
@@ -1499,6 +2012,231 @@ impl InspectorPanel {
                         {
                             inst.playback = playback;
                             inst.first_frame = first_frame;
+                        }
+
+                        // Color Effects & Blend Mode (Animate parity)
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(lang.t("Color Effect & Blend", "Efecto de Color y Fusión"))
+                                .size(11.0)
+                                .color(tokens.text_secondary),
+                        );
+                        let mut new_effect = sym_inst.color_effect;
+                        let mut new_blend = sym_inst.blend_mode;
+                        let mut opacity_pct = (new_effect.alpha.clamp(0.0, 1.0) * 100.0).round();
+                        let mut brightness_pct =
+                            (new_effect.brightness.clamp(-1.0, 1.0) * 100.0).round();
+                        let mut tint_pct = (new_effect.tint_amount.clamp(0.0, 1.0) * 100.0).round();
+                        let mut app_changed = false;
+
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut opacity_pct, 0.0..=100.0)
+                                    .suffix("%")
+                                    .text(lang.t("Opacity", "Opacidad")),
+                            )
+                            .changed()
+                        {
+                            new_effect.alpha = opacity_pct / 100.0;
+                            app_changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut brightness_pct, -100.0..=100.0)
+                                    .suffix("%")
+                                    .text(lang.t("Brightness", "Brillo")),
+                            )
+                            .changed()
+                        {
+                            new_effect.brightness = brightness_pct / 100.0;
+                            app_changed = true;
+                        }
+                        let mut has_tint = new_effect.tint_color.is_some();
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut has_tint, lang.t("Tint", "Tinte")).changed() {
+                                new_effect.tint_color =
+                                    has_tint.then_some(tools.settings.fill_color);
+                                if has_tint && new_effect.tint_amount <= 0.0 {
+                                    new_effect.tint_amount = 0.5;
+                                    tint_pct = 50.0;
+                                }
+                                app_changed = true;
+                            }
+                            if let Some(ref mut tint_ref) = new_effect.tint_color
+                                && color_ref_picker(
+                                    ui,
+                                    lang,
+                                    ("sym_tint", sym_inst.id),
+                                    "",
+                                    tint_ref,
+                                    &project.library.swatches,
+                                    &used_colors,
+                                    true,
+                                )
+                            {
+                                app_changed = true;
+                            }
+                        });
+                        if has_tint
+                            && ui
+                                .add(
+                                    egui::Slider::new(&mut tint_pct, 0.0..=100.0)
+                                        .suffix("%")
+                                        .text(lang.t("Tint %", "Tinte %")),
+                                )
+                                .changed()
+                        {
+                            new_effect.tint_amount = tint_pct / 100.0;
+                            app_changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(lang.t("Blend:", "Fusión:"));
+                            egui::ComboBox::from_id_salt(("sym_blend", sym_inst.id))
+                                .selected_text(format!("{new_blend:?}"))
+                                .show_ui(ui, |ui| {
+                                    for mode in [
+                                        BlendMode::Normal,
+                                        BlendMode::Multiply,
+                                        BlendMode::Screen,
+                                        BlendMode::Add,
+                                        BlendMode::Overlay,
+                                        BlendMode::Darken,
+                                        BlendMode::Lighten,
+                                    ] {
+                                        if ui
+                                            .selectable_label(new_blend == mode, format!("{mode:?}"))
+                                            .clicked()
+                                        {
+                                            new_blend = mode;
+                                            app_changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                        if app_changed
+                            && let Some((scene_id, layer_id)) =
+                                scene_layer_ids(project, scene_idx, layer_idx)
+                        {
+                            let cmd = UpdateElementAppearanceCommand::new(
+                                scene_id,
+                                layer_id,
+                                current_frame,
+                                primary_id,
+                                new_effect,
+                                new_blend,
+                            );
+                            let _ = history.execute(Box::new(cmd), project);
+                        }
+                    }
+
+                    if let DisplayElement::Text(text_el) = &el {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(lang.t("Text Element", "Elemento de Texto"))
+                                .size(11.0)
+                                .color(tokens.text_secondary),
+                        );
+                        let mut updated = text_el.clone();
+                        let mut text_changed = false;
+                        if ui
+                            .add(egui::TextEdit::multiline(&mut updated.text).desired_rows(2))
+                            .changed()
+                        {
+                            text_changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(lang.t("Font:", "Fuente:"));
+                            if ui.text_edit_singleline(&mut updated.font_family).changed() {
+                                text_changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            for preset in ["Sans", "Serif", "Monospace"] {
+                                if ui
+                                    .selectable_label(
+                                        updated.font_family.eq_ignore_ascii_case(preset),
+                                        preset,
+                                    )
+                                    .clicked()
+                                {
+                                    updated.font_family = preset.to_string();
+                                    text_changed = true;
+                                }
+                            }
+                        });
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut updated.font_size, 6.0..=240.0)
+                                    .text(lang.t("Size", "Tamaño")),
+                            )
+                            .changed()
+                        {
+                            text_changed = true;
+                        }
+                        if color_ref_picker(
+                            ui,
+                            lang,
+                            ("sel_text_col", text_el.id),
+                            lang.t("Color", "Color"),
+                            &mut updated.color,
+                            &project.library.swatches,
+                            &used_colors,
+                            true,
+                        ) {
+                            text_changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(lang.t("Align:", "Alineación:"));
+                            for (mode, lbl) in [
+                                (TextAlignment::Left, "L"),
+                                (TextAlignment::Center, "C"),
+                                (TextAlignment::Right, "R"),
+                            ] {
+                                if ui
+                                    .selectable_label(updated.alignment == mode, lbl)
+                                    .clicked()
+                                    && updated.alignment != mode
+                                {
+                                    updated.alignment = mode;
+                                    text_changed = true;
+                                }
+                            }
+                        });
+                        let mut has_wrap = updated.max_width.is_some();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(&mut has_wrap, lang.t("Wrap width", "Ancho ajuste"))
+                                .changed()
+                            {
+                                updated.max_width = has_wrap.then_some(320.0);
+                                text_changed = true;
+                            }
+                            if let Some(ref mut mw) = updated.max_width
+                                && ui
+                                    .add(egui::DragValue::new(mw).range(20.0..=2000.0).speed(4.0))
+                                    .changed()
+                            {
+                                text_changed = true;
+                            }
+                        });
+                        if ui
+                            .small_button(lang.t("Break Apart (Ctrl+B)", "Romper en curvas (Ctrl+B)"))
+                            .clicked()
+                        {
+                            actions.break_apart_selection = true;
+                        }
+                        if text_changed
+                            && let Some((scene_id, layer_id)) =
+                                scene_layer_ids(project, scene_idx, layer_idx)
+                        {
+                            let cmd = UpdateTextElementCommand::new(
+                                scene_id,
+                                layer_id,
+                                current_frame,
+                                primary_id,
+                                updated,
+                            );
+                            let _ = history.execute(Box::new(cmd), project);
                         }
                     }
 
@@ -1629,13 +2367,35 @@ impl InspectorPanel {
             |ui| {
                 let shows_colors = matches!(
                     tools.active_tool,
-                    ToolKind::Pencil
+                    ToolKind::Pen
+                        | ToolKind::Pencil
                         | ToolKind::Brush
                         | ToolKind::Line
                         | ToolKind::Oval
                         | ToolKind::Rectangle
+                        | ToolKind::Polystar
+                        | ToolKind::InkBottle
                 ) || (tools.active_tool == ToolKind::Selection && !has_selected_vector);
                 if shows_colors {
+                    if matches!(
+                        tools.active_tool,
+                        ToolKind::Pen
+                            | ToolKind::Pencil
+                            | ToolKind::Brush
+                            | ToolKind::Line
+                            | ToolKind::Oval
+                            | ToolKind::Rectangle
+                            | ToolKind::Polystar
+                    ) {
+                        ui.checkbox(
+                            &mut tools.settings.object_drawing,
+                            lang.t("Object Drawing (J)", "Dibujo de Objetos (J)"),
+                        )
+                        .on_hover_text(lang.t(
+                            "Off = Merge Drawing (Animate default: shapes fuse/cut/split). On = isolated objects.",
+                            "Desactivado = Dibujo Combinado (por defecto en Animate: las formas se fusionan/cortan/dividen). Activado = objetos aislados.",
+                        ));
+                    }
                     if has_selected_vector {
                         ui.label(
                             RichText::new(lang.t(
@@ -1819,21 +2579,67 @@ impl InspectorPanel {
                         {
                             paint_join_selector(ui, tokens, lang, &mut tools.settings.stroke_join);
                         }
+                        paint_dash_presets(
+                            ui,
+                            tokens,
+                            lang,
+                            &mut tools.settings.stroke_dash_pattern,
+                        );
+                        paint_width_profile_presets(
+                            ui,
+                            tokens,
+                            lang,
+                            &mut tools.settings.stroke_width_profile,
+                        );
                     }
                 }
 
                 match tools.active_tool {
                     ToolKind::PaintBucket => {
-                        color_ref_picker(
-                            ui,
-                            lang,
-                            "tool_bucket_fill",
-                            lang.t("Fill", "Relleno"),
-                            &mut tools.settings.fill_color,
-                            &project.library.swatches,
-                            &used_colors,
-                            true,
-                        );
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut tools.settings.fill_kind,
+                                FillKind::Solid,
+                                lang.t("Solid", "Sólido"),
+                            );
+                            ui.selectable_value(
+                                &mut tools.settings.fill_kind,
+                                FillKind::LinearGradient,
+                                lang.t("Linear", "Lineal"),
+                            );
+                            ui.selectable_value(
+                                &mut tools.settings.fill_kind,
+                                FillKind::RadialGradient,
+                                lang.t("Radial", "Radial"),
+                            );
+                        });
+                        if tools.settings.fill_kind == FillKind::Solid {
+                            color_ref_picker(
+                                ui,
+                                lang,
+                                "tool_bucket_fill",
+                                lang.t("Fill", "Relleno"),
+                                &mut tools.settings.fill_color,
+                                &project.library.swatches,
+                                &used_colors,
+                                true,
+                            );
+                        } else {
+                            paint_gradient_editor(
+                                ui,
+                                tokens,
+                                lang,
+                                "tool_bucket_grad",
+                                &mut tools.settings.gradient_stops,
+                                &mut tools.settings.gradient_extend,
+                                &project.library.swatches,
+                                &used_colors,
+                            );
+                            ui.checkbox(
+                                &mut tools.settings.lock_fill,
+                                lang.t("Lock Fill (stage coords)", "Bloquear Relleno (escenario)"),
+                            );
+                        }
                         paint_quick_swatch_strip(
                             ui,
                             tokens,
@@ -1889,6 +2695,83 @@ impl InspectorPanel {
                         );
                     }
                     ToolKind::Brush => {
+                        ui.label(
+                            RichText::new(lang.t("Paint mode", "Modo de pintado"))
+                                .size(11.0)
+                                .color(tokens.text_secondary),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for (mode, en, es) in [
+                                (BrushPaintMode::Normal, "Normal", "Normal"),
+                                (BrushPaintMode::Behind, "Behind", "Detrás"),
+                                (BrushPaintMode::Fills, "Fills", "Rellenos"),
+                                (BrushPaintMode::Selection, "Selection", "Selección"),
+                                (BrushPaintMode::Inside, "Inside", "Interior"),
+                            ] {
+                                ui.selectable_value(
+                                    &mut tools.settings.brush_paint_mode,
+                                    mode,
+                                    lang.t(en, es),
+                                );
+                            }
+                        });
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(lang.t("Tip shape", "Punta"))
+                                .size(11.0)
+                                .color(tokens.text_secondary),
+                        );
+                        ui.horizontal(|ui| {
+                            let is_circle =
+                                matches!(tools.settings.brush_config.tip_shape, BrushTipShape::Circle);
+                            let is_calli = matches!(
+                                tools.settings.brush_config.tip_shape,
+                                BrushTipShape::Calligraphic { .. }
+                            );
+                            let is_square =
+                                matches!(tools.settings.brush_config.tip_shape, BrushTipShape::Square);
+                            if ui
+                                .selectable_label(is_circle, lang.t("Round", "Redonda"))
+                                .clicked()
+                            {
+                                tools.settings.brush_config.tip_shape = BrushTipShape::Circle;
+                            }
+                            if ui
+                                .selectable_label(is_calli, lang.t("Calligraphic", "Caligráfica"))
+                                .clicked()
+                                && !is_calli
+                            {
+                                tools.settings.brush_config.tip_shape =
+                                    BrushTipShape::calligraphic_default();
+                            }
+                            if ui
+                                .selectable_label(is_square, lang.t("Square", "Cuadrada"))
+                                .clicked()
+                            {
+                                tools.settings.brush_config.tip_shape = BrushTipShape::Square;
+                            }
+                        });
+                        if let BrushTipShape::Calligraphic {
+                            ref mut angle_rad,
+                            ref mut roundness,
+                        } = tools.settings.brush_config.tip_shape
+                        {
+                            let mut deg = angle_rad.to_degrees();
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut deg, -90.0..=90.0)
+                                        .suffix("°")
+                                        .text(lang.t("Nib angle", "Ángulo")),
+                                )
+                                .changed()
+                            {
+                                *angle_rad = deg.to_radians();
+                            }
+                            ui.add(
+                                egui::Slider::new(roundness, 0.15..=1.0)
+                                    .text(lang.t("Roundness", "Redondez")),
+                            );
+                        }
                         ui.add(
                             egui::Slider::new(&mut tools.settings.brush_config.min_width, 0.5..=24.0)
                                 .text(lang.t("Min width", "Ancho mín.")),
@@ -1897,15 +2780,224 @@ impl InspectorPanel {
                             egui::Slider::new(&mut tools.settings.brush_config.max_width, 1.0..=64.0)
                                 .text(lang.t("Max width", "Ancho máx.")),
                         );
+                        ui.add(
+                            egui::Slider::new(&mut tools.settings.brush_config.smoothing, 0.0..=0.95)
+                                .text(lang.t("Stabilizer", "Estabilizador")),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut tools.settings.brush_config.lazy_radius, 0.0..=40.0)
+                                .text(lang.t("Lazy radius", "Radio lazo")),
+                        );
+                        ui.checkbox(
+                            &mut tools.settings.brush_config.lock_size_to_zoom,
+                            lang.t("Lock size to zoom", "Tamaño relativo al zoom"),
+                        );
+                        ui.checkbox(
+                            &mut tools.settings.brush_config.clean_self_intersections,
+                            lang.t("Clean self-intersections", "Limpiar auto-intersecciones"),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(if tools.tablet.has_hardware_pressure() {
+                                lang.t("Pressure (stylus detected)", "Presión (lápiz detectado)")
+                            } else {
+                                lang.t("Pressure & tablet", "Presión y tableta")
+                            })
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                        ui.checkbox(
+                            &mut tools.settings.tablet_settings.use_pressure,
+                            lang.t("Use pressure", "Usar presión"),
+                        );
+                        if tools.settings.tablet_settings.use_pressure {
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(
+                                    &mut tools.settings.tablet_settings.pressure_curve,
+                                    PressureCurve::Soft,
+                                    lang.t("Soft", "Suave"),
+                                );
+                                ui.selectable_value(
+                                    &mut tools.settings.tablet_settings.pressure_curve,
+                                    PressureCurve::Linear,
+                                    lang.t("Linear", "Lineal"),
+                                );
+                                ui.selectable_value(
+                                    &mut tools.settings.tablet_settings.pressure_curve,
+                                    PressureCurve::Firm,
+                                    lang.t("Firm", "Firme"),
+                                );
+                            });
+                            ui.checkbox(
+                                &mut tools.settings.tablet_settings.mouse_velocity_pressure,
+                                lang.t("Mouse velocity fallback", "Simular con velocidad"),
+                            );
+                            ui.checkbox(
+                                &mut tools.settings.tablet_settings.use_tilt,
+                                lang.t("Tilt controls nib angle", "Inclinación controla ángulo"),
+                            );
+                        }
                     }
                     ToolKind::Rectangle => {
+                        ui.checkbox(
+                            &mut tools.settings.rect_lock_corners,
+                            lang.t("Lock corners", "Bloquear esquinas"),
+                        );
+                        if tools.settings.rect_lock_corners {
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut tools.settings.rect_corner_radius,
+                                        0.0..=64.0,
+                                    )
+                                    .text(lang.t("Corner radius", "Radio esquina")),
+                                )
+                                .changed()
+                            {
+                                tools.settings.rect_corner_radii =
+                                    [tools.settings.rect_corner_radius; 4];
+                            }
+                        } else {
+                            egui::Grid::new("rect_corner_radii_grid")
+                                .num_columns(2)
+                                .spacing([6.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut tools.settings.rect_corner_radii[0])
+                                            .range(0.0..=120.0)
+                                            .prefix("TL: "),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut tools.settings.rect_corner_radii[1])
+                                            .range(0.0..=120.0)
+                                            .prefix("TR: "),
+                                    );
+                                    ui.end_row();
+                                    ui.add(
+                                        egui::DragValue::new(&mut tools.settings.rect_corner_radii[3])
+                                            .range(0.0..=120.0)
+                                            .prefix("BL: "),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut tools.settings.rect_corner_radii[2])
+                                            .range(0.0..=120.0)
+                                            .prefix("BR: "),
+                                    );
+                                    ui.end_row();
+                                });
+                        }
+                    }
+                    ToolKind::Oval => {
                         ui.add(
-                            egui::Slider::new(&mut tools.settings.rect_corner_radius, 0.0..=64.0)
-                                .text(lang.t("Corner radius", "Radio esquina")),
+                            egui::Slider::new(&mut tools.settings.oval_start_angle_deg, 0.0..=360.0)
+                                .suffix("°")
+                                .text(lang.t("Start angle", "Ángulo inicio")),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut tools.settings.oval_end_angle_deg, 0.0..=360.0)
+                                .suffix("°")
+                                .text(lang.t("End angle", "Ángulo fin")),
+                        );
+                        let mut inner_pct = (tools.settings.oval_inner_radius * 100.0).round();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut inner_pct, 0.0..=95.0)
+                                    .suffix("%")
+                                    .text(lang.t("Inner radius", "Radio interior")),
+                            )
+                            .changed()
+                        {
+                            tools.settings.oval_inner_radius = inner_pct / 100.0;
+                        }
+                        if ui.small_button(lang.t("Reset", "Restablecer")).clicked() {
+                            tools.settings.oval_start_angle_deg = 0.0;
+                            tools.settings.oval_end_angle_deg = 360.0;
+                            tools.settings.oval_inner_radius = 0.0;
+                        }
+                    }
+                    ToolKind::Polystar => {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut tools.settings.polystar.style,
+                                PolystarStyle::Polygon,
+                                lang.t("Polygon", "Polígono"),
+                            );
+                            ui.selectable_value(
+                                &mut tools.settings.polystar.style,
+                                PolystarStyle::Star,
+                                lang.t("Star", "Estrella"),
+                            );
+                        });
+                        ui.add(
+                            egui::Slider::new(&mut tools.settings.polystar.sides, 3..=32)
+                                .text(lang.t("Sides", "Lados")),
+                        );
+                        if tools.settings.polystar.style == PolystarStyle::Star {
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut tools.settings.polystar.star_point_size,
+                                    0.05..=0.95,
+                                )
+                                .text(lang.t("Point size", "Puntas")),
+                            );
+                        }
+                    }
+                    ToolKind::Text => {
+                        ui.horizontal(|ui| {
+                            ui.label(lang.t("Font:", "Fuente:"));
+                            ui.text_edit_singleline(&mut tools.settings.text_font_family);
+                        });
+                        ui.horizontal(|ui| {
+                            for preset in ["Sans", "Serif", "Monospace"] {
+                                if ui
+                                    .selectable_label(
+                                        tools
+                                            .settings
+                                            .text_font_family
+                                            .eq_ignore_ascii_case(preset),
+                                        preset,
+                                    )
+                                    .clicked()
+                                {
+                                    tools.settings.text_font_family = preset.to_string();
+                                }
+                            }
+                        });
+                        ui.add(
+                            egui::Slider::new(&mut tools.settings.text_font_size, 8.0..=200.0)
+                                .text(lang.t("Size", "Tamaño")),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(lang.t("Align:", "Alineación:"));
+                            ui.selectable_value(
+                                &mut tools.settings.text_alignment,
+                                TextAlignment::Left,
+                                "L",
+                            );
+                            ui.selectable_value(
+                                &mut tools.settings.text_alignment,
+                                TextAlignment::Center,
+                                "C",
+                            );
+                            ui.selectable_value(
+                                &mut tools.settings.text_alignment,
+                                TextAlignment::Right,
+                                "R",
+                            );
+                        });
+                        color_ref_picker(
+                            ui,
+                            lang,
+                            "tool_text_fill",
+                            lang.t("Color", "Color"),
+                            &mut tools.settings.fill_color,
+                            &project.library.swatches,
+                            &used_colors,
+                            true,
                         );
                     }
                     ToolKind::Eraser => {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.selectable_value(
                                 &mut tools.settings.eraser_mode,
                                 EraserMode::Normal,
@@ -1921,6 +3013,16 @@ impl InspectorPanel {
                                 EraserMode::StrokesOnly,
                                 lang.t("Strokes", "Trazos"),
                             );
+                            ui.selectable_value(
+                                &mut tools.settings.eraser_mode,
+                                EraserMode::SelectedFillsOnly,
+                                lang.t("Selected fills", "Rell. sel."),
+                            );
+                            ui.selectable_value(
+                                &mut tools.settings.eraser_mode,
+                                EraserMode::Inside,
+                                lang.t("Inside", "Interior"),
+                            );
                         });
                         ui.add(
                             egui::Slider::new(&mut tools.settings.eraser_radius, 2.0..=64.0)
@@ -1930,18 +3032,196 @@ impl InspectorPanel {
                     ToolKind::Selection => {
                         ui.label(
                             RichText::new(lang.t(
-                                "Click or drag to select and move whole objects. Use Subselection (A) to edit paths and vertices.",
-                                "Haz clic o arrastra para seleccionar y mover objetos completos. Usa Subselección (A) para editar trazos y vértices.",
+                                "Drag unselected edges or vertices to reshape directly (Animate-style). Click to select, drag selected objects to move.",
+                                "Arrastra bordes o vértices no seleccionados para deformar directamente (estilo Animate). Clic para seleccionar, arrastra objetos seleccionados para moverlos.",
                             ))
                             .size(11.0)
                             .color(tokens.text_secondary),
                         );
                     }
                     ToolKind::Subselection => {
+                        if !tools.selected_nodes.is_empty() {
+                            ui.label(
+                                RichText::new(match lang {
+                                    Language::English => {
+                                        format!("{} node(s) selected", tools.selected_nodes.len())
+                                    }
+                                    Language::Spanish => {
+                                        format!("{} nodo(s) seleccionado(s)", tools.selected_nodes.len())
+                                    }
+                                })
+                                .size(11.0)
+                                .color(tokens.accent),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                                for (mode, en, es) in [
+                                    (NodeCornerMode::Corner, "Corner", "Esquina"),
+                                    (NodeCornerMode::Smooth, "Smooth", "Suave"),
+                                    (NodeCornerMode::Symmetric, "Symmetric", "Simétrico"),
+                                ] {
+                                    if ui.small_button(lang.t(en, es)).clicked() {
+                                        tools.convert_selected_nodes(
+                                            mode, project, history, scene_idx, layer_idx, current_frame,
+                                        );
+                                    }
+                                }
+                                if ui
+                                    .small_button(lang.t("Delete Nodes", "Borrar nodos"))
+                                    .clicked()
+                                {
+                                    tools.delete_selected_nodes(
+                                        project, history, scene_idx, layer_idx, current_frame,
+                                    );
+                                }
+                            });
+                        }
                         ui.label(
                             RichText::new(lang.t(
-                                "Drag anchors or Bézier handles, or pull any line segment to curve it.",
-                                "Arrastra nodos o manejadores Bézier, o tira de cualquier línea para curvarla.",
+                                "Drag anchors/handles (Alt breaks tangent), marquee-select nodes, double-click anchor for corner↔smooth, or pull any segment to curve it.",
+                                "Arrastra nodos/manejadores (Alt rompe tangente), selecciona varios con marquesina, doble clic alterna esquina↔suave, o tira de un segmento para curvarlo.",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::Pen => {
+                        if tools.has_active_pen() {
+                            let ncount = tools.active_pen_node_count();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                if ui
+                                    .add_enabled(
+                                        ncount >= 2,
+                                        egui::Button::new(lang.t("Finish (Enter)", "Terminar (Enter)")).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = tools.finish_pen(
+                                        false, project, history, scene_idx, layer_idx, current_frame,
+                                    );
+                                }
+                                if ui
+                                    .add_enabled(
+                                        ncount >= 2,
+                                        egui::Button::new(lang.t("Close", "Cerrar")).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = tools.finish_pen(
+                                        true, project, history, scene_idx, layer_idx, current_frame,
+                                    );
+                                }
+                                if ui.small_button(lang.t("Undo pt", "Quitar pto")).clicked() {
+                                    tools.pop_pen_node();
+                                }
+                                if ui.small_button(lang.t("Cancel", "Cancelar")).clicked() {
+                                    tools.cancel_pen();
+                                }
+                            });
+                        }
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Click for corner, click+drag for smooth Bézier (Alt breaks tangent). Click existing segment to add node, or anchor to delete.",
+                                "Clic = esquina, clic+arrastrar = curva suave (Alt rompe tangente). Clic en segmento añade nodo; en ancla lo borra.",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::Lasso => {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut tools.settings.lasso_mode,
+                                LassoMode::Freehand,
+                                lang.t("Freehand", "Mano alzada"),
+                            );
+                            ui.selectable_value(
+                                &mut tools.settings.lasso_mode,
+                                LassoMode::Polygon,
+                                lang.t("Polygon", "Poligonal"),
+                            );
+                        });
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Draw a freehand or polygonal loop around objects to select them (Shift adds to selection).",
+                                "Traza un lazo libre o poligonal alrededor de los objetos para seleccionarlos (Shift suma).",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::Eyedropper => {
+                        ui.checkbox(
+                            &mut tools.settings.eyedropper_auto_switch_bucket,
+                            lang.t("Switch to Paint Bucket after fill", "Cambiar a Bote al muestrear relleno"),
+                        );
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Click any shape on the Stage to sample its fill, stroke color, width, cap and join.",
+                                "Haz clic en una forma para copiar su relleno, color de trazo, grosor, remate y unión.",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::InkBottle => {
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Click any vector shape to apply the current stroke style without changing its fill.",
+                                "Haz clic en una forma vectorial para aplicar el trazo actual sin alterar su relleno.",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::GradientTransform => {
+                        ui.checkbox(
+                            &mut tools.settings.lock_fill,
+                            lang.t("Lock Fill (stage coords)", "Bloquear Relleno (escenario)"),
+                        );
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Select a shape with a gradient fill and drag its Start/End or Center/Radius handles on the Stage.",
+                                "Selecciona una forma con degradado y arrastra sus tiradores de Inicio/Fin o Centro/Radio en el escenario.",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::WidthTool => {
+                        paint_width_profile_presets(
+                            ui,
+                            tokens,
+                            lang,
+                            &mut tools.settings.stroke_width_profile,
+                        );
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Drag any stroke edge to widen or pinch it. Hold Alt to adjust one side asymmetrically.",
+                                "Arrastra cualquier borde del trazo para ensanchar o estrechar. Mantén Alt para ajustar un solo lado.",
+                            ))
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
+                    }
+                    ToolKind::FreeTransform => {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut tools.settings.free_transform_mode,
+                                FreeTransformMode::Standard,
+                                lang.t("Standard", "Estándar"),
+                            );
+                            ui.selectable_value(
+                                &mut tools.settings.free_transform_mode,
+                                FreeTransformMode::Envelope,
+                                lang.t("Envelope", "Envolvente"),
+                            );
+                        });
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Drag edges to skew, corners to scale (multi-select supported), or switch to Envelope to distort corners.",
+                                "Arrastra bordes para sesgar, esquinas para escalar (admite multiselección) o activa Envolvente para distorsionar esquinas.",
                             ))
                             .size(11.0)
                             .color(tokens.text_secondary),
@@ -2056,7 +3336,6 @@ impl InspectorPanel {
                                 .color(tokens.text_secondary),
                         );
                     }
-                    _ => {}
                 }
             },
         );
@@ -5164,4 +6443,198 @@ fn gap_close_label(size: GapCloseSize, lang: Language) -> &'static str {
         GapCloseSize::Medium => lang.t("Medium", "Medio"),
         GapCloseSize::Large => lang.t("Large", "Grande"),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_gradient_editor<Id: Hash + Copy + std::fmt::Debug>(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    lang: Language,
+    id_salt: Id,
+    stops: &mut Vec<GradientStop>,
+    extend: &mut GradientExtend,
+    swatches: &HashMap<ColorSwatchId, ColorSwatch>,
+    used_colors: &[ColorRgba8],
+) -> bool {
+    let mut changed = false;
+    // Preview strip
+    let strip_w = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(strip_w, 16.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let segments = 24usize;
+    let mut sorted = stops.clone();
+    sorted.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+    for i in 0..segments {
+        let t = (i as f32 + 0.5) / segments as f32;
+        let col = sample_gradient_stop_color(&sorted, t, swatches);
+        let x0 = rect.left() + (i as f32 / segments as f32) * rect.width();
+        let x1 = rect.left() + ((i + 1) as f32 / segments as f32) * rect.width();
+        painter.rect_filled(
+            Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom())),
+            CornerRadius::ZERO,
+            rgba8_to_color32(col),
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0, tokens.divider_color()),
+        StrokeKind::Inside,
+    );
+
+    // Stop rows
+    let mut remove_idx: Option<usize> = None;
+    let can_remove = stops.len() > 2;
+    for (idx, stop) in stops.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            let mut pct = (stop.offset.clamp(0.0, 1.0) * 100.0).round();
+            if ui
+                .add(egui::DragValue::new(&mut pct).range(0.0..=100.0).suffix("%"))
+                .changed()
+            {
+                stop.offset = pct / 100.0;
+                changed = true;
+            }
+            if color_ref_picker(
+                ui,
+                lang,
+                (id_salt, idx),
+                "",
+                &mut stop.color,
+                swatches,
+                used_colors,
+                true,
+            ) {
+                changed = true;
+            }
+            if can_remove && ui.small_button("×").clicked() {
+                remove_idx = Some(idx);
+            }
+        });
+    }
+    if let Some(i) = remove_idx {
+        stops.remove(i);
+        changed = true;
+    }
+
+    ui.horizontal(|ui| {
+        if ui.small_button(lang.t("+ Stop", "+ Parada")).clicked() {
+            let mid_col = sample_gradient_stop_color(&sorted, 0.5, swatches);
+            stops.push(GradientStop {
+                offset: 0.5,
+                color: ColorRef::Literal(mid_col),
+            });
+            stops.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+            changed = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            for (mode, label) in [
+                (GradientExtend::Reflect, lang.t("Ref", "Ref")),
+                (GradientExtend::Repeat, lang.t("Rep", "Rep")),
+                (GradientExtend::Pad, lang.t("Pad", "Pad")),
+            ] {
+                if ui.selectable_label(*extend == mode, label).clicked() && *extend != mode {
+                    *extend = mode;
+                    changed = true;
+                }
+            }
+        });
+    });
+
+    if changed {
+        stops.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    changed
+}
+
+fn sample_gradient_stop_color(
+    sorted_stops: &[GradientStop],
+    t: f32,
+    swatches: &HashMap<ColorSwatchId, ColorSwatch>,
+) -> ColorRgba8 {
+    let Some(first) = sorted_stops.first() else {
+        return ColorRgba8::WHITE;
+    };
+    if sorted_stops.len() == 1 || t <= first.offset {
+        return first.color.resolve(swatches);
+    }
+    let last = sorted_stops[sorted_stops.len() - 1].clone();
+    if t >= last.offset {
+        return last.color.resolve(swatches);
+    }
+    for pair in sorted_stops.windows(2) {
+        let a = &pair[0];
+        let b = &pair[1];
+        if t >= a.offset && t <= b.offset {
+            let span = (b.offset - a.offset).max(1e-6);
+            let u = ((t - a.offset) / span).clamp(0.0, 1.0);
+            let ca = a.color.resolve(swatches);
+            let cb = b.color.resolve(swatches);
+            let lerp = |x: u8, y: u8| -> u8 {
+                (f32::from(x) + (f32::from(y) - f32::from(x)) * u).round() as u8
+            };
+            return ColorRgba8::new(lerp(ca.r, cb.r), lerp(ca.g, cb.g), lerp(ca.b, cb.b), lerp(ca.a, cb.a));
+        }
+    }
+    last.color.resolve(swatches)
+}
+
+fn paint_dash_presets(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    lang: Language,
+    dash_pattern: &mut Vec<f64>,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(lang.t("Dash:", "Guiones:"))
+                .size(11.0)
+                .color(tokens.text_secondary),
+        );
+        let presets: [(&str, &[f64]); 4] = [
+            (lang.t("Solid", "Sólido"), &[]),
+            (lang.t("Dashed", "Discont."), &[12.0, 8.0]),
+            (lang.t("Dotted", "Puntos"), &[2.0, 6.0]),
+            (lang.t("Dash-Dot", "Guion-Punto"), &[14.0, 6.0, 2.0, 6.0]),
+        ];
+        for (label, pat) in presets {
+            let selected = dash_pattern.as_slice() == pat;
+            if ui.selectable_label(selected, label).clicked() && !selected {
+                *dash_pattern = pat.to_vec();
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn paint_width_profile_presets(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    lang: Language,
+    profile: &mut Vec<StrokeWidthPoint>,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(lang.t("Profile:", "Perfil:"))
+                .size(11.0)
+                .color(tokens.text_secondary),
+        );
+        let presets = [
+            (lang.t("Uniform", "Uniforme"), Vec::new()),
+            (lang.t("Spindle", "Huso"), StrokeStyle::profile_taper_both()),
+            (lang.t("Taper End", "Punta Fin"), StrokeStyle::profile_taper_end()),
+            (lang.t("Taper Start", "Punta Inicio"), StrokeStyle::profile_taper_start()),
+        ];
+        for (label, prof) in presets {
+            let selected = *profile == prof;
+            if ui.selectable_label(selected, label).clicked() && !selected {
+                *profile = prof;
+                changed = true;
+            }
+        }
+    });
+    changed
 }

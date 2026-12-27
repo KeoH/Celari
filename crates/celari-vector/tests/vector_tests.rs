@@ -133,6 +133,7 @@ fn brush_expansion_covers_variable_pressure_and_degenerates() {
         max_width: 20.0,
         arc_tolerance: 0.1,
         min_sample_distance: 0.5,
+        ..BrushConfig::default()
     };
 
     // Empty / zero-width / NaN
@@ -298,6 +299,7 @@ fn eraser_modes_split_strokes_and_clear_fills() {
         id: ElementId::new(),
         shapes: vec![make_shape(line, None, Some(black_stroke(4.0)))],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     }];
     let rep = erase_circle_from_groups(&mut groups, Point::new(50.0, 0.0), 10.0, EraserMode::Normal);
     assert_eq!(rep.shapes_split, 1);
@@ -307,7 +309,7 @@ fn eraser_modes_split_strokes_and_clear_fills() {
         assert_all_finite(&s.path.to_kurbo());
     }
 
-    // StrokesOnly vs FillsOnly on a shape with both fill and stroke
+    // StrokesOnly vs FillsOnly (carving a hole + full erase) on a shape with both fill and stroke
     let box_path = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap();
     let mut g_fill_only = vec![VectorGroup {
         id: ElementId::new(),
@@ -317,6 +319,7 @@ fn eraser_modes_split_strokes_and_clear_fills() {
             Some(black_stroke(4.0)),
         )],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     }];
     let rep_fill = erase_circle_from_groups(
         &mut g_fill_only,
@@ -324,9 +327,35 @@ fn eraser_modes_split_strokes_and_clear_fills() {
         10.0,
         EraserMode::FillsOnly,
     );
-    assert_eq!(rep_fill.fills_cleared, 1);
-    assert!(g_fill_only[0].shapes[0].fill.is_none());
-    assert!(g_fill_only[0].shapes[0].stroke.is_some());
+    assert_eq!(rep_fill.fills_carved, 1);
+    let carved_path = g_fill_only[0].shapes[0].path.to_kurbo();
+    assert_all_finite(&carved_path);
+    // Center point is carved out (even winding); corner remains filled (odd winding).
+    assert_eq!(carved_path.winding(Point::new(50.0, 50.0)) % 2, 0);
+    assert_ne!(carved_path.winding(Point::new(10.0, 10.0)) % 2, 0);
+    // Original stroke remains intact on top.
+    assert!(g_fill_only[0].shapes.iter().any(|s| s.stroke.is_some()));
+
+    // Full-cover erase clears fill completely while keeping the stroke.
+    let mut g_full_clear = vec![VectorGroup {
+        id: ElementId::new(),
+        shapes: vec![make_shape(
+            box_path.clone(),
+            Some(solid_red()),
+            Some(black_stroke(4.0)),
+        )],
+        transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
+    }];
+    let rep_clear = erase_circle_from_groups(
+        &mut g_full_clear,
+        Point::new(50.0, 50.0),
+        120.0,
+        EraserMode::FillsOnly,
+    );
+    assert_eq!(rep_clear.fills_cleared, 1);
+    assert!(g_full_clear[0].shapes[0].fill.is_none());
+    assert!(g_full_clear[0].shapes[0].stroke.is_some());
 
     let mut g_stroke_only = vec![VectorGroup {
         id: ElementId::new(),
@@ -336,6 +365,7 @@ fn eraser_modes_split_strokes_and_clear_fills() {
             Some(black_stroke(4.0)),
         )],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     }];
     let rep_stroke = erase_stroke_from_groups(
         &mut g_stroke_only,
@@ -378,6 +408,7 @@ fn paint_bucket_hits_topmost_closed_shape_and_stub_errors() {
             y: 20.0,
             ..Transform2D::IDENTITY
         },
+        is_drawing_object: false,
     }];
 
     // Inside both -> hits `top` (respecting translation (10, 20))
@@ -417,6 +448,7 @@ fn spatial_index_handles_10000_segments_quickly() {
         id: ElementId::new(),
         shapes,
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     }];
 
     let index = SpatialIndex::build(&groups);
@@ -547,6 +579,7 @@ proptest! {
             id: ElementId::new(),
             shapes: vec![make_shape(path, None, Some(black_stroke(3.0)))],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         }];
         let _ = erase_circle_from_groups(&mut groups, Point::new(ex, ey), radius, mode);
         for g in &groups {
@@ -575,6 +608,7 @@ fn paint_bucket_resolves_nearly_closed_pencil_loop() {
         id: ElementId::new(),
         shapes: vec![shape],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     }];
 
     // With GapCloseSize::None (2.5px) the 10px gap stays open.
@@ -611,6 +645,7 @@ fn paint_bucket_flood_fills_multi_stroke_enclosed_region_and_bridges_gaps() {
             id: ElementId::new(),
             shapes: vec![make_shape(p, None, Some(black_stroke(3.0)))],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         })
         .collect();
 
@@ -664,6 +699,7 @@ fn paint_bucket_does_not_create_spurious_bridges_on_interior_detail_strokes() {
             id: ElementId::new(),
             shapes: vec![make_shape(p, None, Some(black_stroke(3.0)))],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         })
         .collect();
 
@@ -718,6 +754,7 @@ fn paint_bucket_prunes_spurious_interior_bridges_when_real_outer_gap_exists() {
             id: ElementId::new(),
             shapes: vec![make_shape(p, None, Some(black_stroke(3.0)))],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         })
         .collect();
 
@@ -853,6 +890,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
                 Some(black_stroke(2.0)),
             )],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         },
         VectorGroup {
             id: ElementId::new(),
@@ -866,6 +904,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
                 y: 0.0,
                 ..Transform2D::IDENTITY
             },
+            is_drawing_object: false,
         },
         VectorGroup {
             id: ElementId::new(),
@@ -879,6 +918,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
                 y: 0.0,
                 ..Transform2D::IDENTITY
             },
+            is_drawing_object: false,
         },
         VectorGroup {
             id: ElementId::new(),
@@ -888,6 +928,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
                 Some(black_stroke(2.0)),
             )],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         },
     ];
     let rep = join_open_vector_groups(&square_groups, 10.0, false, Some(fill.clone()))
@@ -914,6 +955,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
                 fill_rule: FillRule::NonZero,
             }],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         },
         VectorGroup {
             id: ElementId::new(),
@@ -928,6 +970,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
                 fill_rule: FillRule::NonZero,
             }],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         },
     ];
     let lens_rep = join_open_vector_groups(&lens_groups, 5.0, false, Some(fill.clone()))
@@ -949,6 +992,7 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
             Some(black_stroke(2.0)),
         )],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     };
     let two_tris = vec![
         make_line(Point::new(0.0, 0.0), Point::new(50.0, 0.0)),
@@ -977,4 +1021,533 @@ fn path_join_groups_square_lens_multi_triangle_and_fallback() {
         far_rep.groups[0].shapes[0].path.elements[1],
         PathElement::LineTo([150.0, 0.0])
     );
+}
+
+#[test]
+fn boolean_ops_union_difference_intersection_xor_accuracy() {
+    use celari_vector::{BooleanOp, boolean_op, boolean_op_shapes};
+
+    let a = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap();
+    let b = rect_path(Rect::new(50.0, 0.0, 150.0, 100.0), 0.0).unwrap();
+
+    let u = boolean_op(&a, &b, BooleanOp::Union, FillRule::NonZero, 0.25, 0.4).unwrap();
+    assert_all_finite(&u);
+    assert_ne!(u.winding(Point::new(25.0, 50.0)) % 2, 0);
+    assert_ne!(u.winding(Point::new(75.0, 50.0)) % 2, 0);
+    assert_ne!(u.winding(Point::new(125.0, 50.0)) % 2, 0);
+
+    let d = boolean_op(&a, &b, BooleanOp::Difference, FillRule::NonZero, 0.25, 0.4).unwrap();
+    assert_all_finite(&d);
+    assert_ne!(d.winding(Point::new(25.0, 50.0)) % 2, 0);
+    assert_eq!(d.winding(Point::new(75.0, 50.0)) % 2, 0);
+
+    let inter = boolean_op(&a, &b, BooleanOp::Intersection, FillRule::NonZero, 0.25, 0.4).unwrap();
+    assert_all_finite(&inter);
+    assert_eq!(inter.winding(Point::new(25.0, 50.0)) % 2, 0);
+    assert_ne!(inter.winding(Point::new(75.0, 50.0)) % 2, 0);
+    assert_eq!(inter.winding(Point::new(125.0, 50.0)) % 2, 0);
+
+    let x = boolean_op(&a, &b, BooleanOp::Xor, FillRule::NonZero, 0.25, 0.4).unwrap();
+    assert_all_finite(&x);
+    assert_ne!(x.winding(Point::new(25.0, 50.0)) % 2, 0);
+    assert_eq!(x.winding(Point::new(75.0, 50.0)) % 2, 0);
+    assert_ne!(x.winding(Point::new(125.0, 50.0)) % 2, 0);
+
+    // Slicing a rectangle completely through the middle yields 2 separate shapes.
+    let blade = rect_path(Rect::new(40.0, -20.0, 60.0, 120.0), 0.0).unwrap();
+    let split = boolean_op_shapes(&a, &blade, BooleanOp::Difference, FillRule::NonZero, 0.25, 0.4)
+        .unwrap();
+    assert_eq!(split.len(), 2);
+}
+
+#[test]
+fn boolean_stroke_to_fill_and_offset_expand_inset() {
+    use celari_model::StrokeJoin;
+    use celari_vector::{offset_closed_path, stroke_to_fill_outline};
+
+    let line = line_path(Point::new(0.0, 50.0), Point::new(100.0, 50.0)).unwrap();
+    let outline = stroke_to_fill_outline(&line, &black_stroke(12.0), 0.25, 0.4).unwrap();
+    assert_all_finite(&outline);
+    let bb = outline.bounding_box();
+    assert!(bb.height() >= 11.0 && bb.height() <= 13.0);
+    assert_ne!(outline.winding(Point::new(50.0, 50.0)) % 2, 0);
+
+    let square = rect_path(Rect::new(20.0, 20.0, 80.0, 80.0), 0.0).unwrap();
+    let expanded = offset_closed_path(&square, 5.0, StrokeJoin::Miter, 0.25, 0.4).unwrap();
+    let inset = offset_closed_path(&square, -5.0, StrokeJoin::Miter, 0.25, 0.4).unwrap();
+    assert_all_finite(&expanded);
+    assert_all_finite(&inset);
+    assert!(expanded.bounding_box().width() > square.bounding_box().width() + 8.0);
+    assert!(inset.bounding_box().width() < square.bounding_box().width() - 8.0);
+}
+
+#[test]
+fn eraser_sculpts_brush_strokes_and_supports_selected_and_inside_modes() {
+    use celari_vector::erase_stroke_from_groups_with_selection;
+
+    let samples: Vec<BrushSample> = (0..=10)
+        .map(|i| BrushSample::new(i as f64 * 12.0, 50.0, 0.9))
+        .collect();
+    let brush_path = expand_brush_stroke(&samples, &BrushConfig::default());
+    let mut groups = vec![VectorGroup {
+        id: ElementId::new(),
+        shapes: vec![make_shape(brush_path, Some(solid_red()), None)],
+        transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
+    }];
+    let rep = erase_stroke_from_groups(
+        &mut groups,
+        &EraserStroke::new(vec![Point::new(60.0, 10.0), Point::new(60.0, 90.0)], 8.0),
+        EraserMode::Normal,
+    );
+    assert_eq!(rep.fills_carved, 1);
+    assert_eq!(rep.shapes_split, 1);
+    assert_eq!(groups[0].shapes.len(), 2);
+
+    // SelectedFillsOnly ignores unselected groups.
+    let g1_id = ElementId::new();
+    let g2_id = ElementId::new();
+    let r = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap();
+    let mut two_groups = vec![
+        VectorGroup {
+            id: g1_id,
+            shapes: vec![make_shape(r.clone(), Some(solid_red()), None)],
+            transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
+        },
+        VectorGroup {
+            id: g2_id,
+            shapes: vec![make_shape(r, Some(solid_red()), None)],
+            transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
+        },
+    ];
+    let rep_sel = erase_stroke_from_groups_with_selection(
+        &mut two_groups,
+        &EraserStroke::circle(Point::new(50.0, 50.0), 12.0),
+        EraserMode::SelectedFillsOnly,
+        &[g1_id],
+    );
+    assert_eq!(rep_sel.fills_carved, 1);
+    // g1 has hole at center; g2 is untouched (still filled at center).
+    assert_eq!(two_groups[0].shapes[0].path.to_kurbo().winding(Point::new(50.0, 50.0)) % 2, 0);
+    assert_ne!(two_groups[1].shapes[0].path.to_kurbo().winding(Point::new(50.0, 50.0)) % 2, 0);
+
+    // Inside mode only carves the topmost filled shape containing the starting point.
+    let r_left = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap();
+    let r_right = rect_path(Rect::new(80.0, 0.0, 180.0, 100.0), 0.0).unwrap();
+    let mut pair = vec![
+        VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![make_shape(r_left, Some(solid_red()), None)],
+            transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
+        },
+        VectorGroup {
+            id: ElementId::new(),
+            shapes: vec![make_shape(r_right, Some(solid_red()), None)],
+            transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
+        },
+    ];
+    let rep_in = erase_stroke_from_groups(
+        &mut pair,
+        &EraserStroke::new(vec![Point::new(20.0, 50.0), Point::new(150.0, 50.0)], 10.0),
+        EraserMode::Inside,
+    );
+    assert_eq!(rep_in.fills_carved, 1);
+    assert_ne!(pair[1].shapes[0].path.to_kurbo().winding(Point::new(150.0, 50.0)) % 2, 0);
+}
+
+#[test]
+fn path_ops_smooth_straighten_and_optimize() {
+    use celari_vector::{optimize_path, smooth_path, straighten_path};
+    use kurbo::ParamCurve;
+
+    // Jagged horizontal zigzag stroke
+    let mut zigzag = BezPath::new();
+    zigzag.move_to((0.0, 50.0));
+    for i in 1..=20 {
+        let y = if i % 2 == 0 { 44.0 } else { 56.0 };
+        zigzag.line_to((i as f64 * 10.0, y));
+    }
+    let smoothed = smooth_path(&zigzag, 0.8);
+    assert_all_finite(&smoothed);
+    // Endpoints pinned for open strokes.
+    assert!(smoothed.segments().next().unwrap().start().distance(Point::new(0.0, 50.0)) < 1e-4);
+
+    // Wobbly square straightened to clean lines
+    let mut wobbly = BezPath::new();
+    wobbly.move_to((0.0, 0.0));
+    wobbly.line_to((50.0, 1.5));
+    wobbly.line_to((100.0, 0.0));
+    wobbly.line_to((101.0, 50.0));
+    wobbly.line_to((100.0, 100.0));
+    wobbly.line_to((50.0, 99.0));
+    wobbly.line_to((0.0, 100.0));
+    wobbly.close_path();
+    let straight = straighten_path(&wobbly, 15.0, 4.0);
+    assert_all_finite(&straight);
+    assert!(straight.segments().count() <= 4);
+
+    // Dense straight-ish polyline optimizes down drastically.
+    let mut dense = BezPath::new();
+    dense.move_to((0.0, 0.0));
+    for i in 1..=40 {
+        dense.line_to((i as f64 * 5.0, (i as f64 * 0.2).sin()));
+    }
+    let opt = optimize_path(&dense, 2.0);
+    assert_all_finite(&opt.path);
+    assert!(opt.segments_after < opt.segments_before);
+}
+
+proptest! {
+    #[test]
+    fn prop_boolean_and_path_ops_never_panic_or_emit_nan(
+        dx in -40.0f64..40.0,
+        dy in -40.0f64..40.0,
+        strength in 0.1f64..1.0,
+    ) {
+        use celari_vector::{BooleanOp, boolean_op, smooth_path, straighten_path};
+        let a = rect_path(Rect::new(0.0, 0.0, 80.0, 80.0), 0.0).unwrap();
+        let b = rect_path(Rect::new(dx, dy, dx + 80.0, dy + 80.0), 0.0).unwrap();
+        let out = boolean_op(&a, &b, BooleanOp::Union, FillRule::NonZero, 0.5, 0.5).unwrap();
+        assert_all_finite(&out);
+        let sm = smooth_path(&out, strength);
+        assert_all_finite(&sm);
+        let st = straighten_path(&out, 15.0, 3.0);
+        assert_all_finite(&st);
+    }
+}
+
+#[test]
+fn brush_calligraphic_square_stabilizer_and_clean_self_intersections() {
+    use celari_vector::{BrushStabilizer, BrushTipShape, expand_brush_stroke_clean};
+
+    // 1. Calligraphic nib creates an asymmetric contour (wider along the nib axis).
+    let calli_cfg = BrushConfig {
+        min_width: 24.0,
+        max_width: 24.0,
+        tip_shape: BrushTipShape::Calligraphic {
+            angle_rad: 0.0,
+            roundness: 0.25,
+        },
+        ..BrushConfig::default()
+    };
+    let dot = expand_brush_stroke(&[BrushSample::new(100.0, 100.0, 1.0)], &calli_cfg);
+    assert_all_finite(&dot);
+    let bb = dot.bounding_box();
+    assert!(bb.width() > bb.height() * 2.5);
+
+    // 2. Square tip produces sharp finite bounds.
+    let sq_cfg = BrushConfig {
+        min_width: 10.0,
+        max_width: 16.0,
+        tip_shape: BrushTipShape::Square,
+        ..BrushConfig::default()
+    };
+    let sq = expand_brush_stroke(
+        &[BrushSample::new(0.0, 0.0, 1.0), BrushSample::new(80.0, 0.0, 0.5)],
+        &sq_cfg,
+    );
+    assert_all_finite(&sq);
+    assert!(sq.bounding_box().height() >= 15.5);
+
+    // 3. BrushStabilizer smooths jitter while keeping pressures normalized.
+    let mut stab = BrushStabilizer::new(&BrushConfig {
+        smoothing: 0.7,
+        ..BrushConfig::default()
+    });
+    for i in 0..10 {
+        let y = if i % 2 == 0 { 0.0 } else { 20.0 };
+        stab.push(BrushSample::new(i as f64 * 10.0, y, 0.3 + i as f64 * 0.05));
+    }
+    let out = stab.finish();
+    assert!(out.len() >= 2);
+    assert!(out.iter().all(|s| (0.0..=1.0).contains(&s.pressure)));
+
+    // 4. Clean self-intersection on a loop stroke produces a valid finite closed path.
+    let loop_samples: Vec<BrushSample> = (0..=24)
+        .map(|i| {
+            let t = i as f64 / 24.0 * std::f64::consts::TAU;
+            BrushSample::new(100.0 + t.sin() * 40.0, 100.0 + (2.0 * t).sin() * 25.0, 0.8)
+        })
+        .collect();
+    let clean = expand_brush_stroke_clean(&loop_samples, &BrushConfig::default());
+    assert_all_finite(&clean);
+    assert!(!clean.elements().is_empty());
+}
+
+#[test]
+fn node_edit_insert_delete_convert_and_handle_symmetry() {
+    use celari_vector::{
+        NodeCornerMode, convert_anchor_mode, delete_anchor_nodes, insert_node_at_segment,
+        move_handle_with_symmetry,
+    };
+    use kurbo::ParamCurve;
+
+    // 1. De Casteljau subdivision preserves curve geometry identically.
+    let ser = SerializableBezPath::new(vec![
+        PathElement::MoveTo([0.0, 0.0]),
+        PathElement::CurveTo([30.0, -80.0], [90.0, 80.0], [120.0, 0.0]),
+    ]);
+    let orig_seg = ser.to_kurbo().segments().next().unwrap();
+    let split = insert_node_at_segment(&ser, 0, 0.35).expect("split cubic");
+    assert_eq!(split.to_kurbo().segments().count(), 2);
+    let p_mid = orig_seg.eval(0.35);
+    let first_end = split.to_kurbo().segments().next().unwrap().end();
+    assert!(p_mid.distance(first_end) < 1e-6);
+
+    // 2. Delete anchor from a closed 4-corner rect -> triangle (3 segments).
+    let rect_ser = SerializableBezPath::from(&rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap());
+    let tri = delete_anchor_nodes(&rect_ser, &[2]).expect("rect minus corner");
+    assert!(matches!(tri.elements.last(), Some(PathElement::ClosePath)));
+    assert_eq!(tri.to_kurbo().segments().count(), 3);
+
+    // 3. Convert corner anchor to Smooth & back to Corner.
+    let smooth = convert_anchor_mode(&tri, 1, NodeCornerMode::Smooth).expect("smooth");
+    assert!(
+        smooth
+            .elements
+            .iter()
+            .any(|el| matches!(el, PathElement::CurveTo(..)))
+    );
+    let back_corner = convert_anchor_mode(&smooth, 1, NodeCornerMode::Corner).expect("corner");
+    assert!(
+        back_corner
+            .elements
+            .iter()
+            .all(|el| !matches!(el, PathElement::CurveTo(..)))
+    );
+
+    // 4. Symmetric handle drag mirrors opposite handle when break_tangent=false, leaves it alone when true.
+    let wave = SerializableBezPath::new(vec![
+        PathElement::MoveTo([0.0, 0.0]),
+        PathElement::CurveTo([30.0, 0.0], [70.0, 0.0], [100.0, 0.0]),
+        PathElement::CurveTo([130.0, 0.0], [170.0, 0.0], [200.0, 0.0]),
+    ]);
+    let coupled = move_handle_with_symmetry(&wave, 2, true, Point::new(130.0, 30.0), false)
+        .expect("coupled handle drag");
+    let PathElement::CurveTo(_, c2_coupled, _) = coupled.elements[1] else {
+        panic!("expected CurveTo");
+    };
+    assert!(c2_coupled[1] < -10.0, "opposite handle should tilt down: {c2_coupled:?}");
+
+    let broken = move_handle_with_symmetry(&wave, 2, true, Point::new(130.0, 30.0), true)
+        .expect("broken handle drag");
+    let PathElement::CurveTo(_, c2_broken, _) = broken.elements[1] else {
+        panic!("expected CurveTo");
+    };
+    assert!(c2_broken[1].abs() < 1e-6, "broken tangent must not move opposite handle: {c2_broken:?}");
+}
+
+#[test]
+fn polystar_and_oval_arc_and_envelope_quad_geometry() {
+    use celari_vector::{
+        OvalArcOptions, PolystarOptions, PolystarStyle, apply_envelope_quad, oval_arc_path,
+        polystar_path,
+    };
+
+    // 5-point star has 10 segments; hexagon has 6 segments.
+    let star = polystar_path(
+        Point::new(100.0, 100.0),
+        50.0,
+        PolystarOptions {
+            style: PolystarStyle::Star,
+            sides: 5,
+            star_point_size: 0.45,
+            rotation_rad: 0.0,
+        },
+    )
+    .expect("star");
+    assert_eq!(star.segments().count(), 10);
+
+    let hex = polystar_path(
+        Point::new(100.0, 100.0),
+        50.0,
+        PolystarOptions {
+            style: PolystarStyle::Polygon,
+            sides: 6,
+            star_point_size: 0.5,
+            rotation_rad: 0.0,
+        },
+    )
+    .expect("hex");
+    assert_eq!(hex.segments().count(), 6);
+
+    // Full donut emits 2 closed subpaths; partial pie slice emits non-empty closed wedge.
+    let donut = oval_arc_path(
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+        OvalArcOptions {
+            start_angle_deg: 0.0,
+            end_angle_deg: 360.0,
+            inner_radius_ratio: 0.5,
+            close_path: true,
+        },
+    )
+    .expect("donut");
+    let close_count = donut
+        .elements()
+        .iter()
+        .filter(|e| matches!(e, kurbo::PathEl::ClosePath))
+        .count();
+    assert_eq!(close_count, 2);
+
+    let pie = oval_arc_path(
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+        OvalArcOptions {
+            start_angle_deg: 0.0,
+            end_angle_deg: 120.0,
+            inner_radius_ratio: 0.0,
+            close_path: true,
+        },
+    )
+    .expect("pie");
+    assert!(pie.elements().len() >= 4);
+
+    // Envelope quad maps unit square corners onto trapezoid corners.
+    let sq = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).expect("rect");
+    let warped = apply_envelope_quad(
+        &sq,
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+        [
+            Point::new(20.0, 10.0),
+            Point::new(80.0, 10.0),
+            Point::new(110.0, 100.0),
+            Point::new(-10.0, 100.0),
+        ],
+    );
+    let bb = warped.bounding_box();
+    assert!((bb.x0 - (-10.0)).abs() < 1e-4);
+    assert!((bb.x1 - 110.0).abs() < 1e-4);
+    assert!((bb.y0 - 10.0).abs() < 1e-4);
+    assert!((bb.y1 - 100.0).abs() < 1e-4);
+}
+
+#[test]
+fn text_layout_outlines_glyphs_and_bbox() {
+    use celari_model::elements::{TextAlignment, TextElement};
+    use celari_vector::{layout_text_to_glyphs, layout_text_to_path, text_local_bbox};
+
+    let el = TextElement {
+        id: ElementId::new(),
+        text: "Hi\nCelari".to_string(),
+        font_family: "Sans".to_string(),
+        font_size: 40.0,
+        color: ColorRef::Literal(ColorRgba8::BLACK),
+        alignment: TextAlignment::Center,
+        max_width: None,
+        transform: Transform2D::IDENTITY,
+    };
+    let glyphs = layout_text_to_glyphs(&el);
+    assert_eq!(glyphs.len(), 8);
+    let path = layout_text_to_path(&el);
+    assert!(!path.elements().is_empty());
+    let bb = text_local_bbox(&el);
+    assert!(bb.width() > 20.0 && bb.height() > 40.0);
+    assert!(bb.x0.is_finite() && bb.y0.is_finite() && bb.x1.is_finite() && bb.y1.is_finite());
+}
+
+#[test]
+fn svg_import_parses_groups_transforms_shapes_and_gradients() {
+    use celari_vector::import_svg;
+
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="150" viewBox="0 0 200 150">
+        <defs>
+            <linearGradient id="g1" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#ff5500" />
+                <stop offset="100%" stop-color="#0055ff" />
+            </linearGradient>
+        </defs>
+        <g transform="translate(10, 20) scale(2)">
+            <rect x="0" y="0" width="30" height="20" rx="4" fill="url(#g1)" />
+            <circle cx="50" cy="10" r="8" style="fill:#22aa44;stroke:#111;stroke-width:2" />
+            <path d="M 0 30 Q 10 10 20 30 Z" fill="orange" />
+        </g>
+    </svg>"##;
+
+    let res = import_svg(svg).expect("import_svg");
+    assert!((res.width - 200.0).abs() < 1e-6);
+    assert!((res.height - 150.0).abs() < 1e-6);
+    assert_eq!(res.shapes.len(), 3);
+    assert!(matches!(res.shapes[0].fill, Some(FillStyle::LinearGradient { .. })));
+    assert!(res.shapes[1].fill.is_some() && res.shapes[1].stroke.is_some());
+    assert!(res.shapes[2].fill.is_some());
+    let rect_bb = res.shapes[0].path.to_kurbo().bounding_box();
+    // translate(10,20) scale(2) maps [0..30, 0..20] -> [10..70, 20..60]
+    assert!((rect_bb.x0 - 10.0).abs() < 1e-2);
+    assert!((rect_bb.y0 - 20.0).abs() < 1e-2);
+    assert!((rect_bb.x1 - 70.0).abs() < 1e-2);
+    assert!((rect_bb.y1 - 60.0).abs() < 1e-2);
+}
+
+#[test]
+fn planar_merge_fuses_same_color_punches_different_color_splits_edges_and_slices_fills() {
+    use celari_vector::merge_shape_into_planar;
+
+    let mut graph = PlanarShapeGraph::default();
+    let r1 = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap();
+    let r2 = rect_path(Rect::new(60.0, 0.0, 160.0, 100.0), 0.0).unwrap();
+
+    // 1. Same-color overlapping fills fuse into a single face spanning [0..160].
+    merge_shape_into_planar(&mut graph, &r1, Some(solid_red()), None);
+    merge_shape_into_planar(&mut graph, &r2, Some(solid_red()), None);
+    assert_eq!(graph.faces.len(), 1);
+    let bb = graph.faces[0].path.to_kurbo().bounding_box();
+    assert!((bb.x0 - 0.0).abs() < 1.0 && (bb.x1 - 160.0).abs() < 1.0);
+
+    // 2. Different-color fill punches out the underlying red fill.
+    let punch = rect_path(Rect::new(40.0, 20.0, 120.0, 80.0), 0.0).unwrap();
+    merge_shape_into_planar(&mut graph, &punch, Some(solid_blue()), None);
+    assert_eq!(graph.faces.len(), 2);
+
+    // 3. Two crossing lines split into 4 independent edge segments.
+    let mut edge_graph = PlanarShapeGraph::default();
+    let l1 = line_path(Point::new(0.0, 50.0), Point::new(100.0, 50.0)).unwrap();
+    let l2 = line_path(Point::new(50.0, 0.0), Point::new(50.0, 100.0)).unwrap();
+    merge_shape_into_planar(&mut edge_graph, &l1, None, Some(black_stroke(2.0)));
+    merge_shape_into_planar(&mut edge_graph, &l2, None, Some(black_stroke(2.0)));
+    assert_eq!(edge_graph.edges.len(), 4);
+
+    // 4. A stroke crossing through a filled rectangle slices it into 2 faces.
+    let mut slice_graph = PlanarShapeGraph::default();
+    let box_p = rect_path(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0).unwrap();
+    let cut = line_path(Point::new(50.0, -10.0), Point::new(50.0, 110.0)).unwrap();
+    merge_shape_into_planar(&mut slice_graph, &box_p, Some(solid_red()), None);
+    merge_shape_into_planar(&mut slice_graph, &cut, None, Some(black_stroke(2.0)));
+    assert_eq!(slice_graph.faces.len(), 2);
+}
+
+#[test]
+fn dcel_planar_flood_fill_fills_enclosed_face_with_gaps_and_holes() {
+    use celari_vector::DcelPlanarFloodFill;
+
+    let mut graph = PlanarShapeGraph::default();
+    // Square with an 8 px gap on the top edge (bridged by GapCloseSize::Small = 18 px).
+    let segs = [
+        (Point::new(0.0, 0.0), Point::new(46.0, 0.0)),
+        (Point::new(54.0, 0.0), Point::new(100.0, 0.0)),
+        (Point::new(100.0, 0.0), Point::new(100.0, 100.0)),
+        (Point::new(100.0, 100.0), Point::new(0.0, 100.0)),
+        (Point::new(0.0, 100.0), Point::new(0.0, 0.0)),
+    ];
+    for (a, b) in segs {
+        graph.edges.push(VectorShape {
+            id: ElementId::new(),
+            path: SerializableBezPath::from(&line_path(a, b).unwrap()),
+            fill: None,
+            stroke: Some(black_stroke(2.0)),
+            fill_rule: FillRule::NonZero,
+        });
+    }
+
+    let solver = DcelPlanarFloodFill;
+    let filled_id = solver
+        .flood_fill(&mut graph, Point::new(50.0, 50.0), solid_blue(), GapCloseSize::Small)
+        .expect("flood fill ok");
+    assert!(filled_id.is_some());
+    assert!(!graph.faces.is_empty());
+    let fbb = graph.faces[0].path.to_kurbo().bounding_box();
+    assert!((fbb.width() - 100.0).abs() < 2.0);
+    assert!((fbb.height() - 100.0).abs() < 2.0);
 }

@@ -485,6 +485,98 @@ pub fn paint_tool_vector_icon(painter: &Painter, c: Pos2, tool: ToolKind, color:
                 painter.rect_filled(h, CornerRadius::same(1), color);
             }
         }
+        ToolKind::Lasso => {
+            let loop_pts = vec![
+                pos2(c.x - 1.5, c.y + 3.0),
+                pos2(c.x - 5.5, c.y + 0.5),
+                pos2(c.x - 5.2, c.y - 3.8),
+                pos2(c.x - 0.5, c.y - 5.8),
+                pos2(c.x + 5.0, c.y - 3.8),
+                pos2(c.x + 5.5, c.y + 0.5),
+                pos2(c.x + 1.5, c.y + 3.2),
+                pos2(c.x - 1.5, c.y + 3.0),
+            ];
+            painter.add(Shape::line(loop_pts, s));
+            painter.circle_stroke(pos2(c.x - 1.5, c.y + 4.4), 1.5, s);
+            painter.line_segment([pos2(c.x - 0.2, c.y + 5.4), pos2(c.x + 2.8, c.y + 6.8)], s);
+        }
+        ToolKind::Pen => {
+            // Classic Bézier fountain-pen nib
+            let nib = vec![
+                pos2(c.x, c.y - 6.8),
+                pos2(c.x + 4.8, c.y + 0.8),
+                pos2(c.x + 2.8, c.y + 5.8),
+                pos2(c.x - 2.8, c.y + 5.8),
+                pos2(c.x - 4.8, c.y + 0.8),
+                pos2(c.x, c.y - 6.8),
+            ];
+            painter.add(Shape::line(nib, s));
+            painter.line_segment([pos2(c.x, c.y - 6.5), pos2(c.x, c.y + 0.2)], s);
+            painter.circle_stroke(pos2(c.x, c.y + 1.4), 1.4, s);
+        }
+        ToolKind::InkBottle => {
+            // Ink bottle body + narrow neck + droplet
+            let neck = Rect::from_center_size(pos2(c.x - 0.8, c.y - 4.8), vec2(5.2, 2.5));
+            painter.rect_stroke(neck, CornerRadius::same(1), s, StrokeKind::Middle);
+            let body = vec![
+                pos2(c.x - 3.4, c.y - 3.5),
+                pos2(c.x + 1.8, c.y - 3.5),
+                pos2(c.x + 3.8, c.y + 0.2),
+                pos2(c.x + 3.2, c.y + 5.6),
+                pos2(c.x - 4.8, c.y + 5.6),
+                pos2(c.x - 5.4, c.y + 0.2),
+                pos2(c.x - 3.4, c.y - 3.5),
+            ];
+            painter.add(Shape::line(body, s));
+            painter.circle_filled(pos2(c.x + 5.6, c.y + 3.4), 1.6, color);
+        }
+        ToolKind::Eyedropper => {
+            let body = vec![
+                pos2(c.x - 5.5, c.y + 5.5),
+                pos2(c.x - 3.8, c.y + 1.8),
+                pos2(c.x + 1.8, c.y - 3.8),
+                pos2(c.x + 3.8, c.y - 1.8),
+                pos2(c.x - 1.8, c.y + 3.8),
+                pos2(c.x - 5.5, c.y + 5.5),
+            ];
+            painter.add(Shape::line(body, s));
+            painter.circle_filled(pos2(c.x + 4.4, c.y - 4.4), 2.3, color);
+        }
+        ToolKind::GradientTransform => {
+            let box_rect = Rect::from_center_size(c, vec2(11.0, 9.0));
+            painter.rect_stroke(box_rect, CornerRadius::same(1), s, StrokeKind::Middle);
+            painter.line_segment(
+                [pos2(c.x - 5.5, c.y), pos2(c.x + 5.5, c.y)],
+                Stroke::new(1.1, color),
+            );
+            painter.circle_filled(pos2(c.x - 3.0, c.y), 1.9, color);
+            painter.circle_stroke(pos2(c.x + 3.0, c.y), 1.9, s);
+            painter.line_segment([pos2(c.x - 1.0, c.y - 4.5), pos2(c.x - 1.0, c.y + 4.5)], Stroke::new(0.9, color));
+            painter.line_segment([pos2(c.x + 1.8, c.y - 4.5), pos2(c.x + 1.8, c.y + 4.5)], Stroke::new(0.9, color));
+        }
+        ToolKind::WidthTool => {
+            // Tapered variable-width ribbon + cross handle bar
+            let top = vec![
+                pos2(c.x - 6.0, c.y + 0.2),
+                pos2(c.x - 2.0, c.y - 3.2),
+                pos2(c.x + 2.0, c.y - 3.2),
+                pos2(c.x + 6.0, c.y + 0.2),
+            ];
+            let bot = vec![
+                pos2(c.x - 6.0, c.y + 0.8),
+                pos2(c.x - 2.0, c.y + 4.2),
+                pos2(c.x + 2.0, c.y + 4.2),
+                pos2(c.x + 6.0, c.y + 0.8),
+            ];
+            painter.add(Shape::line(top, s));
+            painter.add(Shape::line(bot, s));
+            painter.line_segment(
+                [pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 6.5)],
+                Stroke::new(1.1, color),
+            );
+            painter.circle_filled(pos2(c.x, c.y - 5.2), 1.5, color);
+            painter.circle_filled(pos2(c.x, c.y + 6.2), 1.5, color);
+        }
         ToolKind::Pencil => {
             // Angled pencil body + pointed tip
             let pts = vec![
@@ -525,6 +617,21 @@ pub fn paint_tool_vector_icon(painter: &Painter, c: Pos2, tool: ToolKind, color:
                 s,
                 StrokeKind::Middle,
             );
+        }
+        ToolKind::Polystar => {
+            let mut pts = Vec::with_capacity(11);
+            for i in 0..=10 {
+                let r = if i % 2 == 0 { 6.5 } else { 3.0 };
+                let a = (i as f32 * std::f32::consts::PI / 5.0) - std::f32::consts::FRAC_PI_2;
+                pts.push(pos2(c.x + r * a.cos(), c.y + r * a.sin()));
+            }
+            painter.add(Shape::line(pts, s));
+        }
+        ToolKind::Text => {
+            let ts = Stroke::new(1.8, color);
+            painter.line_segment([pos2(c.x - 5.2, c.y - 5.2), pos2(c.x + 5.2, c.y - 5.2)], ts);
+            painter.line_segment([pos2(c.x, c.y - 5.2), pos2(c.x, c.y + 5.8)], ts);
+            painter.line_segment([pos2(c.x - 2.4, c.y + 5.8), pos2(c.x + 2.4, c.y + 5.8)], s);
         }
         ToolKind::PaintBucket => {
             // Tilted bucket polygon + paint drop

@@ -6,9 +6,33 @@
 
 use std::f64::consts::PI;
 
-use kurbo::{Arc, BezPath, Circle, PathEl, Point, Shape, Vec2};
+use celari_model::FillRule;
+use kurbo::{Affine, Arc, BezPath, Circle, PathEl, Point, Shape, Vec2};
 
+use crate::boolean::{BooleanOp, boolean_op, simplify_closed_path};
 use crate::geom::segment_intersection;
+
+/// Tip geometry for the Brush tool (`B`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum BrushTipShape {
+    #[default]
+    Circle,
+    Calligraphic {
+        angle_rad: f64,
+        roundness: f64,
+    },
+    Square,
+}
+
+impl BrushTipShape {
+    /// Default calligraphic nib (-30°, 35% roundness).
+    pub fn calligraphic_default() -> Self {
+        Self::Calligraphic {
+            angle_rad: -30.0_f64.to_radians(),
+            roundness: 0.35,
+        }
+    }
+}
 
 /// A single pressure-sensitive sample along a Brush stroke.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,7 +49,7 @@ impl BrushSample {
     }
 }
 
-/// Configuration for variable-width brush expansion.
+/// Configuration for variable-width brush expansion, stabilization, and cleanup.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrushConfig {
     /// Minimum stroke diameter at `pressure == 0.0`.
@@ -36,6 +60,16 @@ pub struct BrushConfig {
     pub arc_tolerance: f64,
     /// Minimum distance between adjacent samples before deduplication.
     pub min_sample_distance: f64,
+    /// Nib geometry (`Circle`, `Calligraphic`, or `Square`).
+    pub tip_shape: BrushTipShape,
+    /// Exponential smoothing factor in `0.0..=0.95`.
+    pub smoothing: f64,
+    /// Optional lazy-brush deadzone radius in stage units (`0.0` disables).
+    pub lazy_radius: f64,
+    /// Whether to resolve self-intersections with 2D union/simplify on commit.
+    pub clean_self_intersections: bool,
+    /// Whether brush diameter is locked to screen pixels (scaled by `1/zoom`).
+    pub lock_size_to_zoom: bool,
 }
 
 impl Default for BrushConfig {
@@ -45,7 +79,118 @@ impl Default for BrushConfig {
             max_width: 16.0,
             arc_tolerance: 0.1,
             min_sample_distance: 0.5,
+            tip_shape: BrushTipShape::Circle,
+            smoothing: 0.35,
+            lazy_radius: 0.0,
+            clean_self_intersections: true,
+            lock_size_to_zoom: false,
         }
+    }
+}
+
+/// Online exponential + lazy-brush stabilizer over pressure-sensitive [`BrushSample`]s.
+#[derive(Debug, Clone)]
+pub struct BrushStabilizer {
+    smoothing: f64,
+    lazy_radius: f64,
+    min_distance: f64,
+    current_pos: Option<Point>,
+    current_pressure: f64,
+    last_raw: Option<BrushSample>,
+    samples: Vec<BrushSample>,
+}
+
+impl BrushStabilizer {
+    pub fn new(config: &BrushConfig) -> Self {
+        let smoothing = if config.smoothing.is_finite() {
+            config.smoothing.clamp(0.0, 0.95)
+        } else {
+            0.0
+        };
+        let lazy_radius = if config.lazy_radius.is_finite() {
+            config.lazy_radius.max(0.0)
+        } else {
+            0.0
+        };
+        let min_distance = if config.min_sample_distance.is_finite() {
+            config.min_sample_distance.max(0.25)
+        } else {
+            0.5
+        };
+        Self {
+            smoothing,
+            lazy_radius,
+            min_distance,
+            current_pos: None,
+            current_pressure: 0.5,
+            last_raw: None,
+            samples: Vec::new(),
+        }
+    }
+
+    pub fn samples(&self) -> &[BrushSample] {
+        &self.samples
+    }
+
+    pub fn push(&mut self, sample: BrushSample) -> Option<BrushSample> {
+        if !sample.x.is_finite() || !sample.y.is_finite() {
+            return None;
+        }
+        let pressure = if sample.pressure.is_finite() {
+            sample.pressure.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let raw = BrushSample::new(sample.x, sample.y, pressure);
+        let raw_pt = Point::new(raw.x, raw.y);
+        self.last_raw = Some(raw);
+
+        let Some(prev) = self.current_pos else {
+            self.current_pos = Some(raw_pt);
+            self.current_pressure = pressure;
+            self.samples.push(raw);
+            return Some(raw);
+        };
+
+        let target = if self.lazy_radius > 0.0 {
+            let delta = raw_pt - prev;
+            let dist = delta.hypot();
+            if dist <= self.lazy_radius {
+                return None;
+            }
+            raw_pt - (delta / dist) * self.lazy_radius
+        } else {
+            raw_pt
+        };
+
+        let alpha = 1.0 - self.smoothing;
+        let next_pt = prev + (target - prev) * alpha;
+        let next_p = self.current_pressure + (pressure - self.current_pressure) * alpha;
+        self.current_pos = Some(next_pt);
+        self.current_pressure = next_p;
+
+        if let Some(last) = self.samples.last() {
+            let last_pt = Point::new(last.x, last.y);
+            if last_pt.distance(next_pt) < self.min_distance {
+                return None;
+            }
+        }
+        let out = BrushSample::new(next_pt.x, next_pt.y, next_p);
+        self.samples.push(out);
+        Some(out)
+    }
+
+    pub fn finish(&mut self) -> Vec<BrushSample> {
+        if self.lazy_radius <= 0.0
+            && let (Some(raw), Some(last)) = (self.last_raw, self.samples.last())
+        {
+            let raw_pt = Point::new(raw.x, raw.y);
+            let last_pt = Point::new(last.x, last.y);
+            if raw_pt.distance(last_pt) > 1e-4 {
+                self.samples.push(raw);
+            }
+        }
+        self.samples.clone()
     }
 }
 
@@ -66,11 +211,173 @@ struct BitangentSegment {
 }
 
 /// Expands a sequence of variable-pressure brush samples into a closed, filled
-/// [`kurbo::BezPath`] outline with rounded caps.
+/// [`kurbo::BezPath`] outline according to `config.tip_shape`.
 ///
 /// Guards against empty inputs, coincident samples, engulfed disks, zero widths,
 /// and non-finite (`NaN`/`Inf`) coordinates or pressures.
 pub fn expand_brush_stroke(samples: &[BrushSample], config: &BrushConfig) -> BezPath {
+    match config.tip_shape {
+        BrushTipShape::Circle => expand_circle_brush_stroke(samples, config),
+        BrushTipShape::Calligraphic {
+            angle_rad,
+            roundness,
+        } => {
+            let r = if roundness.is_finite() {
+                roundness.clamp(0.15, 1.0)
+            } else {
+                0.35
+            };
+            let a = if angle_rad.is_finite() {
+                angle_rad
+            } else {
+                0.0
+            };
+            let to_iso = Affine::scale_non_uniform(1.0, 1.0 / r) * Affine::rotate(-a);
+            let from_iso = Affine::rotate(a) * Affine::scale_non_uniform(1.0, r);
+            let mapped: Vec<BrushSample> = samples
+                .iter()
+                .filter(|s| s.x.is_finite() && s.y.is_finite())
+                .map(|s| {
+                    let p = to_iso * Point::new(s.x, s.y);
+                    BrushSample::new(p.x, p.y, s.pressure)
+                })
+                .collect();
+            let circle_cfg = BrushConfig {
+                tip_shape: BrushTipShape::Circle,
+                ..*config
+            };
+            let mut path = expand_circle_brush_stroke(&mapped, &circle_cfg);
+            path.apply_affine(from_iso);
+            path
+        }
+        BrushTipShape::Square => expand_square_brush_stroke(samples, config),
+    }
+}
+
+/// Expands a brush stroke and, when `config.clean_self_intersections` is enabled, resolves
+/// self-intersections cleanly via `i_overlay` simplify.
+pub fn expand_brush_stroke_clean(samples: &[BrushSample], config: &BrushConfig) -> BezPath {
+    let raw = expand_brush_stroke(samples, config);
+    if raw.elements().is_empty() || !config.clean_self_intersections {
+        return raw;
+    }
+    match simplify_closed_path(&raw, FillRule::NonZero, 0.25, 0.45) {
+        Ok(clean) if !clean.elements().is_empty() => clean,
+        _ => raw,
+    }
+}
+
+fn expand_square_brush_stroke(samples: &[BrushSample], config: &BrushConfig) -> BezPath {
+    let min_w = if config.min_width.is_finite() {
+        config.min_width.max(0.0)
+    } else {
+        0.0
+    };
+    let max_w = if config.max_width.is_finite() {
+        config.max_width.max(min_w)
+    } else {
+        min_w
+    };
+    let mut disks: Vec<Disk> = Vec::with_capacity(samples.len());
+    for s in samples {
+        if !s.x.is_finite() || !s.y.is_finite() {
+            continue;
+        }
+        let p = if s.pressure.is_finite() {
+            s.pressure.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let radius = 0.5 * (min_w + (max_w - min_w) * p);
+        if radius <= 1e-6 || !radius.is_finite() {
+            continue;
+        }
+        let center = Point::new(s.x, s.y);
+        if disks
+            .last()
+            .is_some_and(|d| d.center.distance(center) < config.min_sample_distance.max(0.25))
+        {
+            if let Some(last) = disks.last_mut() {
+                last.radius = last.radius.max(radius);
+            }
+            continue;
+        }
+        disks.push(Disk { center, radius });
+    }
+    if disks.is_empty() {
+        return BezPath::new();
+    }
+    if disks.len() == 1 {
+        return square_path(disks[0]);
+    }
+    let mut acc = convex_hull_path(&two_square_corners(disks[0], disks[1]));
+    for w in disks.windows(2).skip(1) {
+        let seg_hull = convex_hull_path(&two_square_corners(w[0], w[1]));
+        if let Ok(unioned) = boolean_op(&acc, &seg_hull, BooleanOp::Union, FillRule::NonZero, 0.25, 0.0)
+            && !unioned.elements().is_empty()
+        {
+            acc = unioned;
+        }
+    }
+    acc
+}
+
+fn square_path(d: Disk) -> BezPath {
+    let mut p = BezPath::new();
+    p.move_to((d.center.x - d.radius, d.center.y - d.radius));
+    p.line_to((d.center.x + d.radius, d.center.y - d.radius));
+    p.line_to((d.center.x + d.radius, d.center.y + d.radius));
+    p.line_to((d.center.x - d.radius, d.center.y + d.radius));
+    p.close_path();
+    p
+}
+
+fn two_square_corners(a: Disk, b: Disk) -> [Point; 8] {
+    [
+        Point::new(a.center.x - a.radius, a.center.y - a.radius),
+        Point::new(a.center.x + a.radius, a.center.y - a.radius),
+        Point::new(a.center.x + a.radius, a.center.y + a.radius),
+        Point::new(a.center.x - a.radius, a.center.y + a.radius),
+        Point::new(b.center.x - b.radius, b.center.y - b.radius),
+        Point::new(b.center.x + b.radius, b.center.y - b.radius),
+        Point::new(b.center.x + b.radius, b.center.y + b.radius),
+        Point::new(b.center.x - b.radius, b.center.y + b.radius),
+    ]
+}
+
+fn convex_hull_path(points: &[Point]) -> BezPath {
+    let mut pts = points.to_vec();
+    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+    let cross = |o: Point, a: Point, b: Point| -> f64 { (a - o).cross(b - o) };
+    let mut lower: Vec<Point> = Vec::new();
+    for &p in &pts {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<Point> = Vec::new();
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    let mut path = BezPath::new();
+    if let Some(&first) = lower.first() {
+        path.move_to(first);
+        for &p in &lower[1..] {
+            path.line_to(p);
+        }
+        path.close_path();
+    }
+    path
+}
+
+fn expand_circle_brush_stroke(samples: &[BrushSample], config: &BrushConfig) -> BezPath {
     let min_w = if config.min_width.is_finite() {
         config.min_width.max(0.0)
     } else {

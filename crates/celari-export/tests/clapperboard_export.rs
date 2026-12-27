@@ -78,6 +78,7 @@ fn build_clapperboard_project() -> (Project, HashMap<AudioAssetId, Arc<dyn Audio
                 fill_rule: FillRule::NonZero,
             }],
             transform: Transform2D::IDENTITY,
+            is_drawing_object: false,
         })])
     };
 
@@ -141,6 +142,7 @@ fn build_clapperboard_project() -> (Project, HashMap<AudioAssetId, Arc<dyn Audio
                     fill_rule: FillRule::NonZero,
                 }],
                 transform: Transform2D::IDENTITY,
+                is_drawing_object: false,
             })]),
             tween: None,
             label: None,

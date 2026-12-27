@@ -55,6 +55,7 @@ fn build_spike_c_project() -> (Project, HashMap<AudioAssetId, Arc<dyn AudioSourc
                 y: 132.0,
                 ..Transform2D::IDENTITY
             },
+            is_drawing_object: false,
         })]
     };
 

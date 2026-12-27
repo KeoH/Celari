@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::elements::{
-    DisplayElement, FillStyle, StrokeStyle, Symbol, SymbolInstance, SymbolKind, SymbolPlayback,
-    Transform2D, TweenConfig, ColorEffect,
+    ColorEffect, DisplayElement, FillStyle, StrokeStyle, Symbol, SymbolInstance, SymbolKind,
+    SymbolPlayback, TextElement, Transform2D, TweenConfig,
 };
 use crate::error::ModelError;
 use crate::ids::{ColorSwatchId, ElementId, LayerId, SceneId, SymbolId};
@@ -2793,4 +2793,409 @@ fn remap_element_dependencies(
         }
     }
     Ok(())
+}
+
+fn transform_bezpath_elements(
+    path: &crate::elements::SerializableBezPath,
+    affine: kurbo::Affine,
+) -> crate::elements::SerializableBezPath {
+    use crate::elements::{PathElement, SerializableBezPath};
+    let elements = path
+        .elements
+        .iter()
+        .map(|&el| match el {
+            PathElement::MoveTo([x, y]) => {
+                let p = affine * kurbo::Point::new(x, y);
+                PathElement::MoveTo([p.x, p.y])
+            }
+            PathElement::LineTo([x, y]) => {
+                let p = affine * kurbo::Point::new(x, y);
+                PathElement::LineTo([p.x, p.y])
+            }
+            PathElement::QuadTo([cx, cy], [x, y]) => {
+                let c = affine * kurbo::Point::new(cx, cy);
+                let p = affine * kurbo::Point::new(x, y);
+                PathElement::QuadTo([c.x, c.y], [p.x, p.y])
+            }
+            PathElement::CurveTo([c1x, c1y], [c2x, c2y], [x, y]) => {
+                let c1 = affine * kurbo::Point::new(c1x, c1y);
+                let c2 = affine * kurbo::Point::new(c2x, c2y);
+                let p = affine * kurbo::Point::new(x, y);
+                PathElement::CurveTo([c1.x, c1.y], [c2.x, c2.y], [p.x, p.y])
+            }
+            PathElement::ClosePath => PathElement::ClosePath,
+        })
+        .collect();
+    SerializableBezPath::new(elements)
+}
+
+/// Combines 2+ selected `DisplayElement::VectorObject` elements into a single grouped
+/// `VectorObject`, preserving world positions, shape Z-order, and exact undo/redo.
+#[derive(Debug, Clone)]
+pub struct GroupElementsCommand {
+    pub scene_id: SceneId,
+    pub layer_id: LayerId,
+    pub frame: u32,
+    pub element_ids: Vec<ElementId>,
+    grouped_id: ElementId,
+    previous_elements: Option<(u32, Vec<DisplayElement>)>,
+}
+
+impl GroupElementsCommand {
+    pub fn new(
+        scene_id: SceneId,
+        layer_id: LayerId,
+        frame: u32,
+        element_ids: Vec<ElementId>,
+    ) -> Self {
+        Self {
+            scene_id,
+            layer_id,
+            frame,
+            element_ids,
+            grouped_id: ElementId::new(),
+            previous_elements: None,
+        }
+    }
+
+    pub fn grouped_id(&self) -> ElementId {
+        self.grouped_id
+    }
+}
+
+impl Command for GroupElementsCommand {
+    fn description(&self) -> &str {
+        "Group Elements"
+    }
+
+    fn execute(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        use crate::elements::VectorGroup;
+        use kurbo::Shape;
+
+        let layer = find_layer_mut(project, self.scene_id, self.layer_id)?;
+        let (kf_start, kf) = layer
+            .keyframe_at_mut(self.frame)
+            .ok_or(ModelError::KeyframeNotFound(self.frame))?;
+        let elements = kf.content.ensure_vector_mut()?;
+
+        let mut selected_indices = Vec::new();
+        for (idx, el) in elements.iter().enumerate() {
+            if self.element_ids.contains(&el.id()) && matches!(el, DisplayElement::VectorObject(_))
+            {
+                selected_indices.push(idx);
+            }
+        }
+        if selected_indices.len() < 2 {
+            return Err(ModelError::CommandError(
+                "select at least 2 vector objects to group".to_string(),
+            ));
+        }
+
+        let prev = elements.clone();
+        let insert_pos = *selected_indices.last().unwrap();
+
+        let mut world_shapes = Vec::new();
+        let mut combined_bbox: Option<kurbo::Rect> = None;
+        for &idx in &selected_indices {
+            if let DisplayElement::VectorObject(g) = &elements[idx] {
+                let affine = g.transform.to_affine();
+                for shape in &g.shapes {
+                    let mut ws = shape.clone();
+                    ws.path = transform_bezpath_elements(&shape.path, affine);
+                    let bb = ws.path.to_kurbo().bounding_box();
+                    combined_bbox = Some(match combined_bbox {
+                        Some(prev_bb) => prev_bb.union(bb),
+                        None => bb,
+                    });
+                    world_shapes.push(ws);
+                }
+            }
+        }
+
+        let center = combined_bbox
+            .map(|bb| bb.center())
+            .unwrap_or(kurbo::Point::ZERO);
+        let recenter = kurbo::Affine::translate((-center.x, -center.y));
+        for ws in &mut world_shapes {
+            ws.path = transform_bezpath_elements(&ws.path, recenter);
+        }
+
+        let group_el = DisplayElement::VectorObject(VectorGroup {
+            id: self.grouped_id,
+            shapes: world_shapes,
+            transform: Transform2D {
+                x: center.x,
+                y: center.y,
+                ..Transform2D::IDENTITY
+            },
+            is_drawing_object: false,
+        });
+
+        let selected_set: std::collections::HashSet<ElementId> = selected_indices
+            .iter()
+            .map(|&idx| elements[idx].id())
+            .collect();
+        let mut next = Vec::with_capacity(elements.len() - selected_indices.len() + 1);
+        let mut inserted = false;
+        for (idx, el) in elements.iter().enumerate() {
+            if !selected_set.contains(&el.id()) {
+                next.push(el.clone());
+            }
+            if !inserted && idx == insert_pos {
+                next.push(group_el.clone());
+                inserted = true;
+            }
+        }
+        if !inserted {
+            next.push(group_el);
+        }
+
+        self.previous_elements = Some((kf_start, prev));
+        *elements = next;
+        Ok(())
+    }
+
+    fn undo(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        let (kf_start, prev) = self
+            .previous_elements
+            .take()
+            .ok_or_else(|| ModelError::CommandError("command not executed".to_string()))?;
+        let layer = find_layer_mut(project, self.scene_id, self.layer_id)?;
+        let kf = layer
+            .keyframes
+            .get_mut(&kf_start)
+            .ok_or(ModelError::KeyframeNotFound(kf_start))?;
+        kf.content = KeyframeContent::Vector(prev);
+        Ok(())
+    }
+}
+
+/// Splits each selected multi-shape `DisplayElement::VectorObject` into individual single-shape
+/// `VectorObject`s while preserving each shape's exact transform and Z-order.
+#[derive(Debug, Clone)]
+pub struct UngroupElementsCommand {
+    pub scene_id: SceneId,
+    pub layer_id: LayerId,
+    pub frame: u32,
+    pub element_ids: Vec<ElementId>,
+    ungrouped_ids: Vec<ElementId>,
+    previous_elements: Option<(u32, Vec<DisplayElement>)>,
+}
+
+impl UngroupElementsCommand {
+    pub fn new(
+        scene_id: SceneId,
+        layer_id: LayerId,
+        frame: u32,
+        element_ids: Vec<ElementId>,
+    ) -> Self {
+        Self {
+            scene_id,
+            layer_id,
+            frame,
+            element_ids,
+            ungrouped_ids: Vec::new(),
+            previous_elements: None,
+        }
+    }
+
+    pub fn ungrouped_ids(&self) -> &[ElementId] {
+        &self.ungrouped_ids
+    }
+}
+
+impl Command for UngroupElementsCommand {
+    fn description(&self) -> &str {
+        "Ungroup Elements"
+    }
+
+    fn execute(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        use crate::elements::VectorGroup;
+
+        let layer = find_layer_mut(project, self.scene_id, self.layer_id)?;
+        let (kf_start, kf) = layer
+            .keyframe_at_mut(self.frame)
+            .ok_or(ModelError::KeyframeNotFound(self.frame))?;
+        let elements = kf.content.ensure_vector_mut()?;
+
+        let has_multi_shape = elements.iter().any(|el| {
+            self.element_ids.contains(&el.id())
+                && matches!(el, DisplayElement::VectorObject(g) if g.shapes.len() > 1)
+        });
+        if !has_multi_shape {
+            return Err(ModelError::CommandError(
+                "select a grouped vector object (2+ shapes) to ungroup".to_string(),
+            ));
+        }
+
+        let prev = elements.clone();
+        let mut next = Vec::with_capacity(elements.len());
+        let mut new_ids = Vec::new();
+        for el in elements.iter() {
+            if self.element_ids.contains(&el.id())
+                && let DisplayElement::VectorObject(g) = el
+                && g.shapes.len() > 1
+            {
+                for shape in &g.shapes {
+                    let gid = ElementId::new();
+                    new_ids.push(gid);
+                    next.push(DisplayElement::VectorObject(VectorGroup {
+                        id: gid,
+                        shapes: vec![shape.clone()],
+                        transform: g.transform,
+                        is_drawing_object: false,
+                    }));
+                }
+            } else {
+                next.push(el.clone());
+            }
+        }
+
+        self.ungrouped_ids = new_ids;
+        self.previous_elements = Some((kf_start, prev));
+        *elements = next;
+        Ok(())
+    }
+
+    fn undo(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        let (kf_start, prev) = self
+            .previous_elements
+            .take()
+            .ok_or_else(|| ModelError::CommandError("command not executed".to_string()))?;
+        let layer = find_layer_mut(project, self.scene_id, self.layer_id)?;
+        let kf = layer
+            .keyframes
+            .get_mut(&kf_start)
+            .ok_or(ModelError::KeyframeNotFound(kf_start))?;
+        kf.content = KeyframeContent::Vector(prev);
+        Ok(())
+    }
+}
+
+/// Undoable update to a [`TextElement`] inside a vector keyframe.
+#[derive(Debug, Clone)]
+pub struct UpdateTextElementCommand {
+    pub scene_id: SceneId,
+    pub layer_id: LayerId,
+    pub frame: u32,
+    pub element_id: ElementId,
+    pub new_text: TextElement,
+    previous_text: Option<(u32, TextElement)>,
+}
+
+impl UpdateTextElementCommand {
+    pub fn new(
+        scene_id: SceneId,
+        layer_id: LayerId,
+        frame: u32,
+        element_id: ElementId,
+        new_text: TextElement,
+    ) -> Self {
+        Self {
+            scene_id,
+            layer_id,
+            frame,
+            element_id,
+            new_text,
+            previous_text: None,
+        }
+    }
+}
+
+impl Command for UpdateTextElementCommand {
+    fn description(&self) -> &str {
+        "Edit Text"
+    }
+
+    fn execute(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        let layer = find_layer_mut(project, self.scene_id, self.layer_id)?;
+        let (kf_start, kf) = layer
+            .keyframe_at_mut(self.frame)
+            .ok_or(ModelError::KeyframeNotFound(self.frame))?;
+        let elements = kf.content.as_vector_mut().ok_or_else(|| {
+            ModelError::CommandError("target keyframe is not a vector keyframe".to_string())
+        })?;
+        let target = elements
+            .iter_mut()
+            .find(|e| e.id() == self.element_id)
+            .ok_or_else(|| ModelError::ElementNotFound(self.element_id.to_string()))?;
+        let DisplayElement::Text(t) = target else {
+            return Err(ModelError::CommandError(
+                "target element is not a TextElement".to_string(),
+            ));
+        };
+        if self.previous_text.is_none() {
+            self.previous_text = Some((kf_start, t.clone()));
+        }
+        *t = self.new_text.clone();
+        Ok(())
+    }
+
+    fn undo(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        let (kf_start, prev) = self
+            .previous_text
+            .clone()
+            .ok_or_else(|| ModelError::CommandError("command not executed".to_string()))?;
+        let layer = find_layer_mut(project, self.scene_id, self.layer_id)?;
+        let kf = layer
+            .keyframes
+            .get_mut(&kf_start)
+            .ok_or(ModelError::KeyframeNotFound(kf_start))?;
+        let elements = kf.content.as_vector_mut().ok_or_else(|| {
+            ModelError::CommandError("target keyframe is not a vector keyframe".to_string())
+        })?;
+        let target = elements
+            .iter_mut()
+            .find(|e| e.id() == self.element_id)
+            .ok_or_else(|| ModelError::ElementNotFound(self.element_id.to_string()))?;
+        if let DisplayElement::Text(t) = target {
+            *t = prev;
+        }
+        Ok(())
+    }
+}
+
+/// Undoable replacement of a library symbol's internal [`Timeline`] (used when exiting
+/// in-place symbol editing).
+#[derive(Debug, Clone)]
+pub struct UpdateSymbolTimelineCommand {
+    pub symbol_id: SymbolId,
+    pub old_timeline: Timeline,
+    pub new_timeline: Timeline,
+}
+
+impl UpdateSymbolTimelineCommand {
+    pub fn new(symbol_id: SymbolId, old_timeline: Timeline, new_timeline: Timeline) -> Self {
+        Self {
+            symbol_id,
+            old_timeline,
+            new_timeline,
+        }
+    }
+}
+
+impl Command for UpdateSymbolTimelineCommand {
+    fn description(&self) -> &str {
+        "Edit Symbol"
+    }
+
+    fn execute(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        let sym = project
+            .library
+            .symbols
+            .get_mut(&self.symbol_id)
+            .ok_or_else(|| ModelError::SymbolNotFound(self.symbol_id.to_string()))?;
+        sym.timeline = self.new_timeline.clone();
+        Ok(())
+    }
+
+    fn undo(&mut self, project: &mut Project) -> Result<(), ModelError> {
+        let sym = project
+            .library
+            .symbols
+            .get_mut(&self.symbol_id)
+            .ok_or_else(|| ModelError::SymbolNotFound(self.symbol_id.to_string()))?;
+        sym.timeline = self.old_timeline.clone();
+        Ok(())
+    }
 }

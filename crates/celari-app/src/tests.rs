@@ -849,6 +849,7 @@ fn library_symbol_thumbnail_renders_symbol_fill_and_context_menu_actions_work() 
     use crate::stage::StageContextAction;
 
     let mut app = CelariApp::new_headless();
+    app.tools.settings.object_drawing = true;
     let bright_green = ColorRgba8::new(0x22, 0xCC, 0x55, 255);
     app.tools.settings.fill_color = ColorRef::Literal(bright_green);
     app.tools.settings.use_fill = true;
@@ -2274,6 +2275,7 @@ fn arrange_z_order_step_by_step_multi_select_locked_and_undo() {
     use crate::stage::StageContextAction;
 
     let mut app = CelariApp::new_headless();
+    app.tools.settings.object_drawing = true;
     app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
     for i in 0..4 {
         let offset = i as f64 * 20.0;
@@ -2410,6 +2412,7 @@ fn join_paths_and_subselection_drag_to_weld_end_to_end() {
 
     // 1. Batch JoinPaths (Ctrl+Shift+J) on 3 separate lines forming a triangle with small gaps
     let mut app = CelariApp::new_headless();
+    app.tools.settings.object_drawing = true;
     let l1 = draw_line(&mut app, Point::new(100.0, 100.0), Point::new(220.0, 100.0));
     let l2 = draw_line(&mut app, Point::new(224.0, 103.0), Point::new(160.0, 210.0));
     let l3 = draw_line(&mut app, Point::new(157.0, 206.0), Point::new(103.0, 104.0));
@@ -2453,6 +2456,7 @@ fn join_paths_and_subselection_drag_to_weld_end_to_end() {
 
     // 2. Subselection drag-to-weld between 2 lines, then weld 3rd line to auto-close
     let mut app = CelariApp::new_headless();
+    app.tools.settings.object_drawing = true;
     let a = draw_line(&mut app, Point::new(100.0, 100.0), Point::new(220.0, 100.0));
     let b = draw_line(&mut app, Point::new(260.0, 120.0), Point::new(160.0, 220.0));
     let _ = a;
@@ -2662,16 +2666,35 @@ fn selection_tool_moves_unfilled_shapes_without_bending_strokes() {
     };
     let (line_tr0, line_path0) = line_snapshot(&app);
 
-    // 3. Selection tool: hovering on the unfilled rectangle's stroke does NOT highlight edge bend
+    // 3. Selection tool (Animate-style): hovering an UNSELECTED single-shape edge DOES highlight
+    // edge bend, and dragging it bends the curve directly without moving the object.
     app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Selection));
+    app.tools.clear_selection();
     app.tools
         .on_hover(Point::new(200.0, 100.0), 8.0, &app.project, 0, 0, 0);
-    assert!(app.tools.hovered_edge.is_none());
+    assert!(app.tools.hovered_edge.is_some());
 
-    // Dragging on the unfilled rectangle's top stroke translates the whole object cleanly
-    app.tools.clear_selection();
+    // Clicking on the unselected line's stroke (no drag) selects it without bending.
     app.tools.on_pointer_down(
-        Point::new(200.0, 100.0),
+        Point::new(475.0, 150.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.35,
+    );
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .expect("click selects line");
+    assert_eq!(app.tools.selected_ids, vec![line_id]);
+    assert_eq!(line_snapshot(&app).1, line_path0);
+
+    // Dragging on the ALREADY SELECTED line's stroke translates the whole line cleanly without bending.
+    app.tools.on_pointer_down(
+        Point::new(475.0, 150.0),
         false,
         8.0,
         &mut app.project,
@@ -2682,7 +2705,7 @@ fn selection_tool_moves_unfilled_shapes_without_bending_strokes() {
         0.4,
     );
     app.tools.on_pointer_drag(
-        Point::new(235.0, 150.0),
+        Point::new(455.0, 190.0),
         false,
         &mut app.project,
         0,
@@ -2693,16 +2716,17 @@ fn selection_tool_moves_unfilled_shapes_without_bending_strokes() {
     assert!(
         app.tools
             .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
-            .expect("move unfilled rect")
+            .expect("move selected line")
     );
-    let (rect_tr1, rect_path1) = rect_snapshot(&app);
-    assert!((rect_tr1.x - (rect_tr0.x + 35.0)).abs() < 1e-6);
-    assert!((rect_tr1.y - (rect_tr0.y + 50.0)).abs() < 1e-6);
-    assert_eq!(rect_path1, rect_path0);
+    let (line_tr1, line_path1) = line_snapshot(&app);
+    assert!((line_tr1.x - (line_tr0.x - 20.0)).abs() < 1e-6);
+    assert!((line_tr1.y - (line_tr0.y + 40.0)).abs() < 1e-6);
+    assert_eq!(line_path1, line_path0);
 
-    // Dragging on the line's stroke translates the whole line cleanly without bending it
+    // Dragging an UNSELECTED unfilled rectangle's top edge bends it directly into a CurveTo.
+    app.tools.clear_selection();
     app.tools.on_pointer_down(
-        Point::new(475.0, 150.0),
+        Point::new(200.0, 100.0),
         false,
         8.0,
         &mut app.project,
@@ -2713,7 +2737,7 @@ fn selection_tool_moves_unfilled_shapes_without_bending_strokes() {
         0.6,
     );
     app.tools.on_pointer_drag(
-        Point::new(455.0, 190.0),
+        Point::new(200.0, 60.0),
         false,
         &mut app.project,
         0,
@@ -2724,12 +2748,17 @@ fn selection_tool_moves_unfilled_shapes_without_bending_strokes() {
     assert!(
         app.tools
             .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
-            .expect("move line")
+            .expect("bend unselected rect edge")
     );
-    let (line_tr1, line_path1) = line_snapshot(&app);
-    assert!((line_tr1.x - (line_tr0.x - 20.0)).abs() < 1e-6);
-    assert!((line_tr1.y - (line_tr0.y + 40.0)).abs() < 1e-6);
-    assert_eq!(line_path1, line_path0);
+    let (rect_tr1, rect_path1) = rect_snapshot(&app);
+    assert!((rect_tr1.x - rect_tr0.x).abs() < 1e-6);
+    assert!((rect_tr1.y - rect_tr0.y).abs() < 1e-6);
+    assert_ne!(rect_path1, rect_path0);
+    assert!(
+        rect_path1
+            .iter()
+            .any(|el| matches!(el, celari_model::elements::PathElement::CurveTo(..)))
+    );
 
     // 4. Subselection tool: hovering on the stroke STILL highlights hovered_edge for path editing
     app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Subselection));
@@ -2868,6 +2897,7 @@ fn project_custom_colors_appear_in_palette_and_survive_clr_reload() {
     }
 }
 
+
 #[test]
 fn timeline_and_inspector_layer_rename_with_undo_redo() {
     let mut app = CelariApp::new_headless();
@@ -2971,6 +3001,7 @@ fn stroke_color_multi_shape_segments_transparent_and_inspector_ui() {
             },
         ],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     };
 
     // Group 2 with a distinct fill to verify stroke updates do not clobber fills.
@@ -2991,6 +3022,7 @@ fn stroke_color_multi_shape_segments_transparent_and_inspector_ui() {
             fill_rule: FillRule::NonZero,
         }],
         transform: Transform2D::IDENTITY,
+        is_drawing_object: false,
     };
 
     app.history
@@ -3127,4 +3159,1653 @@ fn stroke_color_multi_shape_segments_transparent_and_inspector_ui() {
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
     }
+}
+
+#[test]
+fn coords_rotation_and_flip_roundtrip_zoom_and_pan() {
+    let mut vp = StageViewportTransform::new(1280, 720);
+    vp.update_metrics(
+        Rect::from_min_size(Pos2::new(40.0, 30.0), Vec2::new(900.0, 600.0)),
+        2.0,
+        1280,
+        720,
+    );
+    vp.fit_stage(20.0);
+    vp.rotate_by(35.0_f64.to_radians());
+    vp.toggle_flip_x();
+
+    let stage_pt = Point::new(310.0, 240.0);
+    let screen_pt = vp.stage_to_screen(stage_pt);
+    let back = vp.screen_to_stage(screen_pt);
+    assert!((back.x - stage_pt.x).abs() < 1e-3);
+    assert!((back.y - stage_pt.y).abs() < 1e-3);
+
+    let phys = vp.stage_to_physical(stage_pt);
+    let back_phys = vp.physical_to_stage(phys);
+    assert!((back_phys.x - stage_pt.x).abs() < 1e-3);
+    assert!((back_phys.y - stage_pt.y).abs() < 1e-3);
+
+    // Zoom centered under rotated + flipped cursor keeps world point pinned.
+    let cursor = Pos2::new(620.0, 290.0);
+    let before = vp.screen_to_stage(cursor);
+    vp.zoom_at_screen_pos(1.6, cursor);
+    let after = vp.screen_to_stage(cursor);
+    assert!((before.x - after.x).abs() < 1e-3);
+    assert!((before.y - after.y).abs() < 1e-3);
+
+    // Panning by screen delta moves the visible stage point by exact +delta on screen.
+    let probe = vp.center_stage;
+    let s_before = vp.stage_to_screen(probe);
+    vp.pan_by_screen_delta(Vec2::new(50.0, -30.0));
+    let s_after = vp.stage_to_screen(probe);
+    assert!((s_after.x - (s_before.x + 50.0)).abs() < 0.25);
+    assert!((s_after.y - (s_before.y - 30.0)).abs() < 0.25);
+
+    vp.reset_view();
+    assert_eq!(vp.rotation_rad, 0.0);
+    assert!(!vp.flip_x);
+    assert_eq!(vp.zoom, 1.0);
+}
+
+#[test]
+fn clipboard_copy_cut_paste_and_paste_in_place_across_frames() {
+    let mut app = CelariApp::new_headless();
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(200.0, 180.0), false, &mut app.project, 0, 0, 0, 0.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let orig_id = app.tools.selected_ids[0];
+
+    // Copy + Paste on same frame -> cascades by (24, 24) with fresh ElementId.
+    app.handle_shortcut(ShortcutAction::CopySelection);
+    assert!(app.clipboard.has_content());
+    let json = app.clipboard.to_json().expect("clipboard json");
+    assert!(app.clipboard.load_from_json(&json));
+
+    app.handle_shortcut(ShortcutAction::Paste);
+    let pasted_id = app.tools.selected_ids[0];
+    assert_ne!(pasted_id, orig_id);
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els.len(), 2);
+    let t0 = *els[0].transform().unwrap();
+    let t1 = *els[1].transform().unwrap();
+    assert!((t1.x - (t0.x + 24.0)).abs() < 1e-6);
+    assert!((t1.y - (t0.y + 24.0)).abs() < 1e-6);
+
+    // Cut removes in 1 undo step; Undo restores.
+    app.handle_shortcut(ShortcutAction::CutSelection);
+    assert_eq!(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        1
+    );
+    app.handle_shortcut(ShortcutAction::Undo);
+    assert_eq!(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Paste in Place onto a blank keyframe at frame 5 preserves exact coordinates.
+    app.current_frame = 5;
+    app.handle_shortcut(ShortcutAction::InsertBlankKeyframe);
+    app.handle_shortcut(ShortcutAction::PasteInPlace);
+    let f5_els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(5)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(f5_els.len(), 1);
+    let t5 = f5_els[0].transform().unwrap();
+    assert!((t5.x - t1.x).abs() < 1e-6);
+    assert!((t5.y - t1.y).abs() < 1e-6);
+}
+
+#[test]
+fn snap_point_and_rect_delta_cover_grid_guides_stage_and_objects() {
+    use crate::snap::{SnapSettings, snap_point, snap_rect_delta};
+
+    let mut snap = SnapSettings::default();
+    snap.snap_to_grid = true;
+    snap.grid_size = 32.0;
+    snap.guides_x.push(250.0);
+    let stage = (1280.0, 720.0);
+    let other = [kurbo::Rect::new(400.0, 100.0, 500.0, 200.0)];
+
+    // Snaps to vertical guide at x=250 and stage horizontal center y=360.
+    let res = snap_point(Point::new(253.0, 356.0), &snap, stage, &other, 8.0);
+    assert!(res.snapped_x);
+    assert!(res.snapped_y);
+    assert!((res.point.x - 250.0).abs() < 1e-6);
+    assert!((res.point.y - 360.0).abs() < 1e-6);
+    assert_eq!(res.guide_lines.len(), 2);
+
+    // Moving rect snaps its right edge cleanly to neighbor's left edge x=400.
+    let moving = kurbo::Rect::new(200.0, 100.0, 300.0, 180.0);
+    let (delta, lines) =
+        snap_rect_delta(moving, kurbo::Vec2::new(97.0, 2.0), &snap, stage, &other, 8.0);
+    assert!((delta.x - 100.0).abs() < 1e-6);
+    assert!((delta.y - 0.0).abs() < 1e-6);
+    assert!(!lines.is_empty());
+
+    // Pure grid snap when guides/stage/objects are disabled.
+    snap.snap_to_guides = false;
+    snap.snap_to_stage = false;
+    snap.snap_to_objects = false;
+    let g_res = snap_point(Point::new(66.0, 93.0), &snap, stage, &other, 8.0);
+    assert!((g_res.point.x - 64.0).abs() < 1e-6);
+    assert!((g_res.point.y - 96.0).abs() < 1e-6);
+}
+
+#[test]
+fn align_distribute_flip_and_group_ungroup_work_with_undo() {
+    use crate::align::{
+        AlignMode, DistributeMode, FlipAxis, apply_align_selection, apply_distribute_selection,
+        apply_flip_selection,
+    };
+    use crate::tools::element_world_bbox;
+
+    let mut app = CelariApp::new_headless();
+    app.tools.settings.object_drawing = true;
+    let draw_rect = |app: &mut CelariApp, x0: f64, y0: f64, x1: f64, y1: f64| {
+        app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+        app.tools.on_pointer_down(
+            Point::new(x0, y0),
+            false,
+            5.0,
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            0.0,
+        );
+        app.tools
+            .on_pointer_drag(Point::new(x1, y1), false, &mut app.project, 0, 0, 0, 0.1);
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap();
+        app.tools.selected_ids[0]
+    };
+
+    let r1 = draw_rect(&mut app, 100.0, 100.0, 150.0, 150.0);
+    let r2 = draw_rect(&mut app, 180.0, 200.0, 230.0, 250.0);
+    let r3 = draw_rect(&mut app, 500.0, 300.0, 550.0, 350.0);
+    let ids = vec![r1, r2, r3];
+
+    // Align Top across selection -> all share y0 = 100.
+    assert!(apply_align_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &ids,
+        AlignMode::Top,
+        false
+    ));
+    for id in &ids {
+        let el = app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .iter()
+            .find(|e| e.id() == *id)
+            .unwrap();
+        assert!((element_world_bbox(el, &app.project).y0 - 100.0).abs() < 1e-4);
+    }
+
+    // Distribute horizontally -> r2 center becomes midpoint of r1 (125) and r3 (525) = 325.
+    assert!(apply_distribute_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &ids,
+        DistributeMode::Horizontal
+    ));
+    let r2_el = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == r2)
+        .unwrap();
+    assert!((element_world_bbox(r2_el, &app.project).center().x - 325.0).abs() < 1e-4);
+
+    // Flip horizontal mirrors r1 and r3 around group center X=325.
+    assert!(apply_flip_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &ids,
+        FlipAxis::Horizontal
+    ));
+    let r1_after = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == r1)
+        .unwrap();
+    assert!((element_world_bbox(r1_after, &app.project).center().x - 525.0).abs() < 1e-4);
+    assert!(r1_after.transform().unwrap().scale_x < 0.0);
+
+    // Group -> 1 VectorObject with 3 shapes; Ungroup -> back to 3 objects.
+    app.tools.selected_ids = ids.clone();
+    app.handle_shortcut(ShortcutAction::GroupSelection);
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els.len(), 1);
+    let DisplayElement::VectorObject(grp) = &els[0] else {
+        panic!("expected grouped VectorObject");
+    };
+    assert_eq!(grp.shapes.len(), 3);
+
+    app.handle_shortcut(ShortcutAction::UngroupSelection);
+    assert_eq!(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn boolean_combine_sculpting_eraser_and_path_actions_undo_cleanly() {
+    use crate::path_actions::{
+        apply_boolean_combine, apply_convert_lines_to_fills, apply_offset_fill_selection,
+        apply_optimize_selection, apply_smooth_selection, apply_straighten_selection,
+    };
+    use crate::tools::element_world_bbox;
+    use celari_vector::BooleanOp;
+
+    let mut app = CelariApp::new_headless();
+    app.tools.settings.object_drawing = true;
+    let draw_rect = |app: &mut CelariApp, x0: f64, y0: f64, x1: f64, y1: f64| {
+        app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+        app.tools.on_pointer_down(
+            Point::new(x0, y0),
+            false,
+            5.0,
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            0.0,
+        );
+        app.tools
+            .on_pointer_drag(Point::new(x1, y1), false, &mut app.project, 0, 0, 0, 0.1);
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap();
+        app.tools.selected_ids[0]
+    };
+
+    let r1 = draw_rect(&mut app, 100.0, 100.0, 220.0, 220.0);
+    let r2 = draw_rect(&mut app, 160.0, 100.0, 280.0, 220.0);
+    let mut sel = vec![r1, r2];
+
+    // Boolean Union merges 2 overlapping rects into 1 covering [100..280].
+    assert!(apply_boolean_combine(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &mut sel,
+        BooleanOp::Union
+    ));
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els.len(), 1);
+    let bb = element_world_bbox(&els[0], &app.project);
+    assert!((bb.x0 - 100.0).abs() < 1.0 && (bb.x1 - 280.0).abs() < 1.0);
+
+    // Undo restores both original rectangles; test Punch (Difference), Intersect, Xor.
+    app.handle_shortcut(ShortcutAction::Undo);
+    assert_eq!(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        2
+    );
+    for op in [BooleanOp::Difference, BooleanOp::Intersection, BooleanOp::Xor] {
+        let mut s = vec![r1, r2];
+        assert!(apply_boolean_combine(
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            &mut s,
+            op
+        ));
+        app.handle_shortcut(ShortcutAction::Undo);
+    }
+
+    // Smooth, Straighten, Optimize, Convert Lines to Fills, and Offset Fill on r1.
+    let single = vec![r1];
+    assert!(apply_smooth_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &single,
+        0.6
+    ));
+    assert!(apply_straighten_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &single
+    ));
+    let _ = apply_optimize_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &single,
+        2.0,
+    );
+    assert!(apply_offset_fill_selection(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &single,
+        4.0
+    ));
+    assert!(apply_convert_lines_to_fills(
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        &single
+    ));
+
+    // Sculpting Eraser across a Brush stroke keeps the carved shape(s) instead of deleting all.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Brush));
+    app.tools.settings.brush_config.min_width = 18.0;
+    app.tools.settings.brush_config.max_width = 24.0;
+    app.tools.on_pointer_down(
+        Point::new(350.0, 400.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    for i in 1..=8 {
+        app.tools.on_pointer_drag(
+            Point::new(350.0 + i as f64 * 20.0, 400.0),
+            false,
+            &mut app.project,
+            0,
+            0,
+            0,
+            i as f64 * 0.05,
+        );
+    }
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let brush_id = app.tools.selected_ids[0];
+
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Eraser));
+    app.tools.settings.eraser_mode = EraserMode::Normal;
+    app.tools.settings.eraser_radius = 10.0;
+    app.tools.on_pointer_down(
+        Point::new(430.0, 360.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        1.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(430.0, 440.0), false, &mut app.project, 0, 0, 0, 1.1);
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap()
+    );
+    let brush_after = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == brush_id)
+        .expect("brush group remains after sculpting");
+    let DisplayElement::VectorObject(bg) = brush_after else {
+        panic!("expected VectorObject");
+    };
+    assert_eq!(bg.shapes.len(), 2, "brush stroke should be split into 2 carved halves");
+}
+
+#[test]
+fn tablet_pressure_curves_external_stylus_and_eraser_tip_auto_switch() {
+    use crate::tablet::{PressureCurve, StylusSample};
+    use crate::tools::element_world_bbox;
+
+    // Curve ordering & monotonicity
+    assert!(PressureCurve::Soft.apply(0.5) > PressureCurve::Linear.apply(0.5));
+    assert!(PressureCurve::Linear.apply(0.5) > PressureCurve::Firm.apply(0.5));
+
+    let mut app = CelariApp::new_headless();
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Brush));
+    app.tools.settings.brush_config.min_width = 2.0;
+    app.tools.settings.brush_config.max_width = 28.0;
+    app.tools.settings.brush_config.smoothing = 0.0;
+
+    // Low pressure stroke
+    app.tools.tablet.feed_external_stylus(StylusSample {
+        pressure: Some(0.1),
+        ..Default::default()
+    });
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(220.0, 100.0), false, &mut app.project, 0, 0, 0, 0.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let thin_id = app.tools.selected_ids[0];
+
+    // High pressure stroke
+    app.tools.tablet.feed_external_stylus(StylusSample {
+        pressure: Some(1.0),
+        ..Default::default()
+    });
+    app.tools.on_pointer_down(
+        Point::new(100.0, 220.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.2,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(220.0, 220.0), false, &mut app.project, 0, 0, 0, 0.3);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let thick_id = app.tools.selected_ids[0];
+
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    let thin_h = element_world_bbox(els.iter().find(|e| e.id() == thin_id).unwrap(), &app.project).height();
+    let thick_h = element_world_bbox(els.iter().find(|e| e.id() == thick_id).unwrap(), &app.project).height();
+    assert!(thick_h > thin_h * 3.0, "expected thick={thick_h} >> thin={thin_h}");
+
+    // Flipping stylus to eraser tip while Brush is active automatically erases.
+    app.tools.tablet.feed_external_stylus(StylusSample {
+        pressure: Some(1.0),
+        is_eraser_tip: true,
+        ..Default::default()
+    });
+    app.tools.settings.eraser_radius = 12.0;
+    app.tools.on_pointer_down(
+        Point::new(160.0, 180.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.4,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(160.0, 260.0), false, &mut app.project, 0, 0, 0, 0.5);
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap()
+    );
+    app.tools.tablet.clear_hardware_stylus();
+}
+
+#[test]
+fn brush_paint_modes_inside_behind_selection_and_zoom_lock() {
+    use crate::tools::{BrushPaintMode, element_world_bbox};
+
+    let mut app = CelariApp::new_headless();
+    // Base filled rectangle [100..250, 100..250]
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(250.0, 250.0), false, &mut app.project, 0, 0, 0, 0.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let base_id = app.tools.selected_ids[0];
+
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Brush));
+    app.tools.settings.brush_config.min_width = 16.0;
+    app.tools.settings.brush_config.max_width = 16.0;
+    app.tools.settings.brush_config.smoothing = 0.0;
+
+    // 1. Paint Inside starting inside rect and dragging far right -> clipped to x <= 251.
+    app.tools.settings.brush_paint_mode = BrushPaintMode::Inside;
+    app.tools.on_pointer_down(
+        Point::new(150.0, 150.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.2,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(400.0, 150.0), false, &mut app.project, 0, 0, 0, 0.3);
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap()
+    );
+    let inside_id = app.tools.selected_ids[0];
+    let inside_bb = element_world_bbox(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .iter()
+            .find(|e| e.id() == inside_id)
+            .unwrap(),
+        &app.project,
+    );
+    assert!(inside_bb.x1 <= 251.0, "Paint Inside leaked right: {inside_bb:?}");
+    app.handle_shortcut(ShortcutAction::Undo);
+
+    // 2. Paint Behind inserts at index 0 behind the base rect.
+    app.tools.settings.brush_paint_mode = BrushPaintMode::Behind;
+    app.tools.on_pointer_down(
+        Point::new(50.0, 150.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.4,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(300.0, 150.0), false, &mut app.project, 0, 0, 0, 0.5);
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap()
+    );
+    let els_behind = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els_behind[0].id(), app.tools.selected_ids[0]);
+    assert_eq!(els_behind[1].id(), base_id);
+    app.handle_shortcut(ShortcutAction::Undo);
+
+    // 3. Paint Selection clips strictly to selected base rect.
+    app.tools.select_only(base_id);
+    app.tools.settings.brush_paint_mode = BrushPaintMode::Selection;
+    app.tools.on_pointer_down(
+        Point::new(20.0, 180.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.6,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(350.0, 180.0), false, &mut app.project, 0, 0, 0, 0.7);
+    assert!(
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap()
+    );
+    let sel_els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    let clipped_bb = element_world_bbox(sel_els.last().unwrap(), &app.project);
+    assert!(clipped_bb.x0 >= 99.0 && clipped_bb.x1 <= 251.0);
+    app.handle_shortcut(ShortcutAction::Undo);
+
+    // 4. Lock size to zoom scales world width by 1 / zoom.
+    app.tools.settings.brush_paint_mode = BrushPaintMode::Normal;
+    app.tools.settings.brush_config.lock_size_to_zoom = true;
+    app.tools.viewport_zoom = 1.0;
+    app.tools.on_pointer_down(
+        Point::new(100.0, 400.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.8,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(200.0, 400.0), false, &mut app.project, 0, 0, 0, 0.9);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let z1_id = app.tools.selected_ids[0];
+
+    app.tools.viewport_zoom = 2.0;
+    app.tools.on_pointer_down(
+        Point::new(100.0, 500.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        1.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(200.0, 500.0), false, &mut app.project, 0, 0, 0, 1.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let z2_id = app.tools.selected_ids[0];
+
+    let zels = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    let h1 = element_world_bbox(zels.iter().find(|e| e.id() == z1_id).unwrap(), &app.project).height();
+    let h2 = element_world_bbox(zels.iter().find(|e| e.id() == z2_id).unwrap(), &app.project).height();
+    assert!((h1 / h2 - 2.0).abs() < 0.25, "expected h1={h1} ~= 2*h2={h2}");
+}
+
+#[test]
+fn phase4_shortcuts_pen_lasso_eyedropper_and_ink_bottle() {
+    use crate::tools::LassoMode;
+
+    let none = Modifiers::NONE;
+    assert_eq!(
+        resolve_key_shortcut(Key::P, none, false),
+        Some(ShortcutAction::SelectTool(ToolKind::Pen))
+    );
+    assert_eq!(
+        resolve_key_shortcut(Key::L, none, false),
+        Some(ShortcutAction::SelectTool(ToolKind::Lasso))
+    );
+    assert_eq!(
+        resolve_key_shortcut(Key::I, none, false),
+        Some(ShortcutAction::SelectTool(ToolKind::Eyedropper))
+    );
+    assert_eq!(
+        resolve_key_shortcut(Key::S, none, false),
+        Some(ShortcutAction::SelectTool(ToolKind::InkBottle))
+    );
+    // Ctrl+S MUST remain SaveProject!
+    assert_eq!(
+        resolve_key_shortcut(Key::S, Modifiers::CTRL, false),
+        Some(ShortcutAction::SaveProject)
+    );
+
+    let mut app = CelariApp::new_headless();
+    // 1. Pen draws a closed curved triangle with Bezier handles.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Pen));
+    app.tools.settings.fill_color = ColorRef::Literal(ColorRgba8::new(0x11, 0x88, 0xCC, 255));
+    app.tools.settings.stroke_color = ColorRef::Literal(ColorRgba8::new(0x22, 0x22, 0x22, 255));
+    app.tools.settings.stroke_width = 5.0;
+
+    for (x, y, dx, dy, t) in [
+        (100.0, 100.0, 20.0, -25.0, 0.0),
+        (240.0, 100.0, 20.0, 25.0, 0.2),
+        (170.0, 230.0, -20.0, 0.0, 0.4),
+    ] {
+        app.tools.on_pointer_down(
+            Point::new(x, y),
+            false,
+            8.0,
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            t,
+        );
+        app.tools
+            .on_pointer_drag(Point::new(x + dx, y + dy), false, &mut app.project, 0, 0, 0, t + 0.05);
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap();
+    }
+    // Click near start node to close.
+    assert!(app.tools.on_pointer_down(
+        Point::new(102.0, 101.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.6,
+    ));
+    let pen_id = app.tools.selected_ids[0];
+    assert_eq!(app.tools.active_pen_node_count(), 0);
+
+    // 2. Eyedropper samples the pen shape's fill and stroke width.
+    app.tools.settings.fill_color = ColorRef::Literal(ColorRgba8::new(0xFF, 0x00, 0x00, 255));
+    app.tools.settings.stroke_width = 1.0;
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Eyedropper));
+    app.tools.on_pointer_down(
+        Point::new(170.0, 140.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.8,
+    );
+    assert_eq!(
+        app.tools.settings.fill_color,
+        ColorRef::Literal(ColorRgba8::new(0x11, 0x88, 0xCC, 255))
+    );
+    assert!((app.tools.settings.stroke_width - 5.0).abs() < 1e-6);
+
+    // 3. Ink Bottle updates stroke color/width without altering fill.
+    let new_stroke = ColorRef::Literal(ColorRgba8::new(0xEE, 0x55, 0x22, 255));
+    app.tools.settings.stroke_color = new_stroke;
+    app.tools.settings.stroke_width = 9.0;
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::InkBottle));
+    assert!(app.tools.on_pointer_down(
+        Point::new(170.0, 140.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.9,
+    ));
+    let DisplayElement::VectorObject(g) = &app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+    else {
+        panic!("expected VectorObject");
+    };
+    assert_eq!(g.shapes[0].stroke.as_ref().unwrap().color, new_stroke);
+    assert!((g.shapes[0].stroke.as_ref().unwrap().width - 9.0).abs() < 1e-6);
+    assert!(g.shapes[0].fill.is_some());
+
+    // 4. Lasso selects the shape inside its freehand loop.
+    app.tools.clear_selection();
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Lasso));
+    app.tools.settings.lasso_mode = LassoMode::Freehand;
+    app.tools.on_pointer_down(
+        Point::new(50.0, 50.0),
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        1.0,
+    );
+    for (x, y) in [(320.0, 50.0), (320.0, 300.0), (50.0, 300.0)] {
+        app.tools
+            .on_pointer_drag(Point::new(x, y), false, &mut app.project, 0, 0, 0, 1.05);
+    }
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    assert_eq!(app.tools.selected_ids, vec![pen_id]);
+}
+
+#[test]
+fn subselection_multi_node_marquee_and_delete_nodes() {
+    let mut app = CelariApp::new_headless();
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(220.0, 220.0), false, &mut app.project, 0, 0, 0, 0.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+
+    // Subselection node marquee captures only top edge anchors (2 nodes).
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Subselection));
+    app.tools.on_pointer_down(
+        Point::new(80.0, 80.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.2,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(240.0, 130.0), false, &mut app.project, 0, 0, 0, 0.3);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    assert_eq!(app.tools.selected_nodes.len(), 2);
+
+    // Deleting 1 selected node turns the 4-corner rect into a triangle.
+    app.tools.selected_nodes.truncate(1);
+    app.handle_shortcut(ShortcutAction::DeleteSelection);
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    let DisplayElement::VectorObject(g) = &els[0] else {
+        panic!("expected VectorObject");
+    };
+    assert_eq!(g.shapes[0].path.to_kurbo().segments().count(), 3);
+}
+
+#[test]
+fn phase5_gradient_transform_width_tool_and_symbol_color_effects() {
+    use crate::tools::FillKind;
+    use celari_model::{
+        ColorEffect, DisplayElement, ElementId, FillStyle, Project, Symbol, SymbolInstance,
+        SymbolKind, SymbolPlayback, Timeline, Transform2D, UpdateElementAppearanceCommand,
+    };
+
+    // 1. Shortcuts F & U select GradientTransform & WidthTool.
+    assert_eq!(
+        resolve_key_shortcut(Key::F, Modifiers::NONE, false),
+        Some(ShortcutAction::SelectTool(ToolKind::GradientTransform))
+    );
+    assert_eq!(
+        resolve_key_shortcut(Key::U, Modifiers::NONE, false),
+        Some(ShortcutAction::SelectTool(ToolKind::WidthTool))
+    );
+
+    let mut app = CelariApp::new_headless();
+    app.tools.settings.fill_kind = FillKind::LinearGradient;
+    app.tools.settings.lock_fill = false;
+
+    // 2. Draw a rectangle with a LinearGradient fill & stroke.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+    app.tools.on_pointer_down(
+        Point::new(100.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(300.0, 200.0), false, &mut app.project, 0, 0, 0, 0.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+
+    let rect_id = app.tools.selected_ids[0];
+    let get_shape = |p: &Project| match &p.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()[0]
+    {
+        DisplayElement::VectorObject(g) => g.shapes[0].clone(),
+        _ => panic!("expected VectorObject"),
+    };
+    let s0 = get_shape(&app.project);
+    let orig_end = match &s0.fill {
+        Some(FillStyle::LinearGradient { end, .. }) => end,
+        other => panic!("expected LinearGradient, got {other:?}"),
+    };
+    assert!((orig_end[0] - 300.0).abs() < 1e-6);
+
+    // 3. GradientTransform (F): drag End handle to (360, 180) and verify commit + undo.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::GradientTransform));
+    let overlay = app.tools.build_overlay(&app.project, 0, 0, 0);
+    assert!(overlay.gradient_gizmo.is_some());
+    app.tools.on_pointer_down(
+        Point::new(orig_end[0], orig_end[1]),
+        false,
+        10.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.2,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(360.0, 180.0), false, &mut app.project, 0, 0, 0, 0.3);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    match &get_shape(&app.project).fill {
+        Some(FillStyle::LinearGradient { end, .. }) => {
+            assert!((end[0] - 360.0).abs() < 1e-6);
+            assert!((end[1] - 180.0).abs() < 1e-6);
+        }
+        other => panic!("expected LinearGradient after drag, got {other:?}"),
+    }
+    app.history.undo(&mut app.project).unwrap();
+    match &get_shape(&app.project).fill {
+        Some(FillStyle::LinearGradient { end, .. }) => {
+            assert!((end[0] - orig_end[0]).abs() < 1e-6);
+        }
+        other => panic!("expected LinearGradient after undo, got {other:?}"),
+    }
+
+    // 4. WidthTool (U): drag top edge midpoint symmetrically and verify width_profile + undo.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::WidthTool));
+    app.tools.select_only(rect_id);
+    app.tools.alt_held = false;
+    app.tools.on_pointer_down(
+        Point::new(200.0, 100.0),
+        false,
+        12.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.4,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(200.0, 88.0), false, &mut app.project, 0, 0, 0, 0.5);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let widened = get_shape(&app.project).stroke.unwrap();
+    assert!(!widened.width_profile.is_empty());
+    assert!(widened.width_profile[0].left_ratio > 1.5);
+    assert!(
+        (widened.width_profile[0].left_ratio - widened.width_profile[0].right_ratio).abs() < 1e-6
+    );
+    app.history.undo(&mut app.project).unwrap();
+    assert!(get_shape(&app.project).stroke.unwrap().width_profile.is_empty());
+
+    // 5. SymbolInstance ColorEffect (Tint + Alpha) + BlendMode via UpdateElementAppearanceCommand.
+    let sym_id = celari_model::SymbolId::new();
+    app.project.library.symbols.insert(
+        sym_id,
+        Symbol {
+            id: sym_id,
+            name: "FxSym".to_string(),
+            kind: SymbolKind::Graphic,
+            timeline: Timeline::default(),
+            pivot: [0.0, 0.0],
+            folder_id: None,
+            source_link: None,
+        },
+    );
+    let inst_id = ElementId::new();
+    let scene_id = app.project.scenes[0].id;
+    let layer_id = app.project.scenes[0].timeline.layers[0].id;
+    app.history
+        .execute(
+            Box::new(celari_model::AddElementCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                DisplayElement::SymbolInstance(SymbolInstance {
+                    id: inst_id,
+                    symbol_id: sym_id,
+                    transform: Transform2D::IDENTITY,
+                    color_effect: ColorEffect::default(),
+                    playback: SymbolPlayback::Loop,
+                    first_frame: 0,
+                    blend_mode: celari_model::BlendMode::Normal,
+                }),
+            )),
+            &mut app.project,
+        )
+        .unwrap();
+    let fx = ColorEffect {
+        alpha: 0.6,
+        brightness: 0.15,
+        tint_color: Some(ColorRef::Literal(ColorRgba8::new(255, 60, 60, 255))),
+        tint_amount: 0.5,
+    };
+    app.history
+        .execute(
+            Box::new(UpdateElementAppearanceCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                inst_id,
+                fx,
+                celari_model::BlendMode::Screen,
+            )),
+            &mut app.project,
+        )
+        .unwrap();
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    let DisplayElement::SymbolInstance(inst) = els.iter().find(|e| e.id() == inst_id).unwrap()
+    else {
+        panic!("expected SymbolInstance");
+    };
+    assert_eq!(inst.color_effect, fx);
+    assert_eq!(inst.blend_mode, celari_model::BlendMode::Screen);
+}
+
+#[test]
+fn phase6_polystar_text_break_apart_free_transform_skew_multi_symbol_edit_and_svg_import() {
+    use crate::tools::FreeTransformMode;
+    use celari_model::{
+        DisplayElement, ElementId, TextElement, UpdateTextElementCommand,
+    };
+
+    // 1. Shortcuts G & T select Polystar & Text.
+    assert_eq!(
+        resolve_key_shortcut(Key::G, Modifiers::NONE, false),
+        Some(ShortcutAction::SelectTool(ToolKind::Polystar))
+    );
+    assert_eq!(
+        resolve_key_shortcut(Key::T, Modifiers::NONE, false),
+        Some(ShortcutAction::SelectTool(ToolKind::Text))
+    );
+
+    let mut app = CelariApp::new_headless();
+
+    // 2. Draw a Polystar and an Oval donut arc.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Polystar));
+    app.tools.on_pointer_down(
+        Point::new(150.0, 150.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.0,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(210.0, 150.0), false, &mut app.project, 0, 0, 0, 0.1);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let star_id = app.tools.selected_ids[0];
+
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Oval));
+    app.tools.settings.oval_start_angle_deg = 0.0;
+    app.tools.settings.oval_end_angle_deg = 270.0;
+    app.tools.settings.oval_inner_radius = 0.4;
+    app.tools.on_pointer_down(
+        Point::new(300.0, 100.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.2,
+    );
+    app.tools
+        .on_pointer_drag(Point::new(400.0, 200.0), false, &mut app.project, 0, 0, 0, 0.3);
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let oval_id = app.tools.selected_ids[0];
+
+    // 3. Create Text element, edit via UpdateTextElementCommand, Break Apart (Ctrl+B), then Undo.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Text));
+    app.tools.on_pointer_down(
+        Point::new(500.0, 200.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.4,
+    );
+    let text_id = app.tools.selected_ids[0];
+    let scene_id = app.project.scenes[0].id;
+    let layer_id = app.project.scenes[0].timeline.layers[0].id;
+    let orig_text = match app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == text_id)
+        .unwrap()
+    {
+        DisplayElement::Text(t) => t.clone(),
+        other => panic!("expected Text, got {other:?}"),
+    };
+    let mut edited_text = orig_text;
+    edited_text.text = "AB".to_string();
+    app.history
+        .execute(
+            Box::new(UpdateTextElementCommand::new(
+                scene_id,
+                layer_id,
+                0,
+                text_id,
+                edited_text,
+            )),
+            &mut app.project,
+        )
+        .unwrap();
+    app.handle_shortcut(ShortcutAction::BreakApartSymbol);
+    let outlined_id = app.tools.selected_ids[0];
+    match app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == outlined_id)
+        .unwrap()
+    {
+        DisplayElement::VectorObject(g) => assert_eq!(g.shapes.len(), 2),
+        other => panic!("expected outlined VectorObject, got {other:?}"),
+    }
+    app.history.undo(&mut app.project).unwrap();
+    assert!(
+        app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, DisplayElement::Text(t) if t.text == "AB"))
+    );
+    let _: fn() -> ElementId = ElementId::new;
+    let _ = std::mem::size_of::<TextElement>();
+
+    // 4. FreeTransform (Q): edge skew, multi-select transform, and Envelope warp.
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::FreeTransform));
+    app.tools.select_only(star_id);
+    // Drag along the top edge (not midpoint) to skew_x.
+    let star_ov = app.tools.build_overlay(&app.project, 0, 0, 0).free_transform.unwrap();
+    let skew_grab = star_ov.corners_world[0].lerp(star_ov.edge_mids_world[0], 0.45);
+    app.tools.on_pointer_down(
+        skew_grab,
+        false,
+        6.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.5,
+    );
+    app.tools.on_pointer_drag(
+        skew_grab + kurbo::Vec2::new(30.0, 0.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.6,
+    );
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let skewed_t = *app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == star_id)
+        .unwrap()
+        .transform()
+        .unwrap();
+    assert!(skewed_t.skew_x.abs() > 0.1, "expected skew_x change, got {}", skewed_t.skew_x);
+
+    // Multi-selection drag moves both star & oval together.
+    app.tools.selected_ids = vec![star_id, oval_id];
+    let multi_ov = app.tools.build_overlay(&app.project, 0, 0, 0).free_transform.unwrap();
+    let multi_center = multi_ov.pivot_world;
+    app.tools.on_pointer_down(
+        multi_center,
+        false,
+        6.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.7,
+    );
+    app.tools.on_pointer_drag(
+        multi_center + kurbo::Vec2::new(40.0, 20.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        0.8,
+    );
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    let star_after = *app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find(|e| e.id() == star_id)
+        .unwrap()
+        .transform()
+        .unwrap();
+    assert!((star_after.x - (skewed_t.x + 40.0)).abs() < 1.0);
+    app.history.undo(&mut app.project).unwrap();
+
+    // Envelope warp distorts corner of oval shape.
+    app.tools.select_only(oval_id);
+    app.tools.settings.free_transform_mode = FreeTransformMode::Envelope;
+    let env_ov = app.tools.build_overlay(&app.project, 0, 0, 0).free_transform.unwrap();
+    assert!(env_ov.envelope_mode);
+    app.tools.on_pointer_down(
+        env_ov.corners_world[0],
+        false,
+        8.0,
+        &mut app.project,
+        &mut app.history,
+        0,
+        0,
+        0,
+        0.9,
+    );
+    app.tools.on_pointer_drag(
+        env_ov.corners_world[0] + kurbo::Vec2::new(-25.0, -15.0),
+        false,
+        &mut app.project,
+        0,
+        0,
+        0,
+        1.0,
+    );
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+        .unwrap();
+    app.history.undo(&mut app.project).unwrap();
+
+    // 5. In-place Symbol editing with scratch scene cleanup + isolated Undo history.
+    let conv_cmd = celari_model::ConvertSelectionToSymbolCommand::new(
+        scene_id,
+        layer_id,
+        0,
+        vec![star_id],
+        "StarSym",
+        celari_model::elements::SymbolKind::Graphic,
+        [150.0, 150.0],
+    );
+    app.history
+        .execute(Box::new(conv_cmd), &mut app.project)
+        .expect("convert star to symbol");
+    let sym_inst = match app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            DisplayElement::SymbolInstance(s) => Some(s.clone()),
+            _ => None,
+        })
+    {
+        Some(s) => s,
+        None => panic!("expected SymbolInstance after F8"),
+    };
+    let orig_sym_len = app.project.library.symbols[&sym_inst.symbol_id].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap()
+        .len();
+    app.enter_symbol_edit(sym_inst.symbol_id, sym_inst.transform);
+    assert!(app.is_editing_symbol());
+    assert_eq!(app.project.scenes.len(), 2);
+    // Draw a rectangle inside the symbol edit scratch scene.
+    app.tools.settings.object_drawing = true;
+    app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+    app.tools.on_pointer_down(
+        Point::new(0.0, 0.0),
+        false,
+        5.0,
+        &mut app.project,
+        &mut app.history,
+        app.scene_idx,
+        0,
+        0,
+        1.1,
+    );
+    app.tools.on_pointer_drag(
+        Point::new(40.0, 40.0),
+        false,
+        &mut app.project,
+        app.scene_idx,
+        0,
+        0,
+        1.2,
+    );
+    app.tools
+        .on_pointer_up(false, &mut app.project, &mut app.history, app.scene_idx, 0, 0)
+        .unwrap();
+    app.sync_active_symbol_edit();
+    let clean = app.clean_project_for_serialization();
+    assert_eq!(clean.scenes.len(), 1);
+    assert_eq!(
+        clean.library.symbols[&sym_inst.symbol_id].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        orig_sym_len + 1
+    );
+    app.exit_symbol_edit_to_depth(0);
+    assert!(!app.is_editing_symbol());
+    assert_eq!(app.project.scenes.len(), 1);
+    // Undo on parent history reverts symbol timeline cleanly without dangling scratch_scene_id!
+    app.history.undo(&mut app.project).unwrap();
+    assert_eq!(
+        app.project.library.symbols[&sym_inst.symbol_id].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .len(),
+        orig_sym_len
+    );
+
+    // 6. SVG import adds a VectorGroup and undoes cleanly.
+    let imported = app
+        .import_svg_str(
+            r##"<svg width="100" height="80"><rect x="0" y="0" width="50" height="40" fill="#ff0000"/></svg>"##,
+            "test.svg",
+        )
+        .expect("import_svg_str");
+    assert_eq!(imported, 1);
+    let svg_id = app.tools.selected_ids[0];
+    app.history.undo(&mut app.project).unwrap();
+    assert!(
+        !app.project.scenes[0].timeline.layers[0]
+            .keyframe_at(0)
+            .unwrap()
+            .1
+            .content
+            .as_vector()
+            .unwrap()
+            .iter()
+            .any(|e| e.id() == svg_id)
+    );
+}
+
+#[test]
+fn phase7_merge_drawing_default_object_toggle_j_and_close_unsaved_confirmation() {
+    use crate::app::PendingProjectTransition;
+    use celari_model::DisplayElement;
+
+    let mut app = CelariApp::new_headless();
+    // 1. Merge Drawing is the default; J toggles Object Drawing.
+    assert!(!app.tools.settings.object_drawing);
+    assert_eq!(
+        resolve_key_shortcut(Key::J, Modifiers::NONE, false),
+        Some(ShortcutAction::ToggleObjectDrawing)
+    );
+    app.handle_shortcut(ShortcutAction::ToggleObjectDrawing);
+    assert!(app.tools.settings.object_drawing);
+    app.handle_shortcut(ShortcutAction::ToggleObjectDrawing);
+    assert!(!app.tools.settings.object_drawing);
+
+    // 2. Two overlapping same-color rectangles fuse in Merge Drawing mode.
+    let draw_rect = |app: &mut CelariApp, x0: f64, y0: f64, x1: f64, y1: f64| {
+        app.handle_shortcut(ShortcutAction::SelectTool(ToolKind::Rectangle));
+        app.tools.on_pointer_down(
+            Point::new(x0, y0),
+            false,
+            5.0,
+            &mut app.project,
+            &mut app.history,
+            0,
+            0,
+            0,
+            0.0,
+        );
+        app.tools
+            .on_pointer_drag(Point::new(x1, y1), false, &mut app.project, 0, 0, 0, 0.1);
+        app.tools
+            .on_pointer_up(false, &mut app.project, &mut app.history, 0, 0, 0)
+            .unwrap();
+    };
+    app.tools.settings.use_stroke = false;
+    app.tools.settings.use_fill = true;
+    app.tools.settings.fill_color = ColorRef::Literal(ColorRgba8::new(220, 80, 50, 255));
+    draw_rect(&mut app, 100.0, 100.0, 200.0, 200.0);
+    draw_rect(&mut app, 160.0, 100.0, 260.0, 200.0);
+    let els = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els.len(), 1, "same-color merge rects must fuse into 1 element");
+
+    // 3. Different-color Object Drawing stays isolated until Break Apart (Ctrl+B).
+    app.handle_shortcut(ShortcutAction::ToggleObjectDrawing);
+    app.tools.settings.fill_color = ColorRef::Literal(ColorRgba8::new(50, 120, 220, 255));
+    draw_rect(&mut app, 140.0, 120.0, 220.0, 180.0);
+    let obj_id = app.tools.selected_ids[0];
+    let els2 = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert_eq!(els2.len(), 2);
+    assert!(matches!(&els2[1], DisplayElement::VectorObject(g) if g.is_drawing_object));
+    app.tools.select_only(obj_id);
+    app.handle_shortcut(ShortcutAction::BreakApartSymbol);
+    let els3 = app.project.scenes[0].timeline.layers[0]
+        .keyframe_at(0)
+        .unwrap()
+        .1
+        .content
+        .as_vector()
+        .unwrap();
+    assert!(els3.iter().all(|e| match e {
+        DisplayElement::VectorObject(g) => !g.is_drawing_object,
+        _ => true,
+    }));
+
+    // 4. Unsaved changes confirmation guards quitting / closing the window.
+    assert!(app.has_unsaved_changes());
+    let ctx = egui::Context::default();
+    app.request_quit(&ctx);
+    assert_eq!(app.pending_transition, Some(PendingProjectTransition::QuitApp));
+    assert!(!app.allow_close);
+    // Once saved/clean, request_quit allows immediate close.
+    app.pending_transition = None;
+    app.history.mark_saved();
+    assert!(!app.has_unsaved_changes());
+    app.request_quit(&ctx);
+    assert!(app.allow_close);
+    assert!(app.pending_transition.is_none());
 }
