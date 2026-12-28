@@ -10,16 +10,16 @@ interface Props {
 const { src, poster, title, caption, duration } = Astro.props;
 ---
 
-<figure class="celari-anim">
-  <div class="celari-anim-header">
-    <div class="celari-anim-title-wrap">
-      <span class="celari-anim-badge">Hyperframes</span>
-      <span class="celari-anim-title">{title}</span>
+<figure class="celaryr-anim">
+  <div class="celaryr-anim-header">
+    <div class="celaryr-anim-title-wrap">
+      <span class="celaryr-anim-badge">Hyperframes</span>
+      <span class="celaryr-anim-title">{title}</span>
     </div>
-    {duration && <span class="celari-anim-duration">{duration}</span>}
+    {duration && <span class="celaryr-anim-duration">{duration}</span>}
   </div>
 
-  <div class="celari-anim-frame">
+  <div class="celaryr-anim-frame">
     <video
       controls
       {...({ loading: 'lazy' } as Record<string, string>)}
@@ -36,14 +36,14 @@ const { src, poster, title, caption, duration } = Astro.props;
     </video>
   </div>
 
-  {caption && <figcaption class="celari-shot-caption">{caption}</figcaption>}
+  {caption && <figcaption class="celaryr-shot-caption">{caption}</figcaption>}
 </figure>
 
 <script>
   const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
 
   function syncReducedMotion(prefersReducedMotion: boolean) {
-    document.querySelectorAll<HTMLVideoElement>('.celari-anim video[autoplay]').forEach((video) => {
+    document.querySelectorAll<HTMLVideoElement>('.celaryr-anim video[autoplay]').forEach((video) => {
       if (prefersReducedMotion) {
         video.removeAttribute('autoplay');
         video.pause();
@@ -57,7 +57,7 @@ const { src, poster, title, caption, duration } = Astro.props;
   });
 
   if (!Object.hasOwn(HTMLMediaElement.prototype, 'loading')) {
-    const lazyVideos = document.querySelectorAll<HTMLVideoElement>('.celari-anim video[loading="lazy"]');
+    const lazyVideos = document.querySelectorAll<HTMLVideoElement>('.celaryr-anim video[loading="lazy"]');
     const observer = new IntersectionObserver(
       (entries, obs) => {
         for (const entry of entries) {
@@ -90,8 +90,8 @@ const { src, poster, title, caption, duration } = Astro.props;
     );
 
     lazyVideos.forEach((video) => {
-      if (video.dataset.celariLazyBound === '1') return;
-      video.dataset.celariLazyBound = '1';
+      if (video.dataset.celaryrLazyBound === '1') return;
+      video.dataset.celaryrLazyBound = '1';
       if (video.hasAttribute('poster')) {
         video.dataset.poster = video.getAttribute('poster') ?? '';
         video.removeAttribute('poster');

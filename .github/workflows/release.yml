@@ -132,8 +132,8 @@ jobs:
               f.write(updated)
           PY
 
-      - name: Build release binaries (celari-app & celari-cli)
-        run: cargo build --release -p celari-app -p celari-cli
+      - name: Build release binaries (celaryr-app & celaryr-cli)
+        run: cargo build --release -p celaryr-app -p celaryr-cli
 
       - name: Package Linux installers (.deb, .AppImage, .tar.gz)
         run: |
@@ -144,7 +144,7 @@ jobs:
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: celari-linux-x86_64
+          name: celaryr-linux-x86_64
           path: dist/*
           if-no-files-found: error
 
@@ -162,7 +162,7 @@ jobs:
       - name: Download Linux release artifacts
         uses: actions/download-artifact@v4
         with:
-          name: celari-linux-x86_64
+          name: celaryr-linux-x86_64
           path: dist
 
       - name: Create and push git tag
@@ -180,7 +180,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.version.outputs.tag }}
-          name: Celari ${{ needs.version.outputs.tag }}
+          name: Celaryr ${{ needs.version.outputs.tag }}
           generate_release_notes: true
           files: |
             dist/*.deb

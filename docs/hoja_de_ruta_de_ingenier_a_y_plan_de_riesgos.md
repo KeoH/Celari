@@ -1,5 +1,5 @@
 # Hoja de Ruta de Ingeniería, Gestión de Riesgos y Plan de Pruebas
-**Proyecto:** Celari  
+**Proyecto:** Celaryr  
 **Versión:** 1.2  
 
 ---
@@ -10,14 +10,14 @@ El desarrollo se planifica de forma incremental para validar cuanto antes los do
 
 ### Fase 0: Fundación y *Spikes* Técnicos (Semanas 1 - 3)
 *Objetivo: Validar el stack tecnológico y eliminar incógnitas de rendimiento antes de construir la UI completa.*
-* [ ] Configurar el Cargo Workspace con los 7 crates base (`celari-*`) y CI multiplataforma (GitHub Actions para Windows, macOS y Linux).
+* [ ] Configurar el Cargo Workspace con los 7 crates base (`celaryr-*`) y CI multiplataforma (GitHub Actions para Windows, macOS y Linux).
 * [ ] **Spike A (Gráficos):** Integrar `eframe` (`egui` + `wgpu`) con un viewport incrustado de `vello_gpu` dibujando 5.000 curvas Bézier animadas a 60 FPS.
 * [ ] **Spike B (Audio):** Prototipo con `cpal` + `symphonia` que reproduzca una pista WAV/MP3 con un contador atómico y permita *scrubbing* de baja latencia.
 * [ ] **Spike C (Exportación):** Renderizar 120 fotogramas sintéticos en memoria + mezcla PCM y validar ambas salidas: (1) paquete **Secuencia PNG (con alfa recto) + WAV 24-bit** en Rust puro (`png` + `hound`) y (2) `.mp4` (H.264/AAC) mediante tubería a FFmpeg, midiendo el desfase A/V.
 
 ### Fase 1: Lienzo Vectorial y Línea de Tiempo (Semanas 4 - 9)
 *Objetivo: Poder crear animaciones cuadro a cuadro y guardar proyectos.*
-* [ ] Implementar `celari-model` completo y el patrón de comandos (*Undo/Redo*).
+* [ ] Implementar `celaryr-model` completo y el patrón de comandos (*Undo/Redo*).
 * [ ] Herramientas de dibujo en modo *Object Drawing*: Lápiz con suavizado Bézier, Pincel, Rectángulo, Óvalo, Línea y Borrador.
 * [ ] Herramienta de selección y deformación directa de curvas (curvar aristas arrastrando el ratón).
 * [ ] Widget personalizado de Línea de Tiempo (*Timeline*): capas, *keyframes* (`F5`, `F6`, `F7`), arrastrar fotogramas y cabezal (*playhead*).
@@ -68,8 +68,8 @@ El desarrollo se planifica de forma incremental para validar cuanto antes los do
 ## 3. Estrategia de Pruebas y Aseguramiento de Calidad (QA)
 
 ### 3.1 Pruebas Unitarias y Basadas en Propiedades (*Property-Based Testing*)
-* **`celari-vector`:** Uso del crate `proptest` para generar miles de combinaciones aleatorias de curvas Bézier, validando que las operaciones de corte, suavizado y relleno nunca entren en pánico (`panic!`) ni produzcan coordenadas `NaN`/`Inf`.
-* **`celari-timeline`:** Pruebas exhaustivas de anidamiento de símbolos (incluyendo detección de ciclos infinitos si un símbolo intenta contenerse a sí mismo) y continuidad matemática de *tweens*.
+* **`celaryr-vector`:** Uso del crate `proptest` para generar miles de combinaciones aleatorias de curvas Bézier, validando que las operaciones de corte, suavizado y relleno nunca entren en pánico (`panic!`) ni produzcan coordenadas `NaN`/`Inf`.
+* **`celaryr-timeline`:** Pruebas exhaustivas de anidamiento de símbolos (incluyendo detección de ciclos infinitos si un símbolo intenta contenerse a sí mismo) y continuidad matemática de *tweens*.
 
 ### 3.2 Pruebas de Regresión Visual (*Golden Image Tests*)
 * Mantener una batería de proyectos `.clr` de referencia que cubran gradientes, máscaras, *onion skin*, símbolos anidados y *tweens*.
@@ -85,7 +85,7 @@ El desarrollo se planifica de forma incremental para validar cuanto antes los do
 
 ## 4. Primeros Pasos Inmediatos para el Equipo
 
-1. **Arquitecto / Tech Lead:** Crear el repositorio base con la estructura de Cargo Workspace (`celari-*`) y aprobar los *Spikes* de la Fase 0.
-2. **Ingeniero de Gráficos:** Implementar la integración `egui` + `vello_gpu` y definir la API de `celari-render`.
+1. **Arquitecto / Tech Lead:** Crear el repositorio base con la estructura de Cargo Workspace (`celaryr-*`) y aprobar los *Spikes* de la Fase 0.
+2. **Ingeniero de Gráficos:** Implementar la integración `egui` + `vello_gpu` y definir la API de `celaryr-render`.
 3. **Ingeniero de Audio/Multimedia:** Implementar el decodificador `symphonia` + reloj maestro en `cpal` y validar tanto el exportador Rust puro (PNG + WAV) como el *pipe* a FFmpeg.
 4. **Diseño UX/UI:** Definir el mapa de atajos de teclado (manteniendo compatibilidad por defecto con los atajos históricos de Flash: `V`, `A`, `B`, `Y`, `K`, `Q`, `F5`-`F8`, `,`, `.`) y los *wireframes* del espacio de trabajo.

@@ -1,7 +1,7 @@
 {
   "version": 1,
   "historyId": "6f0f022c-3218-4f30-8f0b-0409e599d04f",
-  "currentRevision": "184165b4-8ac5-4761-8b32-662e19e3e091",
+  "currentRevision": "0c40f58b-d95e-4781-ae55-5234e19494d7",
   "pendingChanges": false,
   "files": {
     "assets/vendor/gsap.min.js": {
@@ -9,8 +9,8 @@
       "content": "/home/keoh/.cache/hyperframes/history/6f0f022c-3218-4f30-8f0b-0409e599d04f/blobs/3d/3d1bea374ab1b703cc5c4105358eec63c4465efdc573931dc116e34a0a190c1b"
     },
     "index.html": {
-      "hash": "dc5eaf2fdb0447e2e334c4de0ca2f13a3f906fcf7ea430b4aedca8c508e98541",
-      "content": "/home/keoh/.cache/hyperframes/history/6f0f022c-3218-4f30-8f0b-0409e599d04f/blobs/dc/dc5eaf2fdb0447e2e334c4de0ca2f13a3f906fcf7ea430b4aedca8c508e98541"
+      "hash": "a073f0e60669f654f488ea25e1808795e7430c3f5c215fdc2b9aa9b77faf2738",
+      "content": "/home/keoh/.cache/hyperframes/history/6f0f022c-3218-4f30-8f0b-0409e599d04f/blobs/a0/a073f0e60669f654f488ea25e1808795e7430c3f5c215fdc2b9aa9b77faf2738"
     }
   },
   "revisions": {
@@ -28,6 +28,21 @@
           "after": "/home/keoh/.cache/hyperframes/history/6f0f022c-3218-4f30-8f0b-0409e599d04f/blobs/dc/dc5eaf2fdb0447e2e334c4de0ca2f13a3f906fcf7ea430b4aedca8c508e98541"
         }
       }
+    },
+    "0c40f58b-d95e-4781-ae55-5234e19494d7": {
+      "actor": {
+        "kind": "outside",
+        "name": "Outside"
+      },
+      "label": "Changed outside the app",
+      "startedAt": 1798415833869,
+      "endedAt": 1798415833873,
+      "files": {
+        "index.html": {
+          "before": "/home/keoh/.cache/hyperframes/history/6f0f022c-3218-4f30-8f0b-0409e599d04f/blobs/dc/dc5eaf2fdb0447e2e334c4de0ca2f13a3f906fcf7ea430b4aedca8c508e98541",
+          "after": "/home/keoh/.cache/hyperframes/history/6f0f022c-3218-4f30-8f0b-0409e599d04f/blobs/a0/a073f0e60669f654f488ea25e1808795e7430c3f5c215fdc2b9aa9b77faf2738"
+        }
+      }
     }
   },
   "checks": {
@@ -42,13 +57,14 @@
   },
   "renders": {
     "latest": {
-      "id": "b03e54cc-ecfd-4ea1-8ae2-fbe128b22ef2",
-      "completedAt": 1795569437628,
-      "output": "/home/keoh/Proyectos/celari/apps/docs/public/videos/dibujo-vectorial-y-curvas.mp4",
+      "id": "0af99dd3-82a0-4c46-91f1-5b70fc2ba7ab",
+      "completedAt": 1798415837727,
+      "output": "/home/keoh/Proyectos/gamesuite/celari/apps/docs/public/videos/dibujo-vectorial-y-curvas.mp4",
       "status": "completed",
-      "revision": "184165b4-8ac5-4761-8b32-662e19e3e091"
+      "revision": "0c40f58b-d95e-4781-ae55-5234e19494d7"
     },
     "retainedRevisions": [
+      "0c40f58b-d95e-4781-ae55-5234e19494d7",
       "184165b4-8ac5-4761-8b32-662e19e3e091"
     ]
   },

@@ -1,5 +1,5 @@
 # Arquitectura Técnica y Stack Tecnológico (Rust)
-**Proyecto:** Celari  
+**Proyecto:** Celaryr  
 **Versión:** 1.2  
 
 ---
@@ -20,16 +20,16 @@ Este desacoplamiento permite:
 El repositorio se organizará como un **Cargo Workspace** modular con límites de dependencias estrictos:
 
 ```text
-celari/
+celaryr/
 ├── Cargo.toml                  # Definición del workspace
 └── crates/
-    ├── celari-model/           # Estructuras de datos, serialización (.clr), historial Undo/Redo
-    ├── celari-vector/          # Geometría Bézier, suavizado, booleanos, Merge Drawing, flood-fill
-    ├── celari-timeline/        # Evaluación de fotogramas, símbolos anidados, interpolación (tweens)
-    ├── celari-audio/           # Decodificación, mixer en tiempo real, scrubbing y renderizado offline
-    ├── celari-render/          # Traducción del grafo de escena a comandos de renderizado 2D (GPU/CPU)
-    ├── celari-export/          # Pipeline de exportación (Secuencia PNG + WAV, MP4, WebM, SVG)
-    └── celari-app/             # Binario ejecutable: GUI, gestión de ventanas, tableta y atajos
+    ├── celaryr-model/           # Estructuras de datos, serialización (.clr), historial Undo/Redo
+    ├── celaryr-vector/          # Geometría Bézier, suavizado, booleanos, Merge Drawing, flood-fill
+    ├── celaryr-timeline/        # Evaluación de fotogramas, símbolos anidados, interpolación (tweens)
+    ├── celaryr-audio/           # Decodificación, mixer en tiempo real, scrubbing y renderizado offline
+    ├── celaryr-render/          # Traducción del grafo de escena a comandos de renderizado 2D (GPU/CPU)
+    ├── celaryr-export/          # Pipeline de exportación (Secuencia PNG + WAV, MP4, WebM, SVG)
+    └── celaryr-app/             # Binario ejecutable: GUI, gestión de ventanas, tableta y atajos
 ```
 
 ---
@@ -56,19 +56,19 @@ Uno de los mayores retos técnicos al replicar Flash es su modelo de dibujo vect
 * **Operaciones booleanas y subdivisión planar:**
   * `flo_curves`: Muy útil por incluir intersecciones de curvas Bézier, expansión de trazos (*stroke-to-path*) y algoritmos de **relleno vectorial (*vector flood fill*)**, clave para la herramienta Bote de Pintura.
   * `linesweeper` / `i_overlay`: Alternativas especializadas de alto rendimiento en Rust para operaciones booleanas robustas (unión, intersección, diferencia) sobre curvas Bézier y polígonos sin fallos de precisión numérica.
-* **Estructura interna recomendada:** Para el modo *Merge Drawing*, implementar un **Grafo Planar de Semi-Aristas (*Half-Edge / DCEL Planar Subdivision*)** sobre curvas Bézier en `celari-vector`. Esto permite que al trazar una línea sobre un relleno, el grafo divida la cara en dos regiones independientes de forma instantánea.
+* **Estructura interna recomendada:** Para el modo *Merge Drawing*, implementar un **Grafo Planar de Semi-Aristas (*Half-Edge / DCEL Planar Subdivision*)** sobre curvas Bézier en `celaryr-vector`. Esto permite que al trazar una línea sobre un relleno, el grafo divida la cara en dos regiones independientes de forma instantánea.
 
 ### 3.4 Motor de Audio y Sincronización
 * **Decodificación de archivos:** `symphonia` (100% Rust, soporta WAV, MP3, OGG Vorbis, FLAC, AAC/MP4 sin dependencias nativas).
 * **Salida de audio de baja latencia:** `cpal` (interfaz multiplataforma sobre WASAPI, CoreAudio, ALSA/PipeWire).
 * **Gestión de reproducción o motor propio:**
   * Se puede iniciar con `kira` (que ya envuelve `cpal` + `symphonia` y ofrece relojes precisos, *tweens* de volumen y sub-pistas) para prototipado rápido, **o construir un mezclador propio ligero sobre `cpal` + `rtrb`** (cola *lock-free* SPSC).
-  * **Recomendación técnica:** Construir un mezclador PCM propio de punto flotante (`f32`, $48000\text{ Hz}$ estéreo) en `celari-audio` respaldado por `cpal` y `symphonia`. **Motivo:** Para el *audio scrubbing* (reproducir un bloque corto de audio en bucle o barrido al arrastrar el ratón sobre un fotograma) y para garantizar **exactitud de muestra idéntica** entre la vista previa y la exportación *offline*, un mezclador determinista controlado por índice de muestra (*sample clock*) es indispensable.
+  * **Recomendación técnica:** Construir un mezclador PCM propio de punto flotante (`f32`, $48000\text{ Hz}$ estéreo) en `celaryr-audio` respaldado por `cpal` y `symphonia`. **Motivo:** Para el *audio scrubbing* (reproducir un bloque corto de audio en bucle o barrido al arrastrar el ratón sobre un fotograma) y para garantizar **exactitud de muestra idéntica** entre la vista previa y la exportación *offline*, un mezclador determinista controlado por índice de muestra (*sample clock*) es indispensable.
   * **Remuestreo (*Resampling*):** `rubato` para convertir cualquier audio importado (ej. $44100\text{ Hz}$) a la frecuencia maestra del proyecto ($48000\text{ Hz}$) con alta calidad.
 
 ### 3.5 Exportación Multimedia (Montaje Externo y Video Cerrado)
 
-`celari-export` implementará dos pipelines complementarios sobre una misma fuente de evaluación de fotogramas y mezcla de audio:
+`celaryr-export` implementará dos pipelines complementarios sobre una misma fuente de evaluación de fotogramas y mezcla de audio:
 
 #### 3.5.1 Exportación para Montaje Externo (100% Rust Puro — Sin FFmpeg)
 Pensada para artistas que completan la edición, composición o etalonaje en software externo (DaVinci Resolve, Premiere Pro, After Effects, Blender VSE, Kdenlive). Al no depender de FFmpeg, garantiza máxima calidad sin pérdida, cero problemas de licencias y funcionamiento garantizado sin binarios externos:
@@ -77,7 +77,7 @@ Pensada para artistas que completan la edición, composición o etalonaje en sof
   * **Gestión correcta de transparencia:** Si el usuario activa fondo transparente, el pipeline realiza la des-premultiplicación de color (*unpremultiply alpha*) sobre el *framebuffer* de `vello` para escribir **alfa recto (*straight RGBA*)**, estándar exigido por los editores de video y PNG.
   * **Codificación paralela:** Los fotogramas rasterizados se comprimen a PNG en paralelo mediante `rayon` siguiendo nomenclatura estándar con relleno de ceros (`{prefijo}_000001.png`, `{prefijo}_000002.png`, ...).
 * **Pista de audio final sin pérdida (`hound`):**
-  * El mezclador *offline* de `celari-audio` vuelca la mezcla estéreo final directamente a un archivo **WAV PCM ($48000\text{ Hz}$, 24-bit entero o 32-bit *float*)** con un total exacto de $S_{\text{total}} = s_{\text{start}}(N)$ muestras para coincidir con el último fotograma del clip.
+  * El mezclador *offline* de `celaryr-audio` vuelca la mezcla estéreo final directamente a un archivo **WAV PCM ($48000\text{ Hz}$, 24-bit entero o 32-bit *float*)** con un total exacto de $S_{\text{total}} = s_{\text{start}}(N)$ muestras para coincidir con el último fotograma del clip.
   * En v1.0, el mismo bucle de exportación soporta la salida por capas de video separadas (secuencias PNG independientes por capa/grupo) y *stems* de audio por pista WAV.
 * **Estructura de salida generada:**
   ```text
@@ -100,7 +100,7 @@ Para exportar MP4 (H.264 + AAC) y WebM (VP9/AV1 + Opus) existen tres estrategias
 | **B. Bindings nativos (`ffmpeg-next`)** | `ffmpeg-next` (v9.x, compatible con FFmpeg moderno) | Todo ocurre en memoria (*in-process*), sin tuberías OS ni procesos externos; control fino de paquetes. | Compilación compleja en Windows/macOS; restricciones de licencias GPL si se habilita `libx264` estáticamente. |
 | **C. Rust Puro (Sin FFmpeg)** | `rav1e` (AV1), `mp4` / `matroska`, `opus` | 100% libre de dependencias C, binario único. | Falta codificador H.264/AAC libre de patentes rápido en Rust puro; AV1 en CPU es lento para exportaciones largas. |
 
-**Decisión arquitectónica:** Definir un *trait* `ExportBackend` en `celari-export` con dos implementaciones principales para el MVP:
+**Decisión arquitectónica:** Definir un *trait* `ExportBackend` en `celaryr-export` con dos implementaciones principales para el MVP:
 1. **`ImageSequenceAudioBackend` (100% Rust puro):** Secuencia PNG de alta calidad + WAV maestro (y *stems*/capas en v1.0).
 2. **`FfmpegSidecarBackend`:** Codificación y *muxing* a MP4 (H.264/AAC) y WebM (VP9/Opus), dejando la puerta abierta a `ffmpeg-next` o un backend nativo WebM/AV1 en el futuro.
 
@@ -141,7 +141,7 @@ Durante la reproducción dentro del editor, **el hilo de audio es la fuente de v
 3. Si un fotograma vectorial complejo tarda demasiado en dibujarse en equipos modestos, el editor **salta fotogramas visuales** (*frame dropping*) en lugar de ralentizar el audio, manteniendo la sincronización labial intacta tal como hacía el modo *Stream* de Flash.
 
 ### 4.2 Patrón de Comandos (*Undo/Redo*)
-Toda mutación del documento pasa por un objeto `Command` en `celari-model`:
+Toda mutación del documento pasa por un objeto `Command` en `celaryr-model`:
 * Las operaciones ligeras (mover un objeto, cambiar color, añadir keyframe) almacenan deltas pequeños.
 * Las operaciones destructivas de dibujo (*Merge Drawing*) almacenan instantáneas comprimidas únicamente de la celda (*Keyframe*) afectada, evitando clonar el proyecto entero en RAM.
 
@@ -150,5 +150,5 @@ Toda mutación del documento pasa por un objeto `Command` en `celari-model`:
 ## 5. Integración de Tabletas Gráficas y Entradas
 
 * `winit` (usado internamente por `eframe`) proporciona eventos básicos de puntero.
-* Para soporte completo de presión e inclinación del lápiz (*stylus*) en Windows (Windows Ink / Wintab), macOS (`NSEvent` pressure) y Linux (Wayland `zwp_tablet_v2` / XInput2), se encapsulará un módulo `input-tablet` en `celari-app` usando crates nativos o *bindings* ligeros (`octotablet` o integración directa sobre los *handles* de ventana de `raw-window-handle`).
+* Para soporte completo de presión e inclinación del lápiz (*stylus*) en Windows (Windows Ink / Wintab), macOS (`NSEvent` pressure) y Linux (Wayland `zwp_tablet_v2` / XInput2), se encapsulará un módulo `input-tablet` en `celaryr-app` usando crates nativos o *bindings* ligeros (`octotablet` o integración directa sobre los *handles* de ventana de `raw-window-handle`).
 * **Suavizado de trazo en tiempo real:** Aplicar un filtro de estabilización exponencial (*lazy brush* / media móvil ponderada) sobre los puntos crudos antes de ajustarlos a curvas cúbicas Bézier con `kurbo::fit_to_bezpath_opt` al soltar el lápiz.

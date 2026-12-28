@@ -2,7 +2,7 @@
 
 CARGO    ?= cargo
 PNPM     ?= pnpm
-APP_PKG  := celari-app
+APP_PKG  := celaryr-app
 DOCS_DIR := apps/docs
 
 .PHONY: help \
@@ -12,7 +12,7 @@ DOCS_DIR := apps/docs
 	clean
 
 help: ## Mostrar esta ayuda
-	@printf "\033[1mCelari — Comandos disponibles\033[0m\n\n"
+	@printf "\033[1mCelaryr — Comandos disponibles\033[0m\n\n"
 	@awk 'BEGIN {FS = ":.*##"} \
 		/^##@/ { printf "\n\033[1;36m%s\033[0m\n", substr($$0, 5) } \
 		/^[a-zA-Z0-9_-]+:.*##/ { printf "  \033[32m%-18s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -32,34 +32,34 @@ build-release: ## Compilar todo el workspace en modo release
 	$(CARGO) build --workspace --release
 
 package-linux: ## Compilar en release y generar instalables Linux (.deb, .tar.gz, .AppImage)
-	$(CARGO) build --release -p celari-app -p celari-cli
+	$(CARGO) build --release -p celaryr-app -p celaryr-cli
 	./packaging/linux/build-packages.sh
 
 install-desktop: ## Instalar icono y lanzador .desktop para Ubuntu/Linux
 	@mkdir -p "$(HOME)/.local/share/icons/hicolor/scalable/apps" "$(HOME)/.local/share/applications"
-	@cp crates/celari-app/assets/celari.svg "$(HOME)/.local/share/icons/hicolor/scalable/apps/celari.svg"
-	@BIN_PATH="$$(command -v celari-app 2>/dev/null || true)"; \
+	@cp crates/celaryr-app/assets/celaryr.svg "$(HOME)/.local/share/icons/hicolor/scalable/apps/celaryr.svg"
+	@BIN_PATH="$$(command -v celaryr-app 2>/dev/null || true)"; \
 	if [ -z "$$BIN_PATH" ]; then \
-		if [ -x "$(CURDIR)/target/release/celari-app" ]; then \
-			BIN_PATH="$(CURDIR)/target/release/celari-app"; \
+		if [ -x "$(CURDIR)/target/release/celaryr-app" ]; then \
+			BIN_PATH="$(CURDIR)/target/release/celaryr-app"; \
 		else \
-			BIN_PATH="$(CURDIR)/target/debug/celari-app"; \
+			BIN_PATH="$(CURDIR)/target/debug/celaryr-app"; \
 		fi; \
 	fi; \
 	sed \
 		-e "s|^Exec=.*|Exec=$$BIN_PATH|" \
-		-e "s|^Icon=.*|Icon=$(HOME)/.local/share/icons/hicolor/scalable/apps/celari.svg|" \
-		crates/celari-app/assets/celari.desktop > "$(HOME)/.local/share/applications/celari.desktop"
+		-e "s|^Icon=.*|Icon=$(HOME)/.local/share/icons/hicolor/scalable/apps/celaryr.svg|" \
+		crates/celaryr-app/assets/celaryr.desktop > "$(HOME)/.local/share/applications/celaryr.desktop"
 	@command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(HOME)/.local/share/applications" || true
 	@command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$(HOME)/.local/share/icons/hicolor" || true
-	@echo "Icono y lanzador de Celari instalados en ~/.local/share/"
+	@echo "Icono y lanzador de Celaryr instalados en ~/.local/share/"
 
 ##@ Tests y Calidad
 test: ## Ejecutar todos los tests del workspace
 	$(CARGO) test --workspace
 
-test-crate: ## Ejecutar tests de un crate (uso: make test-crate CRATE=celari-vector)
-	@test -n "$(CRATE)" || (echo "Error: especifica CRATE=<nombre> (ej: make test-crate CRATE=celari-vector)" && exit 1)
+test-crate: ## Ejecutar tests de un crate (uso: make test-crate CRATE=celaryr-vector)
+	@test -n "$(CRATE)" || (echo "Error: especifica CRATE=<nombre> (ej: make test-crate CRATE=celaryr-vector)" && exit 1)
 	$(CARGO) test -p $(CRATE)
 
 check: ## Comprobar compilación de todos los targets del workspace

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Computes the next semantic version for Celari based on:
+# Computes the next semantic version for Celaryr based on:
 #   1. Optional manual override argument: "patch", "minor", "major", or explicit "X.Y.Z"
 #   2. Base version declared in root Cargo.toml ([workspace.package] version)
 #   3. Latest vX.Y.Z git tag and Conventional Commits since that tag

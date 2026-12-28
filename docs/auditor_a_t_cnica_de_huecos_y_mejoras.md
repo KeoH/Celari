@@ -1,5 +1,5 @@
 # Auditoría Técnica: Huecos, Inconsistencias y Mejoras Pendientes
-**Proyecto:** Celari  
+**Proyecto:** Celaryr  
 **Alcance revisado:** Documentos `01_PRD` a `05_Especificacion_UI_UX`  
 **Objetivo:** Detectar contradicciones internas, vacíos arquitectónicos y carencias funcionales antes de iniciar la Fase 0.
 
@@ -45,14 +45,14 @@ Casi nadie dibuja fondos complejos en vector puro dentro del editor; lo habitual
 
 ### F-03. Paletas de Colores Vinculados (*Swatches* / Colores de Personaje)
 En series animadas, si el creador decide en el minuto 4 del episodio cambiar el tono de la chaqueta del protagonista, sin **colores vinculados por ID** tendría que repintar manualmente cientos de fotogramas.
-* **Acción:** Introducir `ColorSwatchId` en `celari-model` para que los trazos y rellenos puedan referenciar un color de paleta del proyecto (con actualización instantánea en toda la serie) en lugar de guardar solo valores `RGBA` literales.
+* **Acción:** Introducir `ColorSwatchId` en `celaryr-model` para que los trazos y rellenos puedan referenciar un color de paleta del proyecto (con actualización instantánea en toda la serie) en lugar de guardar solo valores `RGBA` literales.
 
 ### F-04. Selector Visual de Fotogramas (*Frame Picker*) para *Lip-Sync*
 El PRD incluye `SingleFrame` en los Símbolos Gráficos (`RF-15`), lo cual es excelente. Sin embargo, elegir la boca correcta escribiendo un número de fotograma a mano es muy lento. El flujo moderno estilo Flash/Animate depende de un panel **Frame Picker** que muestra miniaturas de todos los fotogramas del símbolo (ej. bocas A, E, I, O, U, F, M, reposo) para insertarlos con un solo clic mientras se hace *scrubbing* de audio.
 * **Acción:** Incluir el panel *Frame Picker* en la especificación UI (`05`) y en Fase 2.
 
 ### F-05. Falta de una Sección Explícita de "Fuera de Alcance" (*Non-Goals*)
-Flash era famoso también por ActionScript, juegos interactivos, botones y código. Si no se declara explícitamente qué **NO** es **Celari** (al menos en v1.x), el equipo corre riesgo de *scope creep*.
+Flash era famoso también por ActionScript, juegos interactivos, botones y código. Si no se declara explícitamente qué **NO** es **Celaryr** (al menos en v1.x), el equipo corre riesgo de *scope creep*.
 * **Acción:** Añadir sección *Fuera de Alcance* en el PRD: sin motor de scripting interactivo (ActionScript/JS), sin exportación SWF, sin rigging de huesos deformables (*mesh deformation*) en v1.0, sin edición 3D y sin colaboración en tiempo real.
 
 ---
@@ -64,11 +64,11 @@ En el flujo clásico de Flash:
 * El **Lápiz (`Y`)** genera un **trazo central** (*centerline stroke*) de grosor uniforme o perfilado, editable curvando la línea.
 * El **Pincel (`B`)** con sensibilidad de presión genera una **forma cerrada rellena** (*filled contour*) que puede borrarse parcialmente, fusionarse y rellenarse.
 Actualmente `02_Arquitectura` solo habla de ajustar puntos con `kurbo::fit_to_bezpath_opt`, pero **convertir una polilínea con presión variable $(x, y, p)$ en un contorno Bézier limpio sin auto-intersecciones en curvas cerradas** es un problema geométrico no trivial que `kurbo` no resuelve de serie.
-* **Acción:** Definir el algoritmo de expansión de pincel en `celari-vector` (ej. envolvente de discos / *variable-width stroke outline* + unión booleana vía `i_overlay` o `linesweeper` al soltar el trazo) y definir las estructuras concretas de `VectorGroup`, `StrokeStyle` (grosor, remates *caps*, uniones *joins*) y `FillStyle` (sólido, degradado lineal/radial).
+* **Acción:** Definir el algoritmo de expansión de pincel en `celaryr-vector` (ej. envolvente de discos / *variable-width stroke outline* + unión booleana vía `i_overlay` o `linesweeper` al soltar el trazo) y definir las estructuras concretas de `VectorGroup`, `StrokeStyle` (grosor, remates *caps*, uniones *joins*) y `FillStyle` (sólido, degradado lineal/radial).
 
 ### A-02. Falta de Indexación Espacial para *Hit-Testing* y Selección
 `RNF-01` exige 60 FPS con 10.000 segmentos Bézier. `vello_gpu` puede renderizarlos sin esfuerzo, pero en la CPU cada movimiento del ratón con la herramienta Selección (`V`) o Borrador (`E`) debe comprobar proximidad a curvas para resaltarlas o deformarlas. Iterar linealmente sobre 10.000 curvas cúbicas en cada evento de puntero hundirá el rendimiento.
-* **Acción:** Incorporar una caché espacial efímera por fotograma activo (usando un R-Tree con el crate `rstar` o una rejilla espacial sobre las *bounding boxes* de curvas y objetos) dentro de `celari-vector` / `celari-app`.
+* **Acción:** Incorporar una caché espacial efímera por fotograma activo (usando un R-Tree con el crate `rstar` o una rejilla espacial sobre las *bounding boxes* de curvas y objetos) dentro de `celaryr-vector` / `celaryr-app`.
 
 ### A-03. Consumo de RAM de Audio en Episodios Largos (30 Minutos)
 `RNF-03` contempla capítulos de 30 minutos y `04_Hoja_de_Ruta` sugiere decodificar clips en RAM. Haciendo el cálculo para 4 pistas estéreo a $48000\text{ Hz}$ en `f32`:
@@ -76,13 +76,13 @@ Actualmente `02_Arquitectura` solo habla de ajustar puntos con `kurbo::fit_to_be
 $$30 \times 60 \times 48000 \times 2 \text{ canales} \times 4 \text{ bytes} \times 4 \text{ pistas} \approx 2.76 \text{ GB de RAM}$$
 
 Esto dispararía el consumo de memoria en proyectos grandes y rompería la ligereza esperada (`RNF-06`).
-* **Acción:** Definir una política híbrida en `celari-audio`:
+* **Acción:** Definir una política híbrida en `celaryr-audio`:
   * Clips cortos ($< 30\text{ s}$, efectos SFX y diálogos troceados): decodificados íntegramente en RAM.
   * Clips largos ($\ge 30\text{ s}$, música o pista maestra de voz): lectura en *streaming* por bloques desde un hilo lector dedicado hacia un *ring buffer* (o archivo de caché PCM mapeado con `memmap2`).
 
 ### A-04. Detalles de *Audio Scrubbing* sin Clics Digitales
 Al arrastrar el cabezal fotograma a fotograma, cortar bruscamente un fragmento de $41.6\text{ ms}$ (1 fotograma a 24 FPS) produce discontinuidades de amplitud que suenan como chasquidos molestos. Además, no se especifica el comportamiento cuando el usuario mueve el ratón más rápido que 1x o hacia atrás.
-* **Acción:** Especificar en `celari-audio` un **reproductor de granos de *scrubbing***: al entrar en un nuevo fotograma $f$, disparar una ventana de audio de duración $1/\text{FPS}$ (o mínimo $45\text{ ms}$) con una envolvente suave de entrada/salida (*fade-in/out* de $3\text{ ms}$ tipo Hann) y *crossfade* si el usuario cambia de fotograma antes de terminar el grano anterior.
+* **Acción:** Especificar en `celaryr-audio` un **reproductor de granos de *scrubbing***: al entrar en un nuevo fotograma $f$, disparar una ventana de audio de duración $1/\text{FPS}$ (o mínimo $45\text{ ms}$) con una envolvente suave de entrada/salida (*fade-in/out* de $3\text{ ms}$ tipo Hann) y *crossfade* si el usuario cambia de fotograma antes de terminar el grano anterior.
 
 ### A-05. FPS como Fracción Racional vs. Punto Flotante (`f64`)
 En `03_Modelo_Datos`, `StageSettings` usa `fps: f64` y menciona `23.976`. Representar tasas NTSC con `f64` genera errores acumulativos al pasar los parámetros a FFmpeg (`-r`) y complica el cálculo exacto de muestras.
@@ -90,7 +90,7 @@ En `03_Modelo_Datos`, `StageSettings` usa `fps: f64` y menciona `23.976`. Repres
 
 ### A-06. Invariantes Redundantes en `BTreeMap<u32, Keyframe>`
 Guardar `duration: u32` dentro de cada `Keyframe` mientras las claves del `BTreeMap` son las posiciones absolutas `u32` permite estados inválidos (por ejemplo, que el *keyframe* en el fotograma $0$ diga durar $10$ y exista otro en el fotograma $5$). Tampoco queda claro cómo distinguir un "fotograma clave vacío" (que limpia el lienzo) del "fin de la capa".
-* **Acción:** Documentar y blindar en `celari-model` la invariante estricta para todo par consecutivo de claves $(k_i, k_{i+1})$:
+* **Acción:** Documentar y blindar en `celaryr-model` la invariante estricta para todo par consecutivo de claves $(k_i, k_{i+1})$:
 
 $$k_i + d_i \le k_{i+1}$$
 
@@ -108,7 +108,7 @@ Tres detalles críticos que suelen romper las primeras versiones de cualquier ex
 
 ### A-09. Recolección de Basura de Recursos con *Undo/Redo* y Portapapeles
 * **Activos huérfanos:** Si el usuario importa un audio de 20 MB, lo elimina y guarda el `.clr`, no se debe borrar de disco en memoria mientras el comando siga en la pila de *Undo*, pero **sí** debe depurarse al compactar/guardar el `.clr` (o avisar si quedan activos sin usar en la Biblioteca).
-* **Portapapeles estructurado:** Copiar y pegar fotogramas, capas completas o símbolos (incluso entre dos instancias o proyectos distintos de Celari) requiere definir un formato de serialización de fragmentos (*clipboard payload*) con resolución de colisiones de IDs y dependencias de símbolos.
+* **Portapapeles estructurado:** Copiar y pegar fotogramas, capas completas o símbolos (incluso entre dos instancias o proyectos distintos de Celaryr) requiere definir un formato de serialización de fragmentos (*clipboard payload*) con resolución de colisiones de IDs y dependencias de símbolos.
 * **Modos de fusión (*Blend Modes*):** Sombras (*Multiply*) y brillos (*Add/Screen*) son básicos en animación moderna y ya los soporta `vello`/`peniko`. Solo falta añadir `blend_mode: BlendMode` en `Layer` y `SymbolInstance`.
 
 ### A-10. Multi-monitor, HiDPI y Tabletas Gráficas
