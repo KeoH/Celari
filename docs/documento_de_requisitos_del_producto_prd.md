@@ -1,5 +1,5 @@
 # Documento de Requisitos del Producto (PRD)
-**Nombre del proyecto:** Celari  
+**Nombre del proyecto:** Celaryr  
 **Versión del documento:** 1.2  
 **Plataformas objetivo:** Windows, macOS y Linux (Escritorio nativo)  
 **Tecnología base:** Rust  
@@ -8,9 +8,9 @@
 
 ## 1. Visión y Propósito del Producto
 
-**Celari** es una aplicación de animación 2D vectorial de escritorio inspirada en el flujo de trabajo clásico de Macromedia/Adobe Flash (época Flash MX / Flash 8), diseñada específicamente para crear capítulos de dibujos animados, cortos independientes y animaciones web de forma ágil, expresiva y ligera.
+**Celaryr** es una aplicación de animación 2D vectorial de escritorio inspirada en el flujo de trabajo clásico de Macromedia/Adobe Flash (época Flash MX / Flash 8), diseñada específicamente para crear capítulos de dibujos animados, cortos independientes y animaciones web de forma ágil, expresiva y ligera.
 
-El software moderno de animación suele dividirse entre herramientas excesivamente complejas orientadas a estudios AAA o herramientas simples que carecen de funciones esenciales como símbolos reutilizables y sincronización precisa de audio. El propósito de **Celari** es recuperar la **inmediatez creativa del editor clásico de Flash** —donde una sola persona podía dibujar, animar, sincronizar voces y publicar un episodio completo o entregar sus planos listos para montaje externo— aprovechando el rendimiento nativo, la seguridad de memoria y la portabilidad de **Rust**.
+El software moderno de animación suele dividirse entre herramientas excesivamente complejas orientadas a estudios AAA o herramientas simples que carecen de funciones esenciales como símbolos reutilizables y sincronización precisa de audio. El propósito de **Celaryr** es recuperar la **inmediatez creativa del editor clásico de Flash** —donde una sola persona podía dibujar, animar, sincronizar voces y publicar un episodio completo o entregar sus planos listos para montaje externo— aprovechando el rendimiento nativo, la seguridad de memoria y la portabilidad de **Rust**.
 
 ### 1.1 Público Objetivo
 * **Animadores 2D independientes y creadores de contenido:** Personas que producen series animadas para YouTube, redes sociales o web.

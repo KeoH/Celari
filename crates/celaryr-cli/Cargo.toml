@@ -1,0 +1,32 @@
+[package]
+name = "celaryr-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless CLI and programmatic automation layer for AI agents controlling Celaryr"
+
+[lib]
+name = "celaryr_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "celaryr-cli"
+path = "src/main.rs"
+
+[dependencies]
+celaryr-audio.workspace = true
+celaryr-export.workspace = true
+celaryr-model.workspace = true
+celaryr-render.workspace = true
+celaryr-timeline.workspace = true
+celaryr-vector.workspace = true
+image.workspace = true
+kurbo.workspace = true
+peniko.workspace = true
+png.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true

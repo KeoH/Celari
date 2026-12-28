@@ -769,15 +769,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "celari-app"
+name = "celaryr-app"
 version = "0.1.0"
 dependencies = [
- "celari-audio",
- "celari-export",
- "celari-model",
- "celari-render",
- "celari-timeline",
- "celari-vector",
+ "celaryr-audio",
+ "celaryr-export",
+ "celaryr-model",
+ "celaryr-render",
+ "celaryr-timeline",
+ "celaryr-vector",
  "eframe",
  "egui",
  "egui-wgpu",
@@ -796,10 +796,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "celari-audio"
+name = "celaryr-audio"
 version = "0.1.0"
 dependencies = [
- "celari-model",
+ "celaryr-model",
  "cpal",
  "rtrb",
  "rubato",
@@ -809,15 +809,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "celari-cli"
+name = "celaryr-cli"
 version = "0.1.0"
 dependencies = [
- "celari-audio",
- "celari-export",
- "celari-model",
- "celari-render",
- "celari-timeline",
- "celari-vector",
+ "celaryr-audio",
+ "celaryr-export",
+ "celaryr-model",
+ "celaryr-render",
+ "celaryr-timeline",
+ "celaryr-vector",
  "image",
  "kurbo",
  "peniko",
@@ -831,13 +831,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "celari-export"
+name = "celaryr-export"
 version = "0.1.0"
 dependencies = [
- "celari-audio",
- "celari-model",
- "celari-render",
- "celari-timeline",
+ "celaryr-audio",
+ "celaryr-model",
+ "celaryr-render",
+ "celaryr-timeline",
  "hound",
  "png",
  "rayon",
@@ -847,7 +847,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "celari-model"
+name = "celaryr-model"
 version = "0.1.0"
 dependencies = [
  "kurbo",
@@ -861,11 +861,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "celari-render"
+name = "celaryr-render"
 version = "0.1.0"
 dependencies = [
- "celari-model",
- "celari-timeline",
+ "celaryr-model",
+ "celaryr-timeline",
  "image",
  "kurbo",
  "peniko",
@@ -877,21 +877,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "celari-timeline"
+name = "celaryr-timeline"
 version = "0.1.0"
 dependencies = [
- "celari-model",
- "celari-vector",
+ "celaryr-model",
+ "celaryr-vector",
  "kurbo",
  "thiserror 2.0.21",
  "tracing",
 ]
 
 [[package]]
-name = "celari-vector"
+name = "celaryr-vector"
 version = "0.1.0"
 dependencies = [
- "celari-model",
+ "celaryr-model",
  "fontique",
  "i_overlay",
  "kurbo",

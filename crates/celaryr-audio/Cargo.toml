@@ -1,0 +1,15 @@
+[package]
+name = "celaryr-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Audio decoding, lock-free real-time mixer, scrubbing, and offline rendering for Celaryr"
+
+[dependencies]
+celaryr-model.workspace = true
+cpal.workspace = true
+rtrb.workspace = true
+rubato.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

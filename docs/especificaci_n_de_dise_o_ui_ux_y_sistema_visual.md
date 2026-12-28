@@ -1,5 +1,5 @@
 # Especificación de Diseño UI/UX y Sistema Visual
-**Proyecto:** Celari  
+**Proyecto:** Celaryr  
 **Versión:** 1.1  
 **Objetivo estético:** Moderno, limpio, de baja fatiga visual y fiel a la ergonomía rápida del editor clásico de Flash.
 
@@ -7,7 +7,7 @@
 
 ## 1. Filosofía Visual: "El Escenario es el Protagonista"
 
-Muchos editores creativos modernos sufren de *ruido visual*: decenas de botones con colores chillones, bordes gruesos y paneles abiertos simultáneamente que compiten con la obra del artista. Para evitar sobrecargar la vista durante sesiones largas de animación, la interfaz de **Celari** se rige por cuatro reglas estrictas:
+Muchos editores creativos modernos sufren de *ruido visual*: decenas de botones con colores chillones, bordes gruesos y paneles abiertos simultáneamente que compiten con la obra del artista. Para evitar sobrecargar la vista durante sesiones largas de animación, la interfaz de **Celaryr** se rige por cuatro reglas estrictas:
 
 1. **Cromática neutra sin negro puro:** El modo oscuro predeterminado ("Grafito Suave") usa grises profundos ligeramente fríos (`#13151A` a `#232730`) en lugar de `#000000`, reduciendo el efecto de halación al leer texto claro y suavizando el contraste respecto al escenario iluminado.
 2. **Un solo color de acento cálido:** Un ámbar/cobre suave (`#E5904D`) reservado exclusivamente para indicar el foco activo (herramienta seleccionada, cabezal de reproducción y botón primario de exportación).
@@ -18,7 +18,7 @@ Muchos editores creativos modernos sufren de *ruido visual*: decenas de botones 
 
 ## 2. Tokens de Diseño (Listos para `egui::Visuals`)
 
-El equipo de ingeniería en Rust implementará estos valores exactos dentro de `celari-app/src/theme.rs`:
+El equipo de ingeniería en Rust implementará estos valores exactos dentro de `celaryr-app/src/theme.rs`:
 
 | Token Semántico | Modo Grafito Suave (Default) | Modo Claro Neutro | Uso Principal |
 | :--- | :--- | :--- | :--- |
@@ -47,7 +47,7 @@ El equipo de ingeniería en Rust implementará estos valores exactos dentro de `
 
 ```text
 +-------------------------------------------------------------------------+
-| [Celari] Proyecto / Escena 1    [ - 100% + | Cebolla | Enfoque ]  [Exp] |  44 px
+| [Celaryr] Proyecto / Escena 1    [ - 100% + | Cebolla | Enfoque ]  [Exp] |  44 px
 +----+-------------------------------------------------------+------------+
 |    |                                                       | [Prop|Bib] |
 |  V |                                                       |            |

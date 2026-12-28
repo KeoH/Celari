@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Celaryr Studio
+Comment=Estudio de animación vectorial 2D
+Exec=celaryr-app
+Icon=celaryr
+Terminal=false
+Categories=Graphics;2DGraphics;VectorGraphics;AudioVideo;
+StartupWMClass=celaryr

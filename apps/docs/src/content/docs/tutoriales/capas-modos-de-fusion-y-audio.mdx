@@ -29,7 +29,7 @@ Separar fondos, personajes, efectos y pistas de voz en capas independientes evit
 
 ## Cómo funciona la pila de capas
 
-En Celari, la lista **CAPAS** sigue el **orden Z invertido** tradicional de los editores de animación:
+En Celaryr, la lista **CAPAS** sigue el **orden Z invertido** tradicional de los editores de animación:
 
 - **La fila superior de la lista** es la capa de **primer plano** (se dibuja encima de todo).
 - **Las filas inferiores** quedan detrás en el escenario.
@@ -52,11 +52,11 @@ Cada fila dispone de controles rápidos de izquierda a derecha:
 
 2. **Importa tu pista de audio**
 
-   Haz clic en **+ Audio** en la barra de transporte de la Línea de Tiempo (o en **Importar Audio (WAV/MP3/OGG/FLAC)...** dentro de la **Biblioteca**). Celari soporta archivos **WAV, MP3, OGG y FLAC**.
+   Haz clic en **+ Audio** en la barra de transporte de la Línea de Tiempo (o en **Importar Audio (WAV/MP3/OGG/FLAC)...** dentro de la **Biblioteca**). Celaryr soporta archivos **WAV, MP3, OGG y FLAC**.
 
 3. **Trabaja con la forma de onda y el scrubbing**
 
-   - Celari crea automáticamente una capa de audio en la base de la pila con la duración exacta en fotogramas y dibuja la **forma de onda (`#4DB6AC`)** directamente dentro de la pista.
+   - Celaryr crea automáticamente una capa de audio en la base de la pila con la duración exacta en fotogramas y dibuja la **forma de onda (`#4DB6AC`)** directamente dentro de la pista.
    - Al arrastrar el cabezal o moverte con <Kbd keys={[',']} /> y <Kbd keys={['.']} />, el motor de audio ejecuta *scrubbing* suave para que puedas alinear diálogos y golpes de sonido al fotograma exacto.
    - Durante la reproducción con <Kbd keys={['Enter']} />, el reloj maestro de audio gobierna el avance de fotogramas para evitar desincronizaciones.
 </Steps>

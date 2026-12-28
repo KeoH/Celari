@@ -17,15 +17,15 @@ interface Props {
 }
 
 const { src, alt, caption, priority = false, annotations = [] } = Astro.props;
-const uid = `celari-shot-${crypto.randomUUID().slice(0, 8)}`;
+const uid = `celaryr-shot-${crypto.randomUUID().slice(0, 8)}`;
 const dialogId = `${uid}-dialog`;
 const titleId = `${uid}-title`;
 ---
 
-<figure class="celari-shot">
+<figure class="celaryr-shot">
   <button
     type="button"
-    class="celari-shot-trigger"
+    class="celaryr-shot-trigger"
     commandfor={dialogId}
     command="show-modal"
     aria-label={`Ampliar captura: ${alt}`}
@@ -37,17 +37,17 @@ const titleId = `${uid}-title`;
         <Image src={src} alt={alt} loading="lazy" widths={[720, 1080, 1440]} />
       )
     }
-    <span class="celari-shot-hint" aria-hidden="true">Ampliar</span>
+    <span class="celaryr-shot-hint" aria-hidden="true">Ampliar</span>
   </button>
 
-  {caption && <figcaption class="celari-shot-caption">{caption}</figcaption>}
+  {caption && <figcaption class="celaryr-shot-caption">{caption}</figcaption>}
 
   {
     annotations.length > 0 && (
-      <ol class="celari-annotations">
+      <ol class="celaryr-annotations">
         {annotations.map((item) => (
           <li>
-            <span class="celari-ann-badge">{item.num}</span>
+            <span class="celaryr-ann-badge">{item.num}</span>
             <span>
               <strong>{item.label}:</strong> {item.desc}
             </span>
@@ -57,12 +57,12 @@ const titleId = `${uid}-title`;
     )
   }
 
-  <dialog id={dialogId} class="celari-lightbox" closedby="any" aria-labelledby={titleId}>
-    <div class="celari-lightbox-bar">
-      <p id={titleId} class="celari-lightbox-title">{caption ?? alt}</p>
+  <dialog id={dialogId} class="celaryr-lightbox" closedby="any" aria-labelledby={titleId}>
+    <div class="celaryr-lightbox-bar">
+      <p id={titleId} class="celaryr-lightbox-title">{caption ?? alt}</p>
       <button
         type="button"
-        class="celari-lightbox-close"
+        class="celaryr-lightbox-close"
         commandfor={dialogId}
         command="close"
         aria-label="Cerrar vista ampliada"
@@ -70,7 +70,7 @@ const titleId = `${uid}-title`;
         Cerrar
       </button>
     </div>
-    <div class="celari-lightbox-body">
+    <div class="celaryr-lightbox-body">
       <Image src={src} alt={alt} loading="lazy" fetchpriority="low" widths={[1080, 1440]} />
     </div>
   </dialog>
@@ -82,9 +82,9 @@ const titleId = `${uid}-title`;
   }
 
   if (!('closedBy' in HTMLDialogElement.prototype)) {
-    document.querySelectorAll<HTMLDialogElement>('dialog.celari-lightbox').forEach((dialog) => {
-      if (dialog.dataset.celariFallbackBound === '1') return;
-      dialog.dataset.celariFallbackBound = '1';
+    document.querySelectorAll<HTMLDialogElement>('dialog.celaryr-lightbox').forEach((dialog) => {
+      if (dialog.dataset.celaryrFallbackBound === '1') return;
+      dialog.dataset.celaryrFallbackBound = '1';
       dialog.addEventListener('click', (event) => {
         if (event.target !== dialog) return;
         const rect = dialog.getBoundingClientRect();

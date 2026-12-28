@@ -1,14 +1,14 @@
 # Especificación del Modelo de Datos y Formato de Proyecto (`.clr`)
-**Proyecto:** Celari  
+**Proyecto:** Celaryr  
 **Versión:** 1.1  
 
 ---
 
 ## 1. Principios de Diseño del Modelo de Datos
 
-El modelo de datos en `celari-model` debe cumplir tres requisitos clave:
+El modelo de datos en `celaryr-model` debe cumplir tres requisitos clave:
 1. **Identificadores estables:** Todas las entidades (capas, símbolos, clips de audio, formas) usan identificadores tipados (`Uuid` o índices generacionales en un *arena* como `slotmap`) para facilitar referencias seguras, deshacer/rehacer y serialización.
-2. **Evaluación pura (*Stateless Evaluation*):** Dada una referencia inmutable al `Project`, un índice de `Scene` y un número de fotograma `frame: u32`, el motor `celari-timeline` debe producir siempre la misma `EvaluatedScene` (árbol de dibujo 2D listo para renderizar).
+2. **Evaluación pura (*Stateless Evaluation*):** Dada una referencia inmutable al `Project`, un índice de `Scene` y un número de fotograma `frame: u32`, el motor `celaryr-timeline` debe producir siempre la misma `EvaluatedScene` (árbol de dibujo 2D listo para renderizar).
 3. **Separación entre activos y referencias:** Los audios y los símbolos residen una sola vez en la Biblioteca (*Library*); la línea de tiempo solo almacena instancias ligeras que apuntan a ellos.
 
 ---

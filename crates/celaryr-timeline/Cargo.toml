@@ -1,0 +1,13 @@
+[package]
+name = "celaryr-timeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stateless frame evaluation, nested symbol playback, and tween interpolation for Celaryr"
+
+[dependencies]
+celaryr-model.workspace = true
+celaryr-vector.workspace = true
+kurbo.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
