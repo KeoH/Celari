@@ -1,0 +1,24 @@
+name: Set up Linux build dependencies
+description: System libraries needed to compile, test, and package Celaryr on Linux.
+
+runs:
+  using: composite
+  steps:
+    - name: Install system packages
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          pkg-config \
+          libasound2-dev \
+          libxkbcommon-dev \
+          libxkbcommon-x11-dev \
+          libwayland-dev \
+          libx11-dev \
+          libxcursor-dev \
+          libxi-dev \
+          libxrandr-dev \
+          libvulkan-dev \
+          ffmpeg \
+          librsvg2-bin \
+          file

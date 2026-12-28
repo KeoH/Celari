@@ -1,52 +1,113 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
-    branches: [main]
+  # release.yml runs it again on every push to main before release-please.
+  workflow_call:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check-and-test:
-    name: Build & Test (Linux)
-    runs-on: ubuntu-latest
-
+  docs:
+    name: Docs
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps/docs
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install Linux system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libasound2-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxcursor-dev \
-            libxi-dev \
-            libxrandr-dev \
-            libvulkan-dev \
-            ffmpeg
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.9.1
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/docs/pnpm-lock.yaml
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@v2
+      - run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm run build
+
+  rust:
+    name: Workspace (Rust)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-linux
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
 
       - name: Check workspace
         run: cargo check --workspace --all-targets
 
-      - name: Run workspace tests
-        run: cargo test --workspace
+      - name: Test with coverage
+        run: cargo llvm-cov --workspace --no-report
+
+      - name: Coverage reports
+        run: |
+          out="$GITHUB_WORKSPACE/coverage-rust"
+          mkdir -p "$out"
+          cargo llvm-cov report --summary-only
+          cargo llvm-cov report --json --summary-only --output-path "$out/summary.json"
+          cargo llvm-cov report --lcov --output-path "$out/lcov.info"
+          cargo llvm-cov report --html --output-dir "$out"
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage-rust
+          path: coverage-rust
+          if-no-files-found: ignore
+
+  coverage:
+    name: Coverage report
+    needs: [rust]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: coverage-*
+          path: coverage
+
+      - name: Summarize
+        run: |
+          node .github/scripts/coverage-summary.mjs \
+            coverage/coverage-rust/summary.json > coverage-report.md
+          cat coverage-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      # Fork PRs get a read-only token: they only see the job summary.
+      - uses: marocchino/sticky-pull-request-comment@v3
+        if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork }}
+        with:
+          header: coverage
+          path: coverage-report.md
