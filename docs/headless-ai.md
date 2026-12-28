@@ -1,6 +1,6 @@
-# Celari Headless AI Reference & Cookbook
+# Celaryr Headless AI Reference & Cookbook
 
-This document is the complete reference for driving Celari headlessly via `celari-cli` and its built-in MCP server (`celari-cli mcp`).
+This document is the complete reference for driving Celaryr headlessly via `celaryr-cli` and its built-in MCP server (`celaryr-cli mcp`).
 
 ---
 
@@ -8,10 +8,10 @@ This document is the complete reference for driving Celari headlessly via `celar
 
 All subcommands emit JSON to `stdout`. On failure, a structured JSON error is written to `stderr` and the process exits with a non-zero code.
 
-### `celari-cli schema`
+### `celaryr-cli schema`
 Prints the machine-readable JSON catalog of all CLI subcommands, `apply` batch operations, parameters, and examples.
 
-### `celari-cli new <path.clr>`
+### `celaryr-cli new <path.clr>`
 Creates a new `.clr` project archive.
 - `--title <string>` — Project title (default: `"Untitled"`).
 - `--width <u32>` — Stage width in pixels (default: `1920`).
@@ -20,13 +20,13 @@ Creates a new `.clr` project archive.
 - `--bg <hex>` (alias `--background`) — Stage background color, e.g. `"#13151A"` (default: `"#FFFFFF"`).
 - `--sample-rate <u32>` — Audio sample rate in Hz (default: `48000`).
 
-### `celari-cli inspect <path.clr>`
+### `celaryr-cli inspect <path.clr>`
 Inspects project metadata, stage settings, palette swatches, library symbols/assets, scenes, layers, and keyframes.
 - `--scene <index|uuid|name>` — Restrict output to a specific scene.
 - `--frame <u32>` — Evaluate the scene at `frame` and include evaluated draw items with computed world bounding boxes `[min_x, min_y, max_x, max_y]`.
 - `--elements` — Include full element lists per keyframe / evaluated frame.
 
-### `celari-cli validate <path.clr>`
+### `celaryr-cli validate <path.clr>`
 Runs full structural and semantic validation:
 - `Project::validate_invariants()` (non-zero FPS, unique `LayerId`s, non-overlapping keyframe spans with `duration >= 1`).
 - Dangling reference checks (`SymbolId`, `AudioAssetId`, `BitmapAssetId`, `ColorSwatchId`, `mask_id`, `parent_folder`).
@@ -35,14 +35,14 @@ Runs full structural and semantic validation:
 - Finite float checks (rejects `NaN` / `Inf` in paths, transforms, opacity, camera, etc.).
 - Layer kind vs. keyframe content consistency (e.g., `Audio` layers contain `Audio` or `Empty` keyframes).
 
-### `celari-cli apply <path.clr>`
+### `celaryr-cli apply <path.clr>`
 Executes a `BatchRequest` JSON payload (`{ "ops": [ ... ] }`) atomically against a project and returns `{ "ops_applied": N, "aliases": { "$name": "<uuid>", ... }, "dry_run": false, "warnings": [] }`.
 - `--ops <file.json>` — Path to JSON batch file.
 - `--stdin` — Read the JSON batch payload from `stdin` (mutually exclusive with `--ops`).
 - `--out <out.clr>` — Write modified project to a different path (defaults to overwriting `<path.clr>` atomically).
 - `--dry-run` — Execute and validate all operations in memory and return the created `$alias -> UUID` map without writing to disk.
 
-### `celari-cli render frame <path.clr>`
+### `celaryr-cli render frame <path.clr>`
 Renders a single frame deterministically via `CpuRenderer` to a PNG image.
 - `--scene <index|uuid|name>` — Target scene (default: `0`).
 - `--frame <u32>` — 0-indexed frame number (default: `0`).
@@ -53,7 +53,7 @@ Renders a single frame deterministically via `CpuRenderer` to a PNG image.
 - `--onion-skin` — Overlay previous (red) and next (green) frame ghosts.
 - `--grid` — Draw subtle stage border, coordinate grid, and pixel ticks for spatial verification.
 
-### `celari-cli render sheet <path.clr>`
+### `celaryr-cli render sheet <path.clr>`
 Renders multiple frames into a single contact-sheet PNG grid for fast motion-arc review (`render contact-sheet` is also accepted as an alias).
 - `--scene <index|uuid|name>` — Target scene (default: `0`).
 - `--frames <csv>` — Explicit comma-separated frame indices, e.g. `"0,6,12,18"`.
@@ -64,20 +64,20 @@ Renders multiple frames into a single contact-sheet PNG grid for fast motion-arc
 - `--grid` — Draw coordinate grid overlay on each thumbnail.
 - `--out <sheet.png>` — Output PNG path.
 
-### `celari-cli export <path.clr>`
-Exports the full timeline (or a frame range) using `celari-export` with deterministic CPU rendering (`prefer_gpu: false`).
+### `celaryr-cli export <path.clr>`
+Exports the full timeline (or a frame range) using `celaryr-export` with deterministic CPU rendering (`prefer_gpu: false`).
 - `--scene <index|uuid|name>` — Target scene (default: `0`).
 - `--format <png-seq|mp4|webm>` — Output format.
 - `--out <path>` — Output directory (for `png-seq`) or video file path (for `mp4`/`webm`).
 - `--scale <f32>` — Resolution scale multiplier (default: `1.0`).
 - `--start <u32>` / `--end <u32>` — Optional exclusive frame range `[start, end)` (must provide both).
 - `--transparent` — Transparent background (for `png-seq`).
-- `--prefix <string>` — Filename prefix for `png-seq` frames and WAV master (default: `"celari_export"`).
+- `--prefix <string>` — Filename prefix for `png-seq` frames and WAV master (default: `"celaryr_export"`).
 - `--crf <u8>` — Video quality factor for `mp4`/`webm` (default: `18`).
 - `--wav-bit-depth <24|32f>` — Master WAV bit depth for `png-seq` (default: `24`).
 
-### `celari-cli mcp`
-Starts a stdio JSON-RPC Model Context Protocol (MCP) server exposing Celari tools directly to MCP-capable AI agents.
+### `celaryr-cli mcp`
+Starts a stdio JSON-RPC Model Context Protocol (MCP) server exposing Celaryr tools directly to MCP-capable AI agents.
 
 ---
 
@@ -185,20 +185,20 @@ All drawing ops accept `scene?` or `symbol?` (to draw inside a symbol's timeline
 
 ---
 
-## 4. MCP Server Tools (`celari-cli mcp`)
+## 4. MCP Server Tools (`celaryr-cli mcp`)
 
-When connected over stdio, `celari-cli mcp` exposes the following tools:
+When connected over stdio, `celaryr-cli mcp` exposes the following tools:
 
 | Tool | Purpose |
 | :--- | :--- |
-| `celari_schema` | Returns the full JSON schema and op catalog for self-discovery. |
-| `celari_new_project` | Creates a new `.clr` project with stage size, FPS, title, and background color. |
-| `celari_inspect` | Inspects project structure, layers, keyframes, and evaluated world bounding boxes at a given frame. |
-| `celari_validate` | Runs full invariant, reference, cycle, and float-finiteness validation. |
-| `celari_apply_ops` | Executes a `BatchRequest` (`ops` array) with `$alias` resolution and optional `dry_run`. |
-| `celari_render_frame` | Renders a single frame to PNG (with optional `scale`, `transparent`, `onion_skin`, `grid`) and returns the PNG as an MCP image content block. |
-| `celari_render_contact_sheet` | Renders a multi-frame contact sheet PNG grid and returns it as an MCP image content block. |
-| `celari_export` | Exports the project to `png-seq` (+ WAV), `mp4`, or `webm`. |
+| `celaryr_schema` | Returns the full JSON schema and op catalog for self-discovery. |
+| `celaryr_new_project` | Creates a new `.clr` project with stage size, FPS, title, and background color. |
+| `celaryr_inspect` | Inspects project structure, layers, keyframes, and evaluated world bounding boxes at a given frame. |
+| `celaryr_validate` | Runs full invariant, reference, cycle, and float-finiteness validation. |
+| `celaryr_apply_ops` | Executes a `BatchRequest` (`ops` array) with `$alias` resolution and optional `dry_run`. |
+| `celaryr_render_frame` | Renders a single frame to PNG (with optional `scale`, `transparent`, `onion_skin`, `grid`) and returns the PNG as an MCP image content block. |
+| `celaryr_render_contact_sheet` | Renders a multi-frame contact sheet PNG grid and returns it as an MCP image content block. |
+| `celaryr_export` | Exports the project to `png-seq` (+ WAV), `mp4`, or `webm`. |
 
 ---
 
@@ -208,23 +208,23 @@ Using the included [examples/ai_bouncing_ball.json](../examples/ai_bouncing_ball
 
 ```bash
 # 1. Create a blank project
-celari-cli new /tmp/bouncing_ball.clr --title "Bouncing_Ball" --width 1280 --height 720 --fps 24
+celaryr-cli new /tmp/bouncing_ball.clr --title "Bouncing_Ball" --width 1280 --height 720 --fps 24
 
 # 2. Apply the 24-frame bouncing ball batch script
-celari-cli apply /tmp/bouncing_ball.clr --ops examples/ai_bouncing_ball.json
+celaryr-cli apply /tmp/bouncing_ball.clr --ops examples/ai_bouncing_ball.json
 
 # 3. Validate invariants & references
-celari-cli validate /tmp/bouncing_ball.clr
+celaryr-cli validate /tmp/bouncing_ball.clr
 
 # 4. Inspect bounding boxes at ground impact (frame 12)
-celari-cli inspect /tmp/bouncing_ball.clr --frame 12 --elements
+celaryr-cli inspect /tmp/bouncing_ball.clr --frame 12 --elements
 
 # 5. Render a contact sheet to visually review the full bounce arc & squash-and-stretch
-celari-cli render sheet /tmp/bouncing_ball.clr --frames "0,4,8,10,12,14,18,23" --cols 4 --thumb-width 320 --out /tmp/bouncing_ball_sheet.png
+celaryr-cli render sheet /tmp/bouncing_ball.clr --frames "0,4,8,10,12,14,18,23" --cols 4 --thumb-width 320 --out /tmp/bouncing_ball_sheet.png
 
 # 6. Render the impact frame with coordinate grid overlay
-celari-cli render frame /tmp/bouncing_ball.clr --frame 12 --grid --out /tmp/bouncing_ball_f12.png
+celaryr-cli render frame /tmp/bouncing_ball.clr --frame 12 --grid --out /tmp/bouncing_ball_f12.png
 
 # 7. Export final MP4
-celari-cli export /tmp/bouncing_ball.clr --format mp4 --out /tmp/bouncing_ball.mp4
+celaryr-cli export /tmp/bouncing_ball.clr --format mp4 --out /tmp/bouncing_ball.mp4
 ```

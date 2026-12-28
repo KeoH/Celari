@@ -1,5 +1,5 @@
 {
-  "name": "@celari/docs",
+  "name": "@celaryr/docs",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -8,7 +8,7 @@
     "build": "astro build",
     "preview": "astro preview",
     "astro": "astro",
-    "capture-screenshots": "cargo run --manifest-path ../../Cargo.toml -p celari-app --example capture_docs_screenshots -- src/assets/screenshots",
+    "capture-screenshots": "cargo run --manifest-path ../../Cargo.toml -p celaryr-app --example capture_docs_screenshots -- src/assets/screenshots",
     "render-animations": "node scripts/render-hyperframes.mjs"
   },
   "dependencies": {

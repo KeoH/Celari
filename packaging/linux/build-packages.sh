@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Packages Celari (celari-app + celari-cli) into Linux installers:
+# Packages Celaryr (celaryr-app + celaryr-cli) into Linux installers:
 #   - Debian/Ubuntu package (.deb)
 #   - Portable archive (.tar.gz) with install.sh
 #   - Universal AppImage (.AppImage) when appimagetool is available
@@ -67,10 +67,10 @@ case "${UNAME_ARCH}" in
     ;;
 esac
 
-APP_BIN="${BIN_DIR}/celari-app"
-CLI_BIN="${BIN_DIR}/celari-cli"
-DESKTOP_FILE="${ROOT_DIR}/crates/celari-app/assets/celari.desktop"
-ICON_SVG="${ROOT_DIR}/crates/celari-app/assets/celari.svg"
+APP_BIN="${BIN_DIR}/celaryr-app"
+CLI_BIN="${BIN_DIR}/celaryr-cli"
+DESKTOP_FILE="${ROOT_DIR}/crates/celaryr-app/assets/celaryr.desktop"
+ICON_SVG="${ROOT_DIR}/crates/celaryr-app/assets/celaryr.svg"
 README_FILE="${ROOT_DIR}/README.md"
 
 for f in "${APP_BIN}" "${CLI_BIN}" "${DESKTOP_FILE}" "${ICON_SVG}"; do
@@ -87,11 +87,11 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 # Copy and optionally strip binaries once
 STAGE_BIN="${WORK_DIR}/bin"
 mkdir -p "${STAGE_BIN}"
-cp "${APP_BIN}" "${STAGE_BIN}/celari-app"
-cp "${CLI_BIN}" "${STAGE_BIN}/celari-cli"
-chmod 755 "${STAGE_BIN}/celari-app" "${STAGE_BIN}/celari-cli"
+cp "${APP_BIN}" "${STAGE_BIN}/celaryr-app"
+cp "${CLI_BIN}" "${STAGE_BIN}/celaryr-cli"
+chmod 755 "${STAGE_BIN}/celaryr-app" "${STAGE_BIN}/celaryr-cli"
 if command -v strip >/dev/null 2>&1; then
-  strip --strip-unneeded "${STAGE_BIN}/celari-app" "${STAGE_BIN}/celari-cli" || true
+  strip --strip-unneeded "${STAGE_BIN}/celaryr-app" "${STAGE_BIN}/celaryr-cli" || true
 fi
 
 # ---------------------------------------------------------------------------
@@ -104,20 +104,20 @@ mkdir -p \
   "${DEB_ROOT}/usr/bin" \
   "${DEB_ROOT}/usr/share/applications" \
   "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps" \
-  "${DEB_ROOT}/usr/share/doc/celari"
+  "${DEB_ROOT}/usr/share/doc/celaryr"
 
-install -m 755 "${STAGE_BIN}/celari-app" "${DEB_ROOT}/usr/bin/celari-app"
-install -m 755 "${STAGE_BIN}/celari-cli" "${DEB_ROOT}/usr/bin/celari-cli"
-install -m 644 "${DESKTOP_FILE}" "${DEB_ROOT}/usr/share/applications/celari.desktop"
-install -m 644 "${ICON_SVG}" "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/celari.svg"
+install -m 755 "${STAGE_BIN}/celaryr-app" "${DEB_ROOT}/usr/bin/celaryr-app"
+install -m 755 "${STAGE_BIN}/celaryr-cli" "${DEB_ROOT}/usr/bin/celaryr-cli"
+install -m 644 "${DESKTOP_FILE}" "${DEB_ROOT}/usr/share/applications/celaryr.desktop"
+install -m 644 "${ICON_SVG}" "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/celaryr.svg"
 if [[ -f "${README_FILE}" ]]; then
-  install -m 644 "${README_FILE}" "${DEB_ROOT}/usr/share/doc/celari/README.md"
+  install -m 644 "${README_FILE}" "${DEB_ROOT}/usr/share/doc/celaryr/README.md"
 fi
 
 INSTALLED_SIZE="$(du -sk "${DEB_ROOT}/usr" | awk '{print $1}')"
 
 cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
-Package: celari
+Package: celaryr
 Version: ${VERSION}
 Section: graphics
 Priority: optional
@@ -125,11 +125,11 @@ Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Depends: libc6, libasound2 | libasound2t64
 Recommends: ffmpeg
-Maintainer: Celari Contributors
+Maintainer: Celaryr Contributors
 Description: 2D vector animation studio and headless CLI/MCP engine
- Celari is a 2D vector animation studio written in Rust with a strictly
- decoupled, headless-first architecture. Includes the Celari Studio desktop
- application (celari-app) and headless CLI + MCP server (celari-cli).
+ Celaryr is a 2D vector animation studio written in Rust with a strictly
+ decoupled, headless-first architecture. Includes the Celaryr Studio desktop
+ application (celaryr-app) and headless CLI + MCP server (celaryr-cli).
 EOF
 
 cat > "${DEB_ROOT}/DEBIAN/postinst" <<'EOF'
@@ -147,21 +147,21 @@ chmod 755 "${DEB_ROOT}/DEBIAN/postinst"
 cp "${DEB_ROOT}/DEBIAN/postinst" "${DEB_ROOT}/DEBIAN/postrm"
 chmod 755 "${DEB_ROOT}/DEBIAN/postrm"
 
-DEB_OUT="${OUT_DIR}/celari_${VERSION}_${DEB_ARCH}.deb"
+DEB_OUT="${OUT_DIR}/celaryr_${VERSION}_${DEB_ARCH}.deb"
 dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${DEB_OUT}"
 
 # ---------------------------------------------------------------------------
 # 2. Build portable .tar.gz archive
 # ---------------------------------------------------------------------------
 echo "==> Building .tar.gz archive (v${VERSION}, ${ARCH_NAME})..."
-TAR_NAME="celari-${VERSION}-linux-${ARCH_NAME}"
+TAR_NAME="celaryr-${VERSION}-linux-${ARCH_NAME}"
 TAR_ROOT="${WORK_DIR}/${TAR_NAME}"
 mkdir -p "${TAR_ROOT}"
 
-install -m 755 "${STAGE_BIN}/celari-app" "${TAR_ROOT}/celari-app"
-install -m 755 "${STAGE_BIN}/celari-cli" "${TAR_ROOT}/celari-cli"
-install -m 644 "${DESKTOP_FILE}" "${TAR_ROOT}/celari.desktop"
-install -m 644 "${ICON_SVG}" "${TAR_ROOT}/celari.svg"
+install -m 755 "${STAGE_BIN}/celaryr-app" "${TAR_ROOT}/celaryr-app"
+install -m 755 "${STAGE_BIN}/celaryr-cli" "${TAR_ROOT}/celaryr-cli"
+install -m 644 "${DESKTOP_FILE}" "${TAR_ROOT}/celaryr.desktop"
+install -m 644 "${ICON_SVG}" "${TAR_ROOT}/celaryr.svg"
 install -m 755 "${ROOT_DIR}/packaging/linux/install.sh" "${TAR_ROOT}/install.sh"
 if [[ -f "${README_FILE}" ]]; then
   install -m 644 "${README_FILE}" "${TAR_ROOT}/README.md"
@@ -176,40 +176,40 @@ tar -C "${WORK_DIR}" -czf "${TAR_OUT}" "${TAR_NAME}"
 APPIMAGETOOL="$(command -v appimagetool 2>/dev/null || true)"
 if [[ -n "${APPIMAGETOOL}" ]]; then
   echo "==> Building .AppImage (v${VERSION}, ${ARCH_NAME})..."
-  APPDIR="${WORK_DIR}/Celari.AppDir"
+  APPDIR="${WORK_DIR}/Celaryr.AppDir"
   mkdir -p \
     "${APPDIR}/usr/bin" \
     "${APPDIR}/usr/share/applications" \
     "${APPDIR}/usr/share/icons/hicolor/scalable/apps" \
     "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
 
-  install -m 755 "${STAGE_BIN}/celari-app" "${APPDIR}/usr/bin/celari-app"
-  install -m 755 "${STAGE_BIN}/celari-cli" "${APPDIR}/usr/bin/celari-cli"
-  install -m 644 "${DESKTOP_FILE}" "${APPDIR}/usr/share/applications/celari.desktop"
-  install -m 644 "${DESKTOP_FILE}" "${APPDIR}/celari.desktop"
-  install -m 644 "${ICON_SVG}" "${APPDIR}/usr/share/icons/hicolor/scalable/apps/celari.svg"
+  install -m 755 "${STAGE_BIN}/celaryr-app" "${APPDIR}/usr/bin/celaryr-app"
+  install -m 755 "${STAGE_BIN}/celaryr-cli" "${APPDIR}/usr/bin/celaryr-cli"
+  install -m 644 "${DESKTOP_FILE}" "${APPDIR}/usr/share/applications/celaryr.desktop"
+  install -m 644 "${DESKTOP_FILE}" "${APPDIR}/celaryr.desktop"
+  install -m 644 "${ICON_SVG}" "${APPDIR}/usr/share/icons/hicolor/scalable/apps/celaryr.svg"
 
   if command -v rsvg-convert >/dev/null 2>&1; then
-    rsvg-convert -w 256 -h 256 "${ICON_SVG}" -o "${APPDIR}/celari.png"
-    cp "${APPDIR}/celari.png" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/celari.png"
-    ln -sf celari.png "${APPDIR}/.DirIcon"
+    rsvg-convert -w 256 -h 256 "${ICON_SVG}" -o "${APPDIR}/celaryr.png"
+    cp "${APPDIR}/celaryr.png" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/celaryr.png"
+    ln -sf celaryr.png "${APPDIR}/.DirIcon"
   else
-    cp "${ICON_SVG}" "${APPDIR}/celari.svg"
-    ln -sf celari.svg "${APPDIR}/.DirIcon"
+    cp "${ICON_SVG}" "${APPDIR}/celaryr.svg"
+    ln -sf celaryr.svg "${APPDIR}/.DirIcon"
   fi
 
   cat > "${APPDIR}/AppRun" <<'EOF'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
 export PATH="${HERE}/usr/bin:${PATH}"
-if [ "$(basename "$0")" = "celari-cli" ]; then
-  exec "${HERE}/usr/bin/celari-cli" "$@"
+if [ "$(basename "$0")" = "celaryr-cli" ]; then
+  exec "${HERE}/usr/bin/celaryr-cli" "$@"
 fi
-exec "${HERE}/usr/bin/celari-app" "$@"
+exec "${HERE}/usr/bin/celaryr-app" "$@"
 EOF
   chmod 755 "${APPDIR}/AppRun"
 
-  APPIMAGE_OUT="${OUT_DIR}/Celari-${VERSION}-${ARCH_NAME}.AppImage"
+  APPIMAGE_OUT="${OUT_DIR}/Celaryr-${VERSION}-${ARCH_NAME}.AppImage"
   ARCH="${ARCH_NAME}" "${APPIMAGETOOL}" --appimage-extract-and-run "${APPDIR}" "${APPIMAGE_OUT}"
   chmod 755 "${APPIMAGE_OUT}"
 elif [[ "${REQUIRE_APPIMAGE}" == "true" ]]; then

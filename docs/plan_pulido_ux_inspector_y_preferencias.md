@@ -9,9 +9,9 @@
 
 Tras completar las **7 fases de paridad de dibujo** respecto a Adobe Animate (rotación/flip, portapapeles, rejilla/reglas/guías, motor booleano `i_overlay`, borrador escultórico, tableta y pinceles caligráficos, Pluma/Lazo/Cuentagotas/Bote de Tinta, perfiles de anchura y degradados interactivos, Polystar/arcos/texto vectorial/edición de símbolos in-situ/SVG, *Merge Drawing* DCEL y confirmación al cerrar con cambios sin guardar), el motor es sólido, pero la **experiencia de uso** presenta tres cuellos de botella claros:
 
-1. **Inspector derecho (`crates/celari-app/src/inspector.rs`)**: columna estrecha de `264 px` con >1000 px de controles apilados a la vez, glifos Unicode crudos desalineados, abreviaturas recortadas (`Discont.`, `Línea→Rell.`, `Rell. sel.`), `BlendMode` sin traducir (`format!("{mode:?}")`), parámetros fijos en `Expandir +4`/`Contraer -4`, sin `W/H` ni `Skew` en Transformación, y caja de texto libre para fuentes.
-2. **Preferencias (`crates/celari-app/src/app.rs`, `i18n.rs`)**: `AppPreferences` solo persiste `language` en `preferences.json`; ni siquiera recuerda el tema (`GrafitoSuave` / `ModoClaroNeutro`). El diálogo de configuración es demasiado básico.
-3. **Interacción en el escenario (`crates/celari-app/src/stage.rs`, `tools.rs`)**: faltan cursores contextuales, diferenciación visual *Merge* vs *Object Drawing* (y doble clic *Merge*), contexto padre atenuado al editar símbolos in-situ, edición de texto inline, barra de estado inferior compacta y una barra izquierda sin scroll en portátiles.
+1. **Inspector derecho (`crates/celaryr-app/src/inspector.rs`)**: columna estrecha de `264 px` con >1000 px de controles apilados a la vez, glifos Unicode crudos desalineados, abreviaturas recortadas (`Discont.`, `Línea→Rell.`, `Rell. sel.`), `BlendMode` sin traducir (`format!("{mode:?}")`), parámetros fijos en `Expandir +4`/`Contraer -4`, sin `W/H` ni `Skew` en Transformación, y caja de texto libre para fuentes.
+2. **Preferencias (`crates/celaryr-app/src/app.rs`, `i18n.rs`)**: `AppPreferences` solo persiste `language` en `preferences.json`; ni siquiera recuerda el tema (`GrafitoSuave` / `ModoClaroNeutro`). El diálogo de configuración es demasiado básico.
+3. **Interacción en el escenario (`crates/celaryr-app/src/stage.rs`, `tools.rs`)**: faltan cursores contextuales, diferenciación visual *Merge* vs *Object Drawing* (y doble clic *Merge*), contexto padre atenuado al editar símbolos in-situ, edición de texto inline, barra de estado inferior compacta y una barra izquierda sin scroll en portátiles.
 
 ---
 
@@ -26,11 +26,11 @@ Motivo: `UX-2` establece `AppPreferences` completo (tema, escala UI, estado de a
 ## Subfase UX-1 — Rediseño del Inspector Derecho
 
 **Archivos afectados:**
-- `crates/celari-app/src/inspector.rs`
-- `crates/celari-app/src/icons.rs`
-- `crates/celari-vector/src/text.rs` (añadir `list_system_font_families`)
-- `crates/celari-vector/src/lib.rs` (re-exportar)
-- `crates/celari-app/src/app.rs` (ancho configurable del panel derecho y sincronización con preferencias)
+- `crates/celaryr-app/src/inspector.rs`
+- `crates/celaryr-app/src/icons.rs`
+- `crates/celaryr-vector/src/text.rs` (añadir `list_system_font_families`)
+- `crates/celaryr-vector/src/lib.rs` (re-exportar)
+- `crates/celaryr-app/src/app.rs` (ancho configurable del panel derecho y sincronización con preferencias)
 
 ### 1.1 Sub-pestañas contextuales en *Propiedades*
 Dentro de la pestaña principal `Propiedades` (frente a `Biblioteca`), introducir una barra segmentada compacta con 4 vistas:
@@ -57,7 +57,7 @@ Reemplazar la lista vertical plana de `SELECCIÓN` por `CollapsingHeader` estili
 | **Trazo y Booleanas** (`Path & Boolean`) | No (1 clic) | `Suavizar` (slider de fuerza), `Enderezar`, `Optimizar` (slider de tolerancia), `Líneas→Relleno`, `Expandir / Contraer` (con `DragValue` editable en px en vez de `±4` fijo), Booleanas (solo si `sel_vec_count >= 2`) |
 | **Segmentos** (`Segments`) | No (solo si hay segmentos con override o `selected_segment.is_some()`) | Editor por segmento con reset y toggle transparente |
 
-### 1.3 Iconos vectoriales en `crates/celari-app/src/icons.rs`
+### 1.3 Iconos vectoriales en `crates/celaryr-app/src/icons.rs`
 Sustituir todos los caracteres Unicode crudos (`⇤ ↔ ⇥ ⇡ ↕ ⇣ ⋮H ⋯V ↑↑ ↑ ↓ ↓↓ ⇄`) por funciones de pintura vectorial uniformes (`14–16 px`, trazo `1.3 px`, alineación exacta al píxel):
 - **Orden Z:** `paint_bring_to_front_icon`, `paint_bring_forward_icon`, `paint_send_backward_icon`, `paint_send_to_back_icon`.
 - **Alinear:** `paint_align_left_icon`, `paint_align_center_h_icon`, `paint_align_right_icon`, `paint_align_top_icon`, `paint_align_center_v_icon`, `paint_align_bottom_icon`.
@@ -88,7 +88,7 @@ Sustituir todos los caracteres Unicode crudos (`⇤ ↔ ⇥ ⇡ ↕ ⇣ ⋮H ⋯
   - `Pivote` dentro de un sub-acordeón colapsado por defecto.
 
 ### 1.6 Selector desplegable de fuentes del sistema
-- En `crates/celari-vector/src/text.rs`:
+- En `crates/celaryr-vector/src/text.rs`:
   ```rust
   pub fn list_system_font_families() -> Vec<String>
   ```
@@ -108,12 +108,12 @@ Sustituir todos los caracteres Unicode crudos (`⇤ ↔ ⇥ ⇡ ↕ ⇣ ⋮H ⋯
 ## Subfase UX-2 — Preferencias Completas y Persistidas
 
 **Archivos afectados:**
-- `crates/celari-app/src/theme.rs` (`Serialize, Deserialize` en `ThemeMode`)
-- `crates/celari-app/src/i18n.rs` (o extraer nuevo módulo `crates/celari-app/src/preferences.rs` y re-exportar desde `i18n.rs`)
-- `crates/celari-app/src/app.rs` (carga/guardado automático de preferencias, aplicación al arrancar y rediseño de `show_settings_dialog`)
-- `crates/celari-app/src/tablet.rs` (`Serialize, Deserialize` en `TabletSettings` y `PressureCurve` si aún no lo derivan)
-- `crates/celari-app/src/tools.rs` (aplicar defaults al inicializar)
-- `crates/celari-app/src/stage.rs` (leer `invert_zoom_wheel` y `snap_tolerance_px`)
+- `crates/celaryr-app/src/theme.rs` (`Serialize, Deserialize` en `ThemeMode`)
+- `crates/celaryr-app/src/i18n.rs` (o extraer nuevo módulo `crates/celaryr-app/src/preferences.rs` y re-exportar desde `i18n.rs`)
+- `crates/celaryr-app/src/app.rs` (carga/guardado automático de preferencias, aplicación al arrancar y rediseño de `show_settings_dialog`)
+- `crates/celaryr-app/src/tablet.rs` (`Serialize, Deserialize` en `TabletSettings` y `PressureCurve` si aún no lo derivan)
+- `crates/celaryr-app/src/tools.rs` (aplicar defaults al inicializar)
+- `crates/celaryr-app/src/stage.rs` (leer `invert_zoom_wheel` y `snap_tolerance_px`)
 
 ### 2.1 Esquema ampliado de `AppPreferences` (100% retrocompatible)
 Todos los campos nuevos llevan `#[serde(default)]` para que cualquier `preferences.json` antiguo (que solo tenía `{"language":"Spanish"}`) cargue sin errores:
@@ -183,7 +183,7 @@ pub struct AppPreferences {
 }
 ```
 
-- Aplicar `prefs` al arrancar `CelariApp::new(...)` y guardar con `save_preferences` de forma atómica (o con debounce si cambia un slider) cada vez que se modifica una preferencia en la ventana.
+- Aplicar `prefs` al arrancar `CelaryrApp::new(...)` y guardar con `save_preferences` de forma atómica (o con debounce si cambia un slider) cada vez que se modifica una preferencia en la ventana.
 - Aplicar `ui_scale` mediante `ctx.set_zoom_factor(self.prefs.ui_scale)` (solo cuando cambia, con rango seguro `0.9..=1.3`).
 - Al cambiar `theme_mode` desde menú o diálogo, persistir inmediatamente en `preferences.json`.
 
@@ -209,9 +209,9 @@ Pie de la ventana: `[ Restablecer valores por defecto ]` a la izquierda y `[ Cer
 ## Subfase UX-3 — Pulido del Escenario y Barra de Herramientas
 
 **Archivos afectados:**
-- `crates/celari-app/src/stage.rs`
-- `crates/celari-app/src/tools.rs`
-- `crates/celari-app/src/app.rs`
+- `crates/celaryr-app/src/stage.rs`
+- `crates/celaryr-app/src/tools.rs`
+- `crates/celaryr-app/src/app.rs`
 
 ### 3.1 Cursores contextuales en el escenario
 Usar `ctx.set_cursor_icon(...)` y pequeños indicadores junto al puntero cuando proceda:
@@ -262,21 +262,21 @@ Franja fija de `24 px` al pie de la pestaña `Stage` con:
 ## Pruebas y verificación previstas
 
 ### Nuevos tests sugeridos
-- **`crates/celari-app/src/tests.rs`:**
+- **`crates/celaryr-app/src/tests.rs`:**
   - `preferences_legacy_json_loads_with_defaults_and_full_roundtrip`
   - `preferences_persist_theme_ui_scale_and_drawing_defaults`
   - `inspector_transform_wh_aspect_lock_and_skew_update_with_undo`
   - `blend_mode_label_returns_localized_strings_for_all_variants`
   - `merge_selection_double_click_selects_connected_edges`
   - `shortcuts_catalog_search_filters_by_action_and_key`
-- **`crates/celari-vector/tests/vector_tests.rs`:**
+- **`crates/celaryr-vector/tests/vector_tests.rs`:**
   - `list_system_font_families_returns_non_empty_sorted_unique_list`
 
 ### Comandos de verificación (al cerrar cada subfase)
 ```bash
 cargo test --workspace
 cargo check --workspace --all-targets
-cargo run -p celari-app -- --smoke-test
+cargo run -p celaryr-app -- --smoke-test
 ```
 
 > **Nota del entorno:** `cargo-clippy` no está instalado en este entorno; usar `cargo check --workspace --all-targets` para verificar 0 errores y 0 warnings.

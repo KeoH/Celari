@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/celari-model",
-    "crates/celari-vector",
-    "crates/celari-timeline",
-    "crates/celari-audio",
-    "crates/celari-render",
-    "crates/celari-export",
-    "crates/celari-app",
-    "crates/celari-cli",
+    "crates/celaryr-model",
+    "crates/celaryr-vector",
+    "crates/celaryr-timeline",
+    "crates/celaryr-audio",
+    "crates/celaryr-render",
+    "crates/celaryr-export",
+    "crates/celaryr-app",
+    "crates/celaryr-cli",
 ]
 
 [workspace.package]
@@ -18,12 +18,12 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Internal crates
-celari-model = { path = "crates/celari-model" }
-celari-vector = { path = "crates/celari-vector" }
-celari-timeline = { path = "crates/celari-timeline" }
-celari-audio = { path = "crates/celari-audio" }
-celari-render = { path = "crates/celari-render" }
-celari-export = { path = "crates/celari-export" }
+celaryr-model = { path = "crates/celaryr-model" }
+celaryr-vector = { path = "crates/celaryr-vector" }
+celaryr-timeline = { path = "crates/celaryr-timeline" }
+celaryr-audio = { path = "crates/celaryr-audio" }
+celaryr-render = { path = "crates/celaryr-render" }
+celaryr-export = { path = "crates/celaryr-export" }
 
 # UI & GPU
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "wayland", "wgpu", "x11"] }

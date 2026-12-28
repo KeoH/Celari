@@ -1,0 +1,31 @@
+[package]
+name = "celaryr-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Desktop application binary for Celaryr 2D vector animation studio"
+
+[dependencies]
+celaryr-audio.workspace = true
+celaryr-export.workspace = true
+celaryr-model.workspace = true
+celaryr-render.workspace = true
+celaryr-timeline.workspace = true
+celaryr-vector.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui_dock.workspace = true
+image.workspace = true
+kurbo.workspace = true
+peniko.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+png.workspace = true

@@ -7,9 +7,9 @@ export default defineConfig({
   },
   integrations: [
     starlight({
-      title: 'Celari Docs',
+      title: 'Celaryr Docs',
       description:
-        'Guía de usuario, tutoriales paso a paso y referencia de Celari Studio, el editor de animación vectorial 2D.',
+        'Guía de usuario, tutoriales paso a paso y referencia de Celaryr Studio, el editor de animación vectorial 2D.',
       defaultLocale: 'root',
       locales: {
         root: {
@@ -18,14 +18,14 @@ export default defineConfig({
         },
       },
       logo: {
-        src: './src/assets/celari-logo.svg',
-        alt: 'Celari Studio',
+        src: './src/assets/celaryr-logo.svg',
+        alt: 'Celaryr Studio',
       },
       components: {
         ThemeProvider: './src/components/ForceDarkThemeProvider.astro',
         ThemeSelect: './src/components/EmptyThemeSelect.astro',
       },
-      customCss: ['./src/styles/celari-theme.css'],
+      customCss: ['./src/styles/celaryr-theme.css'],
       sidebar: [
         {
           label: 'Primeros pasos',
