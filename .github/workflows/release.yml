@@ -1,20 +1,16 @@
-name: Release Linux
+name: Release
 
+# Every push to main: tests, then release-please updates the "chore(main): release X.Y.Z" PR.
+# Merging that PR creates the vX.Y.Z tag and GitHub Release, and `bundle` attaches the installers.
 on:
   push:
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      version:
-        description: 'Version override (patch, minor, major, or explicit X.Y.Z). Leave empty for automatic SemVer.'
-        required: false
-        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-main
+  group: release
   cancel-in-progress: false
 
 env:
@@ -22,81 +18,54 @@ env:
 
 jobs:
   test:
-    name: Run Tests (Linux)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+    uses: ./.github/workflows/ci.yml
+    # A called workflow can't get more than its caller grants (the coverage job asks for these).
+    permissions:
+      contents: read
+      pull-requests: write
 
-      - name: Install Linux system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libasound2-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxcursor-dev \
-            libxi-dev \
-            libxrandr-dev \
-            libvulkan-dev \
-            ffmpeg
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run workspace tests
-        run: cargo test --workspace
-
-  version:
-    name: Compute Release Version
+  release-please:
+    name: Release PR
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
     outputs:
-      should_release: ${{ steps.calc.outputs.should_release }}
-      version: ${{ steps.calc.outputs.version }}
-      tag: ${{ steps.calc.outputs.tag }}
-      prev_tag: ${{ steps.calc.outputs.prev_tag }}
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
-      - name: Checkout full history and tags
-        uses: actions/checkout@v4
+      # With GITHUB_TOKEN the release PR doesn't trigger ci.yml; a PAT in RELEASE_PLEASE_TOKEN does.
+      - uses: googleapis/release-please-action@v5
+        id: release
         with:
-          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
 
-      - name: Calculate next SemVer version
-        id: calc
-        run: ./scripts/next-version.sh "${{ inputs.version || '' }}"
-
-  package-linux:
-    name: Build Linux Installers (v${{ needs.version.outputs.version }})
-    needs: [test, version]
-    if: needs.version.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
+  bundle:
+    name: Installers (${{ matrix.name }})
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported Ubuntu: the AppImage links against its glibc, so it runs on more distros.
+          # Ships .deb (Ubuntu/Debian), .tar.gz (portable archive) and .AppImage (universal Linux).
+          - name: Linux
+            os: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
 
-      - name: Install Linux build & packaging dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libasound2-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxcursor-dev \
-            libxi-dev \
-            libxrandr-dev \
-            libvulkan-dev \
-            librsvg2-bin \
-            file
+      - if: ${{ runner.os == 'Linux' }}
+        uses: ./.github/actions/setup-linux
 
       - name: Install appimagetool
         run: |
@@ -105,85 +74,55 @@ jobs:
           chmod +x /tmp/appimagetool
           sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bundle
 
-      - name: Sync workspace version in Cargo.toml
-        env:
-          RELEASE_VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          python3 - <<'PY'
-          import os, re
-          version = os.environ["RELEASE_VERSION"]
-          with open("Cargo.toml", "r", encoding="utf-8") as f:
-              text = f.read()
-          updated, count = re.subn(
-              r'(\[workspace\.package\][^\[]*?^version\s*=\s*")[^"]+(")',
-              rf'\g<1>{version}\g<2>',
-              text,
-              count=1,
-              flags=re.MULTILINE | re.DOTALL,
-          )
-          assert count == 1, "Failed to update [workspace.package] version in Cargo.toml"
-          with open("Cargo.toml", "w", encoding="utf-8") as f:
-              f.write(updated)
-          PY
-
-      - name: Build release binaries (celaryr-app & celaryr-cli)
+      - name: Build release binaries
         run: cargo build --release -p celaryr-app -p celaryr-cli
 
-      - name: Package Linux installers (.deb, .AppImage, .tar.gz)
+      - name: Package Linux installers
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
+          out="$RUNNER_TEMP/installers"
           ./packaging/linux/build-packages.sh \
-            --version "${{ needs.version.outputs.version }}" \
+            --version "${TAG#v}" \
+            --out-dir "$out" \
             --require-appimage
+          rm -f "$out/SHA256SUMS.txt"
+          ls -1 "$out" | grep -q . || { echo "No installers were built" >&2; exit 1; }
+          ls -l "$out"
 
-      - name: Upload Linux release artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: celaryr-linux-x86_64
-          path: dist/*
+          name: installers-${{ matrix.name }}
+          path: ${{ runner.temp }}/installers
           if-no-files-found: error
 
-  release:
-    name: Tag & Publish GitHub Release (${{ needs.version.outputs.tag }})
-    needs: [version, package-linux]
-    if: needs.version.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
+  publish:
+    name: Upload installers
+    needs: [release-please, bundle]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.release-please.outputs.tag_name }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
         with:
-          fetch-depth: 0
+          pattern: installers-*
+          path: installers
+          merge-multiple: true
 
-      - name: Download Linux release artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: celaryr-linux-x86_64
-          path: dist
-
-      - name: Create and push git tag
+      # A single SHA256SUMS.txt for all Linux packages.
+      - name: Upload to the release
         env:
-          TAG: ${{ needs.version.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        working-directory: installers
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            git tag -a "${TAG}" "${GITHUB_SHA}" -m "Release ${TAG}"
-            git push origin "${TAG}"
-          fi
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.version.outputs.tag }}
-          name: Celaryr ${{ needs.version.outputs.tag }}
-          generate_release_notes: true
-          files: |
-            dist/*.deb
-            dist/*.AppImage
-            dist/*.tar.gz
-            dist/SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" * --clobber --repo "$GITHUB_REPOSITORY"
